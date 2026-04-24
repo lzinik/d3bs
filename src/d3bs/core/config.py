@@ -1,0 +1,567 @@
+"""Global configuration loader.
+
+Loads `config/config.yaml` from the project root (or a caller-supplied path),
+expands `${ENV_VAR}` references in every string field, and validates the
+result against Pydantic models. Missing env vars fail loudly *at load time*
+so we never surface them as a mid-pipeline stage failure.
+
+Design notes:
+- `${VAR}` — required, raises `ConfigError` if unset.
+- `${VAR:-default}` — optional with default. Default can be empty: `${VAR:-}`.
+- No other shell features (no command substitution, no nested expansion).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+# ----------------------------------------------------------------------------
+#  Errors
+# ----------------------------------------------------------------------------
+
+
+class ConfigError(RuntimeError):
+    """Raised on any config loading / validation failure."""
+
+
+# M3: cap the size of any YAML we load. 1 MB is a very generous ceiling for
+# legitimate config / agent / pipeline YAMLs; anything larger is either a
+# mistake or a DoS attempt. Applied in every YAML loader in the project.
+MAX_YAML_BYTES = 1_000_000
+
+
+def _read_yaml_bounded(path: Path) -> str:
+    """Read a YAML file with a hard size cap.
+
+    Raises `ConfigError` if the file exceeds `MAX_YAML_BYTES`. Uses UTF-8
+    explicitly so behavior is cross-platform.
+    """
+    size = path.stat().st_size
+    if size > MAX_YAML_BYTES:
+        raise ConfigError(
+            f"YAML file {path} is {size} bytes; max allowed is "
+            f"{MAX_YAML_BYTES} bytes. Refusing to load."
+        )
+    return path.read_text(encoding="utf-8")
+
+
+# ----------------------------------------------------------------------------
+#  Env interpolation
+# ----------------------------------------------------------------------------
+
+_ENV_PATTERN = re.compile(
+    r"""
+    \$\{                # opening ${
+    (?P<name>[A-Za-z_][A-Za-z0-9_]*)
+    (?:
+        :-              # :- introduces a default
+        (?P<default>[^}]*)
+    )?
+    \}                  # closing }
+    """,
+    re.VERBOSE,
+)
+
+
+def _expand_env(value: str, env: dict[str, str]) -> str:
+    """Expand `${VAR}` / `${VAR:-default}` references in `value`."""
+
+    def _sub(match: re.Match[str]) -> str:
+        name = match.group("name")
+        default = match.group("default")
+        if name in env:
+            return env[name]
+        if default is not None:
+            return default
+        raise ConfigError(
+            f"Environment variable {name!r} is required but unset "
+            f"(referenced as {match.group(0)!r})."
+        )
+
+    return _ENV_PATTERN.sub(_sub, value)
+
+
+def _walk_and_expand(node: Any, env: dict[str, str]) -> Any:
+    """Recursively walk a YAML tree, expanding env in every string leaf."""
+    if isinstance(node, str):
+        return _expand_env(node, env)
+    if isinstance(node, dict):
+        return {k: _walk_and_expand(v, env) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_walk_and_expand(v, env) for v in node]
+    return node
+
+
+# ----------------------------------------------------------------------------
+#  Schema
+# ----------------------------------------------------------------------------
+
+
+class AuthConfig(BaseModel):
+    """Auth block for a provider (Jira, GitLab, etc.).
+
+    The `type` field selects which credential shape this provider expects
+    and how the provider client should attach it to outgoing HTTP requests.
+
+    Fields
+    ------
+    type:
+        - ``"bearer"`` — ``Authorization: Bearer <token>`` header. Used by
+          Jira Server/DC with a PAT, and by GitLab OAuth tokens.
+        - ``"token"`` — provider-specific single-token auth. For GitLab
+          this becomes ``PRIVATE-TOKEN: <token>``. Most common for
+          self-hosted GitLab + personal access tokens.
+        - ``"basic"`` — HTTP Basic auth with ``username`` + ``password``.
+          Used by Jira Cloud (email + API token). Rejected by the GitLab
+          client because GitLab does not support Basic for most endpoints.
+    token:
+        The secret for ``bearer`` / ``token`` types. For ``basic`` auth,
+        put the API token in ``password`` (Jira Cloud treats the API
+        token as the password).
+    username, password:
+        For ``basic`` auth only. Ignored for the other types.
+
+    Every token that flows through this config is copied into the
+    orchestrator's ``known_secrets`` list and handed to the
+    ``scrub_secrets`` PostToolUse hook — see
+    :mod:`d3bs.core.secret_scrubber`. A token accidentally written
+    into a source file and read back via ``Read`` gets redacted before
+    the next LLM turn.
+    """
+
+    type: Literal["bearer", "token", "basic"]
+    token: str | None = None
+    username: str | None = None
+    password: str | None = None
+
+
+class ProviderConfig(BaseModel):
+    """One provider entry (e.g. ``providers.jira`` or ``providers.gitlab``).
+
+    Each `DevflowConfig` carries a `providers` dict keyed by provider
+    name (``jira``, ``gitlab``). The orchestrator picks them up to build
+    the `JiraClient` / `GitLabClient` for the run. The
+    `solve_ticket` function REQUIRES ``providers["gitlab"]`` (cannot
+    open an MR without it) and REQUIRES ``providers["jira"]`` (cannot
+    fetch the ticket without it).
+
+    Fields
+    ------
+    url:
+        Base URL for the provider's REST API root, e.g.
+        ``https://yourcompany.atlassian.net`` or
+        ``https://gitlab.yourcompany.com``. **Must be http:// or https://**
+        — other schemes (``file://``, ``data://``, ``jar://``) are
+        rejected at load time by ``_validate_url``. This is a defence
+        against a malicious config pointing provider clients at a
+        local-file URI or triggering SSRF via an HTTP library that
+        honours non-http schemes.
+    auth:
+        The `AuthConfig` block describing how to authenticate.
+    webhook_secret:
+        Optional shared secret for verifying inbound webhook payloads.
+        Consumed by the (planned) daemon/webhook ingress code path.
+        None in CLI-only deployments.
+    extras:
+        Free-form dict for provider-specific tuning. No schema —
+        provider clients read whatever keys they expect. Kept so YAML
+        authors can thread project-specific knobs without needing a
+        schema change in d3bs itself.
+
+    Security notes
+    --------------
+    The S1 host-match check in ``orchestrator.solve_ticket`` compares
+    the hostname extracted from this ``url`` to ``repo.host`` and
+    refuses to proceed if they don't match. This prevents the token
+    above from being leaked to an attacker-controlled host via a
+    malicious ``RepoRef(host="evil.com", ...)`` argument.
+    """
+
+    url: str
+    auth: AuthConfig
+    webhook_secret: str | None = None
+    # Free-form extras that provider-specific code can consume.
+    extras: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, v: str) -> str:
+        """M2: reject non-http(s) schemes so a malicious config can't point
+        provider clients at `file://`, `data://`, `jar://`, etc. — schemes
+        some HTTP libraries (not httpx, but peer libs) honour and that could
+        be coerced into local-file reads or SSRF.
+        """
+        if not isinstance(v, str) or not v:
+            raise ValueError("url must be a non-empty string")
+        v = v.strip()
+        if not (v.startswith("http://") or v.startswith("https://")):
+            raise ValueError(
+                f"url scheme must be http:// or https://, got {v!r}"
+            )
+        return v
+
+
+class SandboxConfig(BaseModel):
+    """Controls the Docker sandbox d3bs spins up for each pipeline run.
+
+    The sandbox is the security boundary: LLM-generated code edits, shell
+    commands and test runs happen inside it, never on the host directly.
+    See :mod:`d3bs.core.sandbox.docker` for the implementation and
+    :doc:`/ARCHITECTURE.md` §4 for the full threat model.
+
+    All fields have sensible defaults for a developer workstation. The
+    ones most commonly overridden in production are ``image``,
+    ``image_digest``, and the resource ceilings.
+
+    Fields
+    ------
+    image:
+        Docker image the sandbox runs. Default ``python:3.12-slim``.
+        Override via ``D3BS_SANDBOX_IMAGE`` env var or
+        ``sandbox.image`` in config YAML. Picking an image that contains
+        the project's language runtime + test runner avoids needing
+        ``--skip-tests`` mode — a Node project benefits from a
+        ``node:20-slim`` image, a Go project from ``golang:1.22``, and
+        so on. The image is pulled on demand by Docker; if it lacks
+        ``git``, the sandbox installs it at startup (apt/apk/microdnf).
+    image_digest:
+        Optional content-addressed digest in the form
+        ``sha256:<64 hex chars>``. When set, the sandbox runs
+        ``<image>@<digest>`` — Docker refuses to use a different image
+        even if the tag moved on the registry. This is the supply-chain
+        defence (pinning against a tag-squat or a compromised upstream
+        rebuild). Format is regex-validated; invalid values fail at load
+        time. **Leave None for dev ergonomics; strongly recommended for
+        production.**
+    run_root:
+        Host directory in which to create the per-run scratch dir.
+        Default ``/tmp``. The per-run directory is
+        ``<run_root>/d3bs-run-<uuid>`` with mode ``0o700``, so
+        neighbouring users on the host cannot read the cloned source
+        or any tokens left on disk. Override when ``/tmp`` is
+        noexec / too small / backed by tmpfs, or to point cache-aware
+        runs at a persistent volume.
+    exec_timeout_seconds:
+        Default wall-clock timeout for a single ``sandbox.exec()`` call.
+        Individual call sites can pass their own ``timeout=`` value
+        (the validator and diff_capture runners do). 120 s is generous
+        for most individual shell commands.
+    memory_limit:
+        Passed to ``docker run --memory``. Default ``"2g"``. Set to
+        ``None`` to omit the flag entirely (useful for tests that need
+        fine-grained control or for build sandboxes on massive projects).
+        Docker's docs accept ``<number>[b|k|m|g]``.
+    cpu_limit:
+        Passed to ``docker run --cpus``. Default ``"2"`` (two CPU
+        equivalents). ``None`` to omit. Accepts a fraction, e.g.
+        ``"0.5"`` = half a CPU.
+    pids_limit:
+        Passed to ``docker run --pids-limit``. Default ``512``. Caps
+        how many processes the container can spawn — a fork-bomb
+        defence. ``None`` to omit.
+    cache_root:
+        Host filesystem path where d3bs persists its three cache
+        tiers (warm clones, project profiles, per-ticket contexts).
+        ``None`` (default) → resolved by :func:`d3bs.core.cache.cache_root`
+        at first use, in this priority order:
+        ``D3BS_CACHE_ROOT`` env var, ``$XDG_CACHE_HOME/d3bs``,
+        ``~/.cache/d3bs``. Override explicitly when running on
+        NFS / a multi-user host / a CI agent with a short-lived ``$HOME``,
+        or in tests to isolate the cache. The directory and every
+        subdirectory is created with mode ``0o700``.
+
+    Notes on security defence layers
+    --------------------------------
+    Resource limits (``memory_limit``/``cpu_limit``/``pids_limit``) are
+    bucket H4 in the internal threat-model log: they cap the blast
+    radius of a runaway or hostile container. The sandbox also runs
+    with ``--security-opt no-new-privileges`` (setuid binaries cannot
+    escalate) and with a bind-mounted workspace — see
+    :mod:`d3bs.core.sandbox.docker` for the full set of flags. The
+    container is always ``--rm`` so it self-destructs on stop.
+
+    Path mapping
+    ------------
+    The per-run workspace is bind-mounted 1:1: the host path
+    ``/tmp/d3bs-run-<uuid>/workspace`` is mounted to the IDENTICAL
+    path inside the container. This is what allows the SDK's native
+    ``Read`` / ``Write`` / ``Edit`` tools to work without hook rewriting
+    — the same path resolves on both sides of the boundary.
+    """
+
+    image: str = "python:3.12-slim"
+    # Optional content-addressed digest. When set (e.g. "sha256:abc...64hex"),
+    # the sandbox runs `<image>@<digest>` — Docker refuses to use a different
+    # image even if the tag moved on the registry. This is the supply-chain
+    # defence. Leave None for dev ergonomics; recommended for production.
+    image_digest: str | None = None
+    run_root: str = "/tmp"
+    exec_timeout_seconds: float = 120.0
+    # Resource ceilings for the container — prevent a runaway / malicious LLM
+    # from DoS'ing the host. Set to None to skip the corresponding flag.
+    memory_limit: str | None = "2g"
+    cpu_limit: str | None = "2"  # passed to --cpus
+    pids_limit: int | None = 512
+    # None → defer to cache.cache_root()'s XDG / env / home-dir fallback
+    # chain. An explicit path forces that exact directory (useful in tests
+    # and on hosts where $HOME is not a sensible cache location).
+    cache_root: str | None = None
+
+    @field_validator("image_digest")
+    @classmethod
+    def _validate_digest(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        # Accept "sha256:<64 hex>" (the only algorithm Docker uses in practice).
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", v):
+            raise ValueError(
+                f"image_digest must be 'sha256:<64 hex chars>', got {v!r}"
+            )
+        return v
+
+
+class DevflowConfig(BaseModel):
+    """Root configuration object for a d3bs run.
+
+    Built by one of three cascading loaders — see ``resolve_config()``:
+
+    1. **Explicit YAML** (``--config <path>``): ``load_config(path)``.
+    2. **Environment variables** (CI-friendly): ``config_from_env()``.
+    3. **OS keyring** (``d3bs auth login``): ``config_from_keyring()``.
+
+    All three paths return an equivalent object; downstream code never
+    cares which tier produced it.
+
+    Fields
+    ------
+    default_model:
+        Claude model name. Applied to any `AgentSpec` whose ``model`` is
+        None. Override per-agent via YAML overlay. Override globally via
+        ``D3BS_DEFAULT_MODEL`` env var.
+    log_level:
+        Process-wide Python logging level. One of
+        DEBUG/INFO/WARNING/ERROR. ``-v`` on the CLI forces DEBUG.
+    sandbox:
+        `SandboxConfig` — the Docker sandbox defaults. See that class's
+        docstring for each field.
+    providers:
+        Dict of provider name → `ProviderConfig`. Must include both
+        ``"jira"`` and ``"gitlab"`` for ``d3bs solve`` to run; can
+        include more if/when other providers land (GitHub is planned;
+        see ARCHITECTURE.md §11).
+    agents_dir, pipelines_dir, prompts_dir:
+        Paths (resolved relative to the config file's directory) for
+        user overlay YAMLs. Today these are only consulted when the CLI
+        is invoked with ``--overrides <dir>`` — which looks for
+        ``<dir>/agents/*.yaml`` and ``<dir>/pipelines/*.yaml``. The
+        fields are declared here so future auto-discovery / daemon-mode
+        can pick them up without a schema change.
+
+    Path resolution
+    ---------------
+    Use ``resolve(field_name)`` to get a concrete path — it prepends the
+    loaded config file's directory when the field value is relative.
+    For config built from env or keyring, no base dir is set and
+    relative paths stay relative (the orchestrator currently doesn't
+    need those paths in that mode).
+    """
+
+    default_model: str = "claude-sonnet-4-5"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+    providers: dict[str, ProviderConfig] = Field(default_factory=dict)
+    # Paths are resolved relative to the config file's directory unless absolute.
+    agents_dir: str = "config/agents"
+    pipelines_dir: str = "config/pipelines"
+    prompts_dir: str = "config/prompts"
+
+    # Populated during load(); not part of the YAML schema.
+    _base_dir: Path | None = None
+
+    def resolve(self, path_field: str) -> Path:
+        """Resolve a path field against the config file's directory."""
+        raw = getattr(self, path_field)
+        p = Path(raw)
+        if p.is_absolute() or self._base_dir is None:
+            return p
+        return self._base_dir / p
+
+
+# ----------------------------------------------------------------------------
+#  Load
+# ----------------------------------------------------------------------------
+
+
+def load_config(
+    path: str | Path,
+    *,
+    env: dict[str, str] | None = None,
+) -> DevflowConfig:
+    """Load and validate `path` into a `DevflowConfig`.
+
+    Parameters
+    ----------
+    path:
+        Path to the YAML config file.
+    env:
+        Env mapping to use for `${VAR}` expansion. Defaults to `os.environ`.
+    """
+    cfg_path = Path(path).expanduser()
+    if not cfg_path.is_file():
+        raise ConfigError(f"Config file not found: {cfg_path}")
+
+    effective_env = env if env is not None else dict(os.environ)
+
+    try:
+        raw = yaml.safe_load(_read_yaml_bounded(cfg_path)) or {}
+    except yaml.YAMLError as e:
+        raise ConfigError(f"Invalid YAML at {cfg_path}: {e}") from e
+
+    try:
+        expanded = _walk_and_expand(raw, effective_env)
+    except ConfigError:
+        raise  # preserve original env error
+    except Exception as e:  # pragma: no cover — defensive
+        raise ConfigError(f"Env expansion failed at {cfg_path}: {e}") from e
+
+    try:
+        config = DevflowConfig.model_validate(expanded)
+    except ValidationError as e:
+        raise ConfigError(f"Config validation failed at {cfg_path}:\n{e}") from e
+
+    # Pydantic v2 stores private attrs in __pydantic_private__
+    object.__setattr__(config, "_base_dir", cfg_path.parent)
+    return config
+
+
+def config_from_env(
+    *,
+    env: dict[str, str] | None = None,
+) -> DevflowConfig:
+    """Build a `DevflowConfig` purely from environment variables.
+
+    This is the zero-YAML startup path. Required env vars:
+      - `JIRA_URL`
+      - `JIRA_EMAIL` and `JIRA_TOKEN`   (Cloud, basic auth)
+        OR `JIRA_TOKEN` alone          (Server/DC, bearer)
+      - `GITLAB_URL`
+      - `GITLAB_TOKEN`
+
+    Optional:
+      - `D3BS_DEFAULT_MODEL` — default model for agents without their own
+      - `D3BS_LOG_LEVEL`     — DEBUG/INFO/WARNING/ERROR (default INFO)
+      - `D3BS_SANDBOX_IMAGE` — Docker image for the sandbox (default python:3.12-slim)
+    """
+    e = env if env is not None else dict(os.environ)
+
+    missing: list[str] = []
+    jira_url = e.get("JIRA_URL")
+    jira_token = e.get("JIRA_TOKEN")
+    jira_email = e.get("JIRA_EMAIL")
+    gitlab_url = e.get("GITLAB_URL")
+    gitlab_token = e.get("GITLAB_TOKEN")
+
+    if not jira_url:
+        missing.append("JIRA_URL")
+    if not jira_token:
+        missing.append("JIRA_TOKEN")
+    if not gitlab_url:
+        missing.append("GITLAB_URL")
+    if not gitlab_token:
+        missing.append("GITLAB_TOKEN")
+    if missing:
+        raise ConfigError(
+            f"Missing required environment variables: {', '.join(missing)}. "
+            "Set them, or provide a config.yaml via load_config()."
+        )
+
+    jira_auth: AuthConfig
+    if jira_email:
+        jira_auth = AuthConfig(type="basic", username=jira_email, password=jira_token)
+    else:
+        jira_auth = AuthConfig(type="bearer", token=jira_token)
+
+    providers = {
+        "jira": ProviderConfig(url=jira_url, auth=jira_auth),
+        "gitlab": ProviderConfig(
+            url=gitlab_url,
+            auth=AuthConfig(type="token", token=gitlab_token),
+        ),
+    }
+
+    return DevflowConfig(
+        default_model=e.get("D3BS_DEFAULT_MODEL", "claude-sonnet-4-5"),
+        log_level=e.get("D3BS_LOG_LEVEL", "INFO"),  # type: ignore[arg-type]
+        sandbox=SandboxConfig(
+            image=e.get("D3BS_SANDBOX_IMAGE", "python:3.12-slim"),
+        ),
+        providers=providers,
+    )
+
+
+def config_from_keyring() -> DevflowConfig:
+    """Build a `DevflowConfig` from OS keyring credentials.
+
+    This is the third tier in the `resolve_config()` cascade:
+    YAML file > env vars > keyring > error.
+    """
+    from .credentials import load_provider_config
+
+    jira_cfg = load_provider_config("jira")
+    gitlab_cfg = load_provider_config("gitlab")
+    providers: dict[str, ProviderConfig] = {}
+    if jira_cfg:
+        providers["jira"] = jira_cfg
+    if gitlab_cfg:
+        providers["gitlab"] = gitlab_cfg
+
+    if not providers:
+        raise ConfigError(
+            "No credentials found. Run `d3bs auth login` or set env vars "
+            "(JIRA_URL, JIRA_TOKEN, GITLAB_URL, GITLAB_TOKEN)."
+        )
+
+    return DevflowConfig(providers=providers)
+
+
+def resolve_config(
+    *,
+    config_path: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> DevflowConfig:
+    """Load config using a three-tier cascade:
+
+    1. Explicit YAML file (``--config``)
+    2. Environment variables (CI/Docker path)
+    3. OS keyring (``d3bs auth login`` path)
+
+    Raises `ConfigError` if all three tiers fail.
+    """
+    # Tier 1: explicit YAML
+    if config_path is not None:
+        return load_config(config_path, env=env)
+
+    # Tier 2: env vars
+    try:
+        return config_from_env(env=env)
+    except ConfigError:
+        pass
+
+    # Tier 3: keyring
+    try:
+        return config_from_keyring()
+    except ConfigError:
+        pass
+
+    raise ConfigError(
+        "No config found. Options:\n"
+        "  1. d3bs auth login       (interactive — stores in OS keyring)\n"
+        "  2. Set env vars             (JIRA_URL, JIRA_TOKEN, GITLAB_URL, GITLAB_TOKEN)\n"
+        "  3. d3bs solve --config   (explicit YAML file)"
+    )

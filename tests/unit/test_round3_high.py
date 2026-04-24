@@ -1,0 +1,586 @@
+"""Tests for the round-3 HIGH-severity fixes.
+
+H1 — `scrub_secrets` is a real PostToolUse hook: redacts known provider
+     tokens and common secret patterns from tool output before the LLM's
+     next turn ships back to Anthropic.
+H2 — Clone scrubs credentials from `.git/config`. The PAT never enters
+     the sandbox. Push runs from the host via `http.extraHeader`.
+H3 — `prompt_file` override paths are restricted to the override YAML's
+     own directory. Absolute paths and `..` escapes are rejected.
+H4 — Docker containers start with `--memory`, `--cpus`, `--pids-limit`
+     ceilings by default; all three are individually configurable or
+     disable-able.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from textwrap import dedent
+
+import pytest
+
+from d3bs.core.agent_loader import load_agent
+from d3bs.core.config import ConfigError
+from d3bs.core.handler_registry import (
+    HANDLER_REGISTRY,
+    RuntimeContext,
+    _scrub_secrets_factory,
+)
+from d3bs.core.secret_scrubber import SecretRedactor
+
+
+# ===========================================================================
+#  H1 — SecretRedactor patterns + scrub_secrets hook
+# ===========================================================================
+
+
+def test_h1_redactor_replaces_known_tokens() -> None:
+    r = SecretRedactor(known_secrets=["supersecret-token-value-xyz"])
+    out = r.scrub("The token is supersecret-token-value-xyz.")
+    assert "supersecret-token-value-xyz" not in out.text
+    assert "<redacted:provider-token>" in out.text
+    assert out.found_any
+
+
+def test_h1_redactor_ignores_short_known_strings() -> None:
+    """Tokens shorter than 8 chars would cause too many false positives."""
+    r = SecretRedactor(known_secrets=["abc", ""])
+    out = r.scrub("The letters abc appear here.")
+    assert out.text == "The letters abc appear here."
+    assert not out.found_any
+
+
+def test_h1_redactor_detects_gitlab_pat() -> None:
+    r = SecretRedactor()
+    out = r.scrub("export TOKEN=glpat\x2dABCDEFG1234567890abc")
+    assert "glpat\x2dABCDEFG1234567890abc" not in out.text
+    assert "gitlab_pat" in out.detections
+
+
+def test_h1_redactor_detects_github_pat() -> None:
+    r = SecretRedactor()
+    out = r.scrub("gh: ghp_abcdefghijklmnopqrstuvwxyz12345678")
+    assert "ghp_" not in out.text
+    assert "github_pat" in out.detections
+
+
+def test_h1_redactor_detects_jwt() -> None:
+    r = SecretRedactor()
+    jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+        ".eyJzdWIiOiIxIiwiaWF0IjoxMjM0NTY3ODkwfQ"
+        ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    out = r.scrub(f"Authorization: Bearer {jwt}")
+    # Both jwt AND bearer_header should fire.
+    assert "jwt" in out.detections or "bearer_header" in out.detections
+    assert jwt not in out.text
+
+
+def test_h1_redactor_detects_aws_access_key() -> None:
+    r = SecretRedactor()
+    out = r.scrub("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE")
+    assert "AKIAIOSFODNN7EXAMPLE" not in out.text
+    assert "aws_access_key" in out.detections
+
+
+def test_h1_redactor_detects_url_basic_auth() -> None:
+    r = SecretRedactor()
+    out = r.scrub("Clone URL: https://oauth2:glpat-XXXX@gitlab.example.com/a/b.git")
+    # Either url_basic_auth or gitlab_pat (or both) triggers.
+    assert out.found_any
+    # "oauth2:" should be gone.
+    assert "oauth2:" not in out.text
+
+
+def test_h1_redactor_detects_private_key_block() -> None:
+    r = SecretRedactor()
+    text = (
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMw==\n"
+        "-----END OPENSSH PRIVATE KEY-----"
+    )
+    out = r.scrub(text)
+    assert "BEGIN OPENSSH PRIVATE KEY" not in out.text
+    assert "private_key_block" in out.detections
+
+
+def test_h1_redactor_scrubs_recursively_through_dicts_and_lists() -> None:
+    r = SecretRedactor(known_secrets=["super-secret-value"])
+    payload = {
+        "content": [
+            {"type": "text", "text": "value is super-secret-value, see?"},
+            {"type": "text", "text": "nothing to see here"},
+        ],
+        "meta": {"nested": {"deep": "also super-secret-value"}},
+    }
+    scrubbed, detections = r.scrub_payload(payload)
+    assert "super-secret-value" not in str(scrubbed)
+    assert len(detections) >= 2  # two occurrences
+
+
+def test_h1_redactor_passes_through_clean_text() -> None:
+    r = SecretRedactor(known_secrets=["unused-token"])
+    out = r.scrub("hello world, no secrets here")
+    assert out.text == "hello world, no secrets here"
+    assert not out.found_any
+
+
+# -- scrub_secrets hook integration ----------------------------------------
+
+
+async def test_h1_hook_redacts_mcp_tool_output() -> None:
+    """MCP tools (name starts with `mcp__`) get `updatedMCPToolOutput`."""
+    ctx = RuntimeContext(known_secrets=["secret-gitlab-token-xyz"])
+    hook = _scrub_secrets_factory(ctx)
+
+    out = await hook(
+        {
+            "tool_name": "mcp__d3bs__run_tests",
+            "tool_response": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "stdout: env shows TOKEN=secret-gitlab-token-xyz"
+                        ),
+                    }
+                ]
+            },
+        },
+        "tid",
+        None,
+    )
+    spec = out.get("hookSpecificOutput")
+    assert spec is not None
+    assert spec["hookEventName"] == "PostToolUse"
+    # Original token is gone from the output the LLM will see.
+    updated = spec["updatedMCPToolOutput"]
+    assert "secret-gitlab-token-xyz" not in str(updated)
+    assert "<redacted:provider-token>" in str(updated)
+
+
+async def test_h1_hook_blocks_native_tool_output_containing_secret() -> None:
+    """Native tools (e.g. Bash, Read) can't have their output modified, so
+    we block the call entirely to keep the secret out of the LLM."""
+    ctx = RuntimeContext(known_secrets=["secret-gitlab-token-xyz"])
+    hook = _scrub_secrets_factory(ctx)
+
+    out = await hook(
+        {
+            "tool_name": "Read",
+            "tool_response": (
+                "url = https://oauth2:secret-gitlab-token-xyz@gitlab.example.com/a/b.git\n"
+            ),
+        },
+        "tid",
+        None,
+    )
+    assert out.get("decision") == "block"
+    assert "secret-like content" in out.get("reason", "")
+    # No `updatedMCPToolOutput` on a block — the LLM sees only the reason.
+    assert "hookSpecificOutput" not in out
+
+
+async def test_h1_hook_passes_through_clean_output() -> None:
+    ctx = RuntimeContext(known_secrets=["some-secret"])
+    hook = _scrub_secrets_factory(ctx)
+    out = await hook(
+        {"tool_name": "Read", "tool_response": "just a plain file content"},
+        "tid",
+        None,
+    )
+    assert out == {}
+
+
+async def test_h1_hook_handles_none_tool_response() -> None:
+    ctx = RuntimeContext(known_secrets=["some-secret"])
+    hook = _scrub_secrets_factory(ctx)
+    out = await hook(
+        {"tool_name": "Read", "tool_response": None},
+        "tid",
+        None,
+    )
+    assert out == {}
+
+
+def test_h1_hook_registered_in_handler_registry() -> None:
+    """The `scrub_secrets` name must resolve without a sandbox — the hook
+    only needs known_secrets, not the sandbox."""
+    assert "scrub_secrets" in HANDLER_REGISTRY
+    factory = HANDLER_REGISTRY["scrub_secrets"]
+    # Binds cleanly with a minimal RuntimeContext.
+    hook = factory(RuntimeContext())
+    assert callable(hook)
+
+
+def test_h1_builtin_agents_have_scrub_secrets_where_sensitive() -> None:
+    """context_gatherer and implementer read source files / shell output
+    that can contain secrets; both must have the PostToolUse scrub hook."""
+    from d3bs.agents import BUILTIN_AGENTS
+
+    for agent_name in ("context_gatherer", "implementer"):
+        hooks = BUILTIN_AGENTS[agent_name]["hooks"]
+        assert "PostToolUse" in hooks
+        handlers = [h["handler"] for h in hooks["PostToolUse"]]
+        assert "scrub_secrets" in handlers
+
+
+# ===========================================================================
+#  H2 — Git token kept out of the sandbox
+# ===========================================================================
+
+
+async def test_h2_clone_scrubs_remote_url_in_git_config(tmp_path, monkeypatch) -> None:
+    """After clone, `remote.origin.url` in .git/config must contain NO
+    credentials. An LLM inside the sandbox doing `cat .git/config` should
+    see a bare HTTPS URL only.
+    """
+    from d3bs.core.config import AuthConfig, ProviderConfig
+    from d3bs.core.providers import RepoRef
+    from d3bs.core.providers.gitlab import GitLabClient
+
+    # Record every git invocation so we can assert the sequence without
+    # actually hitting gitlab.example.com.
+    git_invocations: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, *, returncode: int = 0, stderr: bytes = b"") -> None:
+            self.returncode = returncode
+            self._stderr = stderr
+
+        async def communicate(self):
+            return b"", self._stderr
+
+    async def fake_subprocess_exec(*argv, **kwargs):
+        git_invocations.append(list(argv))
+        return _FakeProc()
+
+    # Patch asyncio.create_subprocess_exec inside the gitlab module.
+    import d3bs.core.providers.gitlab as glmod
+
+    monkeypatch.setattr(glmod.asyncio, "create_subprocess_exec", fake_subprocess_exec)
+
+    client = GitLabClient(
+        ProviderConfig(
+            url="https://gitlab.example.com",
+            auth=AuthConfig(type="token", token="glpat\x2dSUPERSECRET12345678"),
+        )
+    )
+    repo = RepoRef(host="gitlab.example.com", namespace="team/foo", name="app")
+    dest = tmp_path / "repo"
+    await client.clone(repo, dest)
+
+    # First invocation: `git clone <auth-url> <dest>`. Second invocation:
+    # `git -C <dest> remote set-url origin <bare-url>`.
+    assert len(git_invocations) == 2
+    assert git_invocations[0][0] == "git" and git_invocations[0][1] == "clone"
+    # Credentials in the clone URL only.
+    assert any("oauth2:glpat\x2dSUPERSECRET12345678@" in a for a in git_invocations[0])
+
+    # Scrub step: `git -C <dest> remote set-url origin <bare-url>`.
+    scrub = git_invocations[1]
+    assert scrub[:3] == ["git", "-C", str(dest)]
+    assert "remote" in scrub and "set-url" in scrub
+    # The replacement URL must be bare — no `oauth2:` anywhere.
+    bare = scrub[-1]
+    assert bare == "https://gitlab.example.com/team/foo/app.git"
+    assert "oauth2" not in bare
+    assert "glpat-" not in bare
+
+
+async def test_h2_push_branch_uses_http_extraheader_from_host(tmp_path, monkeypatch) -> None:
+    """`push_branch` passes the token via `-c http.extraHeader` on a single
+    git invocation. The token is NEVER written to the repo's config."""
+    from d3bs.core.config import AuthConfig, ProviderConfig
+    from d3bs.core.providers import RepoRef
+    from d3bs.core.providers.gitlab import GitLabClient
+
+    git_invocations: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+        async def communicate(self):
+            return b"", b""
+
+    async def fake_subprocess_exec(*argv, **kwargs):
+        git_invocations.append(list(argv))
+        return _FakeProc()
+
+    import d3bs.core.providers.gitlab as glmod
+
+    monkeypatch.setattr(glmod.asyncio, "create_subprocess_exec", fake_subprocess_exec)
+
+    client = GitLabClient(
+        ProviderConfig(
+            url="https://gitlab.example.com",
+            auth=AuthConfig(type="token", token="glpat\x2dPUSH1234567890abcdef"),
+        )
+    )
+    repo = RepoRef(host="gitlab.example.com", namespace="team/foo", name="app")
+    await client.push_branch(repo, workspace=tmp_path, branch="d3bs/x-1")
+
+    assert len(git_invocations) == 1
+    argv = git_invocations[0]
+    # Must use `-c http.extraHeader=PRIVATE-TOKEN: <token>`.
+    combined = " ".join(argv)
+    assert "-c" in argv
+    assert "http.extraHeader=PRIVATE-TOKEN: glpat\x2dPUSH1234567890abcdef" in combined
+    # And must run `-C <workspace> push -u origin <branch>`.
+    assert "-C" in argv and str(tmp_path) in argv
+    assert "push" in argv and "-u" in argv and "origin" in argv and "d3bs/x-1" in argv
+
+
+async def test_h2_clone_error_redacts_token_in_message(tmp_path, monkeypatch) -> None:
+    """If clone fails, the stderr propagated to the caller must NOT contain
+    the token."""
+    from d3bs.core.config import AuthConfig, ProviderConfig
+    from d3bs.core.providers import RepoRef
+    from d3bs.core.providers.gitlab import GitLabClient
+
+    TOKEN = "glpat\x2dFAIL1234567890abcdef"
+
+    class _FakeProc:
+        returncode = 128
+
+        async def communicate(self):
+            # stderr typically contains the URL including the token.
+            return b"", f"fatal: unable to access 'https://oauth2:{TOKEN}@gitlab.example.com/x/y.git/'".encode()
+
+    async def fake_subprocess_exec(*argv, **kwargs):
+        return _FakeProc()
+
+    import d3bs.core.providers.gitlab as glmod
+
+    monkeypatch.setattr(glmod.asyncio, "create_subprocess_exec", fake_subprocess_exec)
+
+    client = GitLabClient(
+        ProviderConfig(
+            url="https://gitlab.example.com",
+            auth=AuthConfig(type="token", token=TOKEN),
+        )
+    )
+    repo = RepoRef(host="gitlab.example.com", namespace="x", name="y")
+    with pytest.raises(RuntimeError) as exc_info:
+        await client.clone(repo, tmp_path / "r")
+    assert TOKEN not in str(exc_info.value)
+    assert "<redacted>" in str(exc_info.value)
+
+
+# ===========================================================================
+#  H3 — prompt_file path traversal
+# ===========================================================================
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(dedent(text).lstrip())
+    return path
+
+
+def test_h3_absolute_prompt_file_is_rejected(tmp_path: Path) -> None:
+    yml = _write(
+        tmp_path / "implementer.yaml",
+        """
+        prompt_file: /etc/passwd
+        """,
+    )
+    with pytest.raises(ConfigError, match="absolute paths are rejected"):
+        load_agent(
+            "implementer",
+            parameters={
+                "ticket": {"id": "X", "title": "t", "body": "", "url": None},
+                "context": {
+                    "acceptance_criteria": [],
+                    "proposed_approach": "",
+                    "relevant_files": [],
+                },
+                "workspace": "/workspace",
+            },
+            override_yaml=yml,
+        )
+
+
+def test_h3_dotdot_prompt_file_is_rejected(tmp_path: Path) -> None:
+    # Simulate: override in tmp_path/config/, but prompt_file points to tmp_path/escaped.md
+    (tmp_path / "escaped.md").write_text("pwned")
+    override_dir = tmp_path / "config"
+    override_dir.mkdir()
+    yml = _write(
+        override_dir / "implementer.yaml",
+        """
+        prompt_file: ../escaped.md
+        """,
+    )
+    with pytest.raises(ConfigError, match="escapes the override directory"):
+        load_agent(
+            "implementer",
+            parameters={
+                "ticket": {"id": "X", "title": "t", "body": "", "url": None},
+                "context": {
+                    "acceptance_criteria": [],
+                    "proposed_approach": "",
+                    "relevant_files": [],
+                },
+                "workspace": "/workspace",
+            },
+            override_yaml=yml,
+        )
+
+
+def test_h3_symlink_escape_is_rejected(tmp_path: Path) -> None:
+    """Symlink inside override dir pointing outside must be caught by
+    realpath comparison."""
+    (tmp_path / "secret.md").write_text("secret")
+    override_dir = tmp_path / "config"
+    override_dir.mkdir()
+    # Symlink inside override dir that points to file above.
+    (override_dir / "custom.md").symlink_to(tmp_path / "secret.md")
+    yml = _write(
+        override_dir / "implementer.yaml",
+        """
+        prompt_file: custom.md
+        """,
+    )
+    with pytest.raises(ConfigError, match="escapes the override directory"):
+        load_agent(
+            "implementer",
+            parameters={
+                "ticket": {"id": "X", "title": "t", "body": "", "url": None},
+                "context": {
+                    "acceptance_criteria": [],
+                    "proposed_approach": "",
+                    "relevant_files": [],
+                },
+                "workspace": "/workspace",
+            },
+            override_yaml=yml,
+        )
+
+
+def test_h3_valid_relative_prompt_file_is_accepted(tmp_path: Path) -> None:
+    """Control: a well-formed relative prompt_file inside the override dir
+    still works."""
+    _write(tmp_path / "prompts" / "custom.md", "Overridden prompt for {{ ticket.id }}.")
+    yml = _write(
+        tmp_path / "ticket_reader.yaml",
+        """
+        prompt_file: prompts/custom.md
+        """,
+    )
+    spec = load_agent(
+        "ticket_reader",
+        parameters={
+            "ticket": {
+                "id": "PROJ-1",
+                "title": "x",
+                "body": "",
+                "labels": [],
+                "status": "Open",
+            }
+        },
+        override_yaml=yml,
+    )
+    assert "Overridden prompt for PROJ-1." in spec.prompt
+
+
+def test_h3_non_string_prompt_file_is_rejected(tmp_path: Path) -> None:
+    yml = _write(
+        tmp_path / "a.yaml",
+        """
+        prompt_file: 42
+        """,
+    )
+    with pytest.raises(ConfigError, match="must be a string"):
+        load_agent(
+            "ticket_reader",
+            parameters={
+                "ticket": {
+                    "id": "X",
+                    "title": "t",
+                    "body": "",
+                    "labels": [],
+                    "status": "O",
+                }
+            },
+            override_yaml=yml,
+        )
+
+
+# ===========================================================================
+#  H4 — Docker resource limits
+# ===========================================================================
+
+
+def test_h4_sandbox_config_has_resource_limit_defaults() -> None:
+    from d3bs.core.config import SandboxConfig
+
+    cfg = SandboxConfig()
+    assert cfg.memory_limit == "2g"
+    assert cfg.cpu_limit == "2"
+    assert cfg.pids_limit == 512
+
+
+def test_h4_docker_argv_includes_resource_flags() -> None:
+    """Verify `DockerSandbox.start()` builds an argv that passes the limits
+    to `docker run`. We assert on the argv directly via a monkeypatched
+    `_run_host`."""
+    from d3bs.core.sandbox import ExecResult
+    from d3bs.core.sandbox.docker import DockerSandbox
+
+    captured: list[list[str]] = []
+
+    async def fake_run_host(self, argv, timeout=60.0, check=False):  # noqa: ARG001
+        captured.append(list(argv))
+        # First call = `docker run` — return container id.
+        return ExecResult(0, "cid-abc123def456\n", "")
+
+    import d3bs.core.sandbox.docker as dsmod
+
+    # Temporarily override _run_host.
+    sb = DockerSandbox(memory_limit="1g", cpu_limit="1.5", pids_limit=256)
+    dsmod.DockerSandbox._run_host = fake_run_host  # type: ignore[assignment]
+    try:
+        import asyncio
+
+        asyncio.run(sb.start())
+    finally:
+        # Restore original.
+        del dsmod.DockerSandbox._run_host
+
+    assert captured, "docker run was not invoked"
+    run_argv = captured[0]
+    assert "--memory" in run_argv and "1g" in run_argv
+    assert "--cpus" in run_argv and "1.5" in run_argv
+    assert "--pids-limit" in run_argv and "256" in run_argv
+
+
+def test_h4_none_values_skip_the_corresponding_flag() -> None:
+    """Callers can opt out of any limit individually (e.g. in tests)."""
+    from d3bs.core.sandbox import ExecResult
+    from d3bs.core.sandbox.docker import DockerSandbox
+
+    captured: list[list[str]] = []
+
+    async def fake_run_host(self, argv, timeout=60.0, check=False):  # noqa: ARG001
+        captured.append(list(argv))
+        return ExecResult(0, "cid-xyz\n", "")
+
+    import d3bs.core.sandbox.docker as dsmod
+
+    sb = DockerSandbox(memory_limit=None, cpu_limit=None, pids_limit=None)
+    dsmod.DockerSandbox._run_host = fake_run_host  # type: ignore[assignment]
+    try:
+        import asyncio
+
+        asyncio.run(sb.start())
+    finally:
+        del dsmod.DockerSandbox._run_host
+
+    run_argv = captured[0]
+    assert "--memory" not in run_argv
+    assert "--cpus" not in run_argv
+    assert "--pids-limit" not in run_argv

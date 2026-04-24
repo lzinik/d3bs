@@ -1,0 +1,280 @@
+"""Tests for the auth login/logout/status flow.
+
+Covers:
+  - credentials.py: store/load/delete/clear round-trips (mock keyring)
+  - auth_verify.py: Jira/GitLab verification with mocked HTTP
+  - config.py: resolve_config() three-tier cascade
+  - CLI: login/status/logout smoke tests (mock keyring + prompts)
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from textwrap import dedent
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+
+from d3bs.core.auth_verify import AuthVerifyError, verify_gitlab, verify_jira
+from d3bs.core.config import ConfigError, resolve_config
+from d3bs.core.credentials import (
+    SERVICE,
+    clear_all,
+    clear_provider,
+    get_stored_status,
+    load,
+    load_provider_config,
+    store,
+    store_gitlab,
+    store_jira,
+)
+
+
+# ===========================================================================
+#  credentials.py — keyring wrapper
+# ===========================================================================
+
+# We mock keyring at the module level so tests don't touch the real OS keyring.
+_FAKE_STORE: dict[str, dict[str, str]] = {}
+
+
+@pytest.fixture(autouse=True)
+def _mock_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace keyring with an in-memory dict for every test."""
+    _FAKE_STORE.clear()
+
+    def fake_set(service: str, key: str, value: str) -> None:
+        _FAKE_STORE.setdefault(service, {})[key] = value
+
+    def fake_get(service: str, key: str) -> str | None:
+        return _FAKE_STORE.get(service, {}).get(key)
+
+    def fake_delete(service: str, key: str) -> None:
+        store = _FAKE_STORE.get(service, {})
+        if key not in store:
+            import keyring.errors
+
+            raise keyring.errors.PasswordDeleteError(key)
+        del store[key]
+
+    monkeypatch.setattr("d3bs.core.credentials.keyring.set_password", fake_set)
+    monkeypatch.setattr("d3bs.core.credentials.keyring.get_password", fake_get)
+    monkeypatch.setattr("d3bs.core.credentials.keyring.delete_password", fake_delete)
+
+
+def test_store_and_load_round_trip() -> None:
+    store("test_key", "test_value")
+    assert load("test_key") == "test_value"
+
+
+def test_load_missing_returns_none() -> None:
+    assert load("nonexistent") is None
+
+
+def test_store_jira_basic() -> None:
+    store_jira("https://jira.example.com", "basic", "tok123", email="me@x.com")
+    assert load("jira_url") == "https://jira.example.com"
+    assert load("jira_auth_type") == "basic"
+    assert load("jira_email") == "me@x.com"
+    assert load("jira_token") == "tok123"
+
+
+def test_store_jira_bearer() -> None:
+    store_jira("https://jira.example.com", "bearer", "pat-xyz")
+    assert load("jira_auth_type") == "bearer"
+    assert load("jira_email") is None  # email cleared
+
+
+def test_store_gitlab() -> None:
+    store_gitlab("https://gitlab.example.com", "glpat-abc")
+    assert load("gitlab_url") == "https://gitlab.example.com"
+    assert load("gitlab_token") == "glpat-abc"
+
+
+def test_clear_provider_jira() -> None:
+    store_jira("https://jira.example.com", "bearer", "tok")
+    clear_provider("jira")
+    assert load("jira_url") is None
+    assert load("jira_token") is None
+
+
+def test_clear_all() -> None:
+    store_jira("https://jira.example.com", "bearer", "tok")
+    store_gitlab("https://gitlab.example.com", "glpat")
+    clear_all()
+    assert load("jira_url") is None
+    assert load("gitlab_url") is None
+
+
+def test_load_provider_config_jira_basic() -> None:
+    store_jira("https://jira.example.com", "basic", "tok", email="me@x.com")
+    cfg = load_provider_config("jira")
+    assert cfg is not None
+    assert cfg.url == "https://jira.example.com"
+    assert cfg.auth.type == "basic"
+    assert cfg.auth.username == "me@x.com"
+    assert cfg.auth.password == "tok"
+
+
+def test_load_provider_config_jira_bearer() -> None:
+    store_jira("https://jira.example.com", "bearer", "pat-xyz")
+    cfg = load_provider_config("jira")
+    assert cfg is not None
+    assert cfg.auth.type == "bearer"
+    assert cfg.auth.token == "pat-xyz"
+
+
+def test_load_provider_config_gitlab() -> None:
+    store_gitlab("https://gitlab.example.com", "glpat-abc")
+    cfg = load_provider_config("gitlab")
+    assert cfg is not None
+    assert cfg.url == "https://gitlab.example.com"
+    assert cfg.auth.type == "token"
+    assert cfg.auth.token == "glpat-abc"
+
+
+def test_load_provider_config_missing_returns_none() -> None:
+    assert load_provider_config("jira") is None
+    assert load_provider_config("gitlab") is None
+    assert load_provider_config("unknown") is None
+
+
+def test_get_stored_status() -> None:
+    store_jira("https://jira.example.com", "basic", "tok", email="me@x.com")
+    store_gitlab("https://gitlab.example.com", "glpat-abc")
+    status = get_stored_status()
+    assert "jira" in status
+    assert status["jira"]["url"] == "https://jira.example.com"
+    assert status["jira"]["has_token"] is True
+    assert status["jira"]["email"] == "me@x.com"
+    assert "gitlab" in status
+    assert status["gitlab"]["has_token"] is True
+
+
+def test_get_stored_status_empty() -> None:
+    assert get_stored_status() == {}
+
+
+# ===========================================================================
+#  auth_verify.py — test API calls (using MockTransport, no patching)
+# ===========================================================================
+
+
+async def test_verify_jira_success() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"displayName": "Test User", "emailAddress": "test@x.com"},
+        )
+
+    result = await verify_jira(
+        "https://jira.example.com",
+        "bearer",
+        "tok",
+        _transport=httpx.MockTransport(handler),
+    )
+    assert "Test User" in result
+
+
+async def test_verify_jira_401() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401)
+
+    with pytest.raises(AuthVerifyError, match="401"):
+        await verify_jira(
+            "https://jira.example.com",
+            "bearer",
+            "bad-tok",
+            _transport=httpx.MockTransport(handler),
+        )
+
+
+async def test_verify_gitlab_success() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"username": "testuser"})
+
+    result = await verify_gitlab(
+        "https://gitlab.example.com",
+        "glpat-abc",
+        _transport=httpx.MockTransport(handler),
+    )
+    assert "@testuser" in result
+
+
+async def test_verify_gitlab_401() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401)
+
+    with pytest.raises(AuthVerifyError, match="401"):
+        await verify_gitlab(
+            "https://gitlab.example.com",
+            "bad-tok",
+            _transport=httpx.MockTransport(handler),
+        )
+
+
+# ===========================================================================
+#  config.py — resolve_config() cascade
+# ===========================================================================
+
+
+def test_resolve_config_from_yaml(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        dedent(
+            """\
+            providers:
+              jira:
+                url: https://jira.example.com
+                auth:
+                  type: bearer
+                  token: yaml-token
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = resolve_config(config_path=cfg_file, env={})
+    assert cfg.providers["jira"].auth.token == "yaml-token"
+
+
+def test_resolve_config_from_env() -> None:
+    env = {
+        "JIRA_URL": "https://jira.example.com",
+        "JIRA_TOKEN": "env-token",
+        "GITLAB_URL": "https://gitlab.example.com",
+        "GITLAB_TOKEN": "gl-env-token",
+    }
+    cfg = resolve_config(env=env)
+    assert cfg.providers["jira"].auth.token == "env-token"
+
+
+def test_resolve_config_from_keyring() -> None:
+    store_jira("https://jira.example.com", "bearer", "kr-token")
+    store_gitlab("https://gitlab.example.com", "glpat-kr")
+    # No YAML, no env vars → should fall back to keyring.
+    cfg = resolve_config(env={})
+    assert cfg.providers["jira"].auth.token == "kr-token"
+    assert cfg.providers["gitlab"].auth.token == "glpat-kr"
+
+
+def test_resolve_config_no_sources_gives_helpful_error() -> None:
+    # No YAML, no env, no keyring → clear error message.
+    with pytest.raises(ConfigError, match="d3bs auth login"):
+        resolve_config(env={})
+
+
+def test_resolve_config_env_takes_precedence_over_keyring() -> None:
+    store_jira("https://jira.example.com", "bearer", "kr-token")
+    store_gitlab("https://gitlab.example.com", "glpat-kr")
+    env = {
+        "JIRA_URL": "https://jira-env.example.com",
+        "JIRA_TOKEN": "env-wins",
+        "GITLAB_URL": "https://gitlab-env.example.com",
+        "GITLAB_TOKEN": "gl-env-wins",
+    }
+    cfg = resolve_config(env=env)
+    # Env should win over keyring.
+    assert cfg.providers["jira"].auth.token == "env-wins"
+    assert cfg.providers["gitlab"].auth.token == "gl-env-wins"

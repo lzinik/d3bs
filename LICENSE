@@ -1,0 +1,31 @@
+Copyright (c) 2026 Luciano Zinik. All rights reserved.
+
+This source code is proprietary and confidential. It is made available
+to authorized collaborators of the `lzinik/d3bs` private GitHub
+repository for the sole purpose of contributing to and using the
+software within its intended scope.
+
+No license is granted — express or implied — to reproduce,
+redistribute, sublicense, sell, publicly display, or create derivative
+works of this software, in source or binary form, outside of that
+collaboration context. Access to the private repository does not by
+itself confer any such rights.
+
+Forks, mirrors, or copies of this repository beyond what GitHub's
+standard collaboration tooling permits to authorized members are
+prohibited without prior written consent from the copyright holder.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
+IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES,
+OR OTHER LIABILITY ARISING FROM THE USE OF, INABILITY TO USE, OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+---
+
+If you'd prefer a more permissive license later (MIT / Apache 2.0 /
+BSL), replace the text above. For most internal-tool-that-may-later-
+be-SaaS situations, the "All rights reserved" stance above is the
+safe default because it doesn't accidentally grant rights you may
+later want to charge for.

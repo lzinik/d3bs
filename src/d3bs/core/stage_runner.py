@@ -1,0 +1,228 @@
+"""Default `StageRunner` that drives `claude_agent_sdk.query()` for a stage.
+
+Responsibilities:
+  - Translate an `AgentSpec` (plus resolved stage inputs) into a
+    `ClaudeAgentOptions` configuration.
+  - Spin up a per-stage MCP tool server (`build_tool_server`) whose tools
+    close over a fresh `ToolCallCapture`.
+  - Resolve named hook handlers through `HANDLER_REGISTRY` (security whitelist).
+  - Consume the async message stream from `query()` until `ResultMessage`.
+  - Return a `StageResult` populated from either `capture.outputs`
+    (success) or `capture.escalation` (escalated).
+
+The actual SDK entrypoint is injectable (`sdk_query`) so tests can
+substitute a fake async iterator — no network, no subprocess, no Claude
+credentials needed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    Message,
+    ResultMessage,
+    TextBlock,
+    query as sdk_query_default,
+)
+
+from .agent_loader import AgentSpec
+from .handler_registry import RuntimeContext, build_hooks
+from .pipeline import StageResult, StageSpec
+from .sandbox import Sandbox
+from .tool_server import ToolCallCapture, build_tool_server
+
+_log = logging.getLogger(__name__)
+
+
+# Type alias for the injectable SDK query function.
+SdkQueryFn = Callable[..., AsyncIterator[Message]]
+
+
+class DefaultStageRunner:
+    """Runs a single LLM-backed stage via `claude_agent_sdk.query()`.
+
+    Parameters
+    ----------
+    default_model:
+        Applied when `AgentSpec.model is None`. Usually sourced from
+        `DevflowConfig.default_model`.
+    permission_mode:
+        Passed through to `ClaudeAgentOptions`. Defaults to `"bypassPermissions"`
+        because the sandbox + hooks + whitelist ARE the permission model —
+        adding interactive approvals on top would break daemon operation.
+    sdk_query:
+        Injected async iterator factory. Defaults to the real SDK entry point;
+        tests pass a fake.
+    preferred_test_command:
+        Optional test-runner command to seed the ``run_tests`` MCP tool's
+        per-sandbox detection cache. When non-empty, the implementer's
+        first ``run_tests`` call skips the usual `ls`-based sandbox
+        detection and uses this value directly. Supplied by the
+        orchestrator from the Tier-2 project-profile cache (see
+        :mod:`d3bs.core.cache.profile_cache`). Empty string = fall
+        back to live detection inside the sandbox (old behaviour).
+    """
+
+    def __init__(
+        self,
+        *,
+        default_model: str = "claude-sonnet-4-5",
+        permission_mode: str = "bypassPermissions",
+        sdk_query: SdkQueryFn = sdk_query_default,
+        include_assistant_text: bool = False,
+        known_secrets: list[str] | None = None,
+        preferred_test_command: str = "",
+    ) -> None:
+        self._default_model = default_model
+        self._permission_mode = permission_mode
+        self._sdk_query = sdk_query
+        # Including all assistant turn text in StageResult.outputs bloats logs
+        # and isn't used by any current pipeline stage. Opt-in only.
+        self._include_assistant_text = include_assistant_text
+        # Provider tokens / other known secrets. Threaded into `RuntimeContext`
+        # so the PostToolUse `scrub_secrets` hook can redact them from tool
+        # output before the LLM's next turn ships back to Anthropic.
+        self._known_secrets: list[str] = list(known_secrets or [])
+        # Cached tech-stack fact forwarded to `build_tool_server` on every
+        # stage call. Empty string = no hint; the tool falls back to
+        # sandbox-side detection as before.
+        self._preferred_test_command = preferred_test_command
+
+    async def __call__(
+        self,
+        stage: StageSpec,
+        agent_spec: AgentSpec | None,
+        inputs: dict[str, Any],
+        sandbox: Sandbox | None,
+    ) -> StageResult:
+        if agent_spec is None:
+            return StageResult(
+                status="failed",
+                error=(
+                    f"Stage {stage.id!r} has no agent and no non-LLM runner is "
+                    "wired up in DefaultStageRunner. Register one via a "
+                    "specialised runner (e.g. validator)."
+                ),
+            )
+
+        # Re-render the system prompt with live stage inputs. Upstream stage
+        # outputs aren't known when the orchestrator first calls `load_agent`;
+        # this is the point where the prompt becomes authoritative.
+        try:
+            rendered_spec = agent_spec.render_with(inputs)
+        except Exception as e:  # noqa: BLE001 — template rendering failure
+            return StageResult(
+                status="failed",
+                error=f"stage {stage.id!r} prompt re-render failed: {e}",
+            )
+
+        runtime_ctx = RuntimeContext(
+            sandbox=sandbox,
+            known_secrets=list(self._known_secrets),
+        )
+        try:
+            hooks = build_hooks(rendered_spec, runtime_ctx)
+        except Exception as e:  # noqa: BLE001 — bubble up as stage failure
+            return StageResult(status="failed", error=f"hook binding failed: {e}")
+
+        capture = ToolCallCapture()
+        # S1/T1: only register the tools this agent actually whitelists. Keeps
+        # attack surface minimal and eliminates unused tool-schema token cost.
+        # `preferred_test_command` pre-seeds the run_tests detection cache
+        # from the Tier-2 project profile (empty string = no seed; live
+        # detection runs on first call as before).
+        mcp_servers, _server_cfg = build_tool_server(
+            capture,
+            sandbox,
+            allowed_tools=list(rendered_spec.tools),
+            preferred_test_command=self._preferred_test_command,
+        )
+
+        options = ClaudeAgentOptions(
+            system_prompt=rendered_spec.prompt,
+            allowed_tools=list(rendered_spec.tools),
+            mcp_servers=mcp_servers,
+            model=rendered_spec.model or self._default_model,
+            permission_mode=self._permission_mode,
+            max_turns=rendered_spec.max_iterations,
+            hooks=hooks,
+            cwd=sandbox.workspace_path() if sandbox else None,
+        )
+
+        collect_text = self._include_assistant_text
+
+        async def _drive_query() -> tuple[list[str], ResultMessage | None]:
+            # T2: only walk AssistantMessage blocks when the caller opted in
+            # to `include_assistant_text`. For the common (opt-out) case, we
+            # skip iteration entirely and save both CPU and memory on long
+            # think-heavy runs where the LLM emits a lot of text blocks.
+            assistant_texts: list[str] = []
+            result_message: ResultMessage | None = None
+            async for msg in self._sdk_query(prompt="Begin.", options=options):
+                if isinstance(msg, ResultMessage):
+                    result_message = msg
+                elif collect_text and isinstance(msg, AssistantMessage):
+                    for block in msg.content:
+                        if isinstance(block, TextBlock):
+                            assistant_texts.append(block.text)
+            return assistant_texts, result_message
+
+        # S2: wall-clock timeout from AgentSpec.timeout_seconds (if set).
+        try:
+            if rendered_spec.timeout_seconds is not None:
+                assistant_texts, result_message = await asyncio.wait_for(
+                    _drive_query(), timeout=rendered_spec.timeout_seconds
+                )
+            else:
+                assistant_texts, result_message = await _drive_query()
+        except asyncio.TimeoutError:
+            return StageResult(
+                status="failed",
+                error=(
+                    f"Stage {stage.id!r} exceeded agent timeout_seconds="
+                    f"{rendered_spec.timeout_seconds}"
+                ),
+            )
+        except Exception as e:  # noqa: BLE001
+            return StageResult(status="failed", error=f"SDK query raised: {e}")
+
+        # --- terminal state resolution ---
+
+        # T2: `assistant_text` is opt-in. By default, pipeline outputs are
+        # just the structured capture — the raw LLM prose is noise for most
+        # stages and bloats logs/snapshots.
+        def _outputs_with_extras(extras: dict[str, Any]) -> dict[str, Any]:
+            merged: dict[str, Any] = {**capture.outputs, **extras}
+            if self._include_assistant_text:
+                merged["assistant_text"] = "\n".join(assistant_texts)
+            return merged
+
+        if capture.escalation is not None:
+            return StageResult(
+                status="escalated",
+                outputs=_outputs_with_extras(
+                    {
+                        "escalation_reason": capture.escalation.reason,
+                        "escalation_severity": capture.escalation.severity,
+                    }
+                ),
+                error=f"agent escalated: {capture.escalation.reason}",
+            )
+
+        if result_message is not None and result_message.is_error:
+            return StageResult(
+                status="failed",
+                error=f"SDK reported error: {getattr(result_message, 'result', 'unknown')}",
+                outputs=capture.outputs,
+            )
+
+        return StageResult(status="ok", outputs=_outputs_with_extras({}))
+
+
+__all__ = ["DefaultStageRunner"]

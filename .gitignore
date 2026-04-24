@@ -1,0 +1,63 @@
+# ---------------------------------------------------------------------------
+# Python / venv / bytecode
+# ---------------------------------------------------------------------------
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+*.eggs/
+dist/
+build/
+pip-wheel-metadata/
+
+# ---------------------------------------------------------------------------
+# Tooling caches
+# ---------------------------------------------------------------------------
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+htmlcov/
+
+# ---------------------------------------------------------------------------
+# Local configuration / secrets
+# ---------------------------------------------------------------------------
+# Any .env that might leak tokens / DB URLs into the repo. d3bs reads
+# credentials from the OS keyring (`d3bs auth login`) or env vars at
+# runtime — never from a committed file.
+.env
+.env.*
+!.env.example
+
+# SQLite used by the planned daemon idempotency / session store.
+*.sqlite
+*.sqlite-journal
+*.db
+
+# Claude Code's per-user settings (allowlisted permissions, etc.) —
+# machine-local, should never be shared.
+.claude/settings.local.json
+
+# ---------------------------------------------------------------------------
+# IDE / editor state
+# ---------------------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ---------------------------------------------------------------------------
+# OS artefacts
+# ---------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+
+# ---------------------------------------------------------------------------
+# Scratch / logs — keep the repo signal-to-noise high
+# ---------------------------------------------------------------------------
+*.log
+tasks/scratch/
