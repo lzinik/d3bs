@@ -25,6 +25,7 @@ from typing import Any
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
+    HookMatcher,
     Message,
     ResultMessage,
     TextBlock,
@@ -42,6 +43,56 @@ _log = logging.getLogger(__name__)
 
 # Type alias for the injectable SDK query function.
 SdkQueryFn = Callable[..., AsyncIterator[Message]]
+
+
+# ----------------------------------------------------------------------------
+#  PreCompact hook — injects agent-specific summary instructions
+# ----------------------------------------------------------------------------
+
+_COMPACTION_INSTRUCTIONS: dict[str, str] = {
+    "implementer": (
+        "Summarise exactly: which files you modified (full paths), "
+        "the key logic changes made, test outcomes (pass/fail/skip count), "
+        "and what still needs to be done. Be specific — file paths and "
+        "function names matter."
+    ),
+    "context_gatherer": (
+        "Summarise: the relevant files found (with paths), the "
+        "architectural pattern identified, and the proposed implementation "
+        "approach. Include any scope split items."
+    ),
+}
+
+_DEFAULT_COMPACTION_INSTRUCTIONS = (
+    "Summarise the work completed so far and what remains to do, "
+    "focusing on decisions made and their reasoning."
+)
+
+
+def _make_precompact_hook(stage_id: str) -> Callable:
+    """Return a PreCompact hook that logs and injects agent-specific summary instructions."""
+
+    instructions = _COMPACTION_INSTRUCTIONS.get(stage_id, _DEFAULT_COMPACTION_INSTRUCTIONS)
+
+    async def _hook(hook_input: dict, context: Any, agent: Any) -> dict:  # noqa: ARG001
+        trigger = hook_input.get("trigger", "auto")
+        _log.info(
+            "PreCompact hook fired for stage %r (trigger=%s); injecting summary instructions.",
+            stage_id,
+            trigger,
+        )
+        return {"decision": "continue", "custom_instructions": instructions}
+
+    return _hook
+
+
+async def _stop_hook(hook_input: dict, context: Any, agent: Any) -> dict:  # noqa: ARG001
+    """Stop hook — logs token usage for observability. No compaction logic."""
+    _log.info(
+        "Stage stop hook fired (stop_hook_active=%s)",
+        hook_input.get("stop_hook_active"),
+    )
+    return {}
 
 
 class DefaultStageRunner:
@@ -144,6 +195,15 @@ class DefaultStageRunner:
             preferred_test_command=self._preferred_test_command,
         )
 
+        # Merge PreCompact and Stop hooks into the handler-registry-provided hooks.
+        precompact_matcher = HookMatcher(hooks=[_make_precompact_hook(stage.id)])
+        stop_matcher = HookMatcher(hooks=[_stop_hook])
+        all_hooks: dict[str, list[HookMatcher]] = {
+            **hooks,
+            "PreCompact": [*hooks.get("PreCompact", []), precompact_matcher],
+            "Stop": [*hooks.get("Stop", []), stop_matcher],
+        }
+
         options = ClaudeAgentOptions(
             system_prompt=rendered_spec.prompt,
             allowed_tools=list(rendered_spec.tools),
@@ -151,7 +211,7 @@ class DefaultStageRunner:
             model=rendered_spec.model or self._default_model,
             permission_mode=self._permission_mode,
             max_turns=rendered_spec.max_iterations,
-            hooks=hooks,
+            hooks=all_hooks,
             cwd=sandbox.workspace_path() if sandbox else None,
         )
 
@@ -222,7 +282,12 @@ class DefaultStageRunner:
                 outputs=capture.outputs,
             )
 
-        return StageResult(status="ok", outputs=_outputs_with_extras({}))
+        token_usage = getattr(result_message, "usage", None) if result_message else None
+        return StageResult(
+            status="ok",
+            outputs=_outputs_with_extras({}),
+            token_usage=token_usage,
+        )
 
 
 __all__ = ["DefaultStageRunner"]

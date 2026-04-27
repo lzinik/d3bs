@@ -583,7 +583,7 @@ async def test_t5_orchestrator_closes_only_its_own_clients(monkeypatch) -> None:
     monkeypatch.setattr(orch_mod, "GitLabClient", _TrackedGitLab)
     monkeypatch.setattr(orch_mod, "DockerSandbox", lambda **_kw: _FakeSandbox())
 
-    async def fake_run(spec, *, event, agents, runner, sandbox=None):  # noqa: ARG001
+    async def fake_run(spec, *, event, agents, runner, sandbox=None, **_kwargs):  # noqa: ARG001
         return PipelineResult(pipeline_name="solve_ticket", status="ok")
 
     monkeypatch.setattr(orch_mod, "run_pipeline", fake_run)

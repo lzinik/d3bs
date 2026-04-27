@@ -31,6 +31,11 @@ from .core.cache.clone_cache import (
     copy_into as _copy_cache_into,
     ensure_warm_clone as _ensure_warm_clone,
 )
+from .core.cache.context_cache import (
+    is_context_fresh,
+    load_context,
+    store_context,
+)
 from .core.cache.profile_cache import (
     ProjectProfile,
     load_or_detect as _load_or_detect_profile,
@@ -407,13 +412,62 @@ async def solve_ticket(
             "skip_tests": skip_tests,
         }
 
+        # ----- Context cache (Tier 3) -----------------------------------------
+        # If the context_gatherer output is cached and still fresh (ticket
+        # unchanged, referenced files unchanged), inject it as a pre-computed
+        # stage result so the pipeline skips the real context_gatherer LLM call.
+        ticket_updated_at: str | None = getattr(ticket, "updated_at", None)
+        if ticket_updated_at and hasattr(ticket_updated_at, "isoformat"):
+            ticket_updated_at = ticket_updated_at.isoformat()
+        context_cache_hit: dict | None = None
+        if use_cache:
+            try:
+                cached_ctx = await load_context(
+                    repo,
+                    ticket_id,
+                    cache_root_override=config.sandbox.cache_root,
+                )
+                if cached_ctx and is_context_fresh(
+                    cached_ctx,
+                    ticket_updated_at,
+                    Path(sandbox.workspace_path()),
+                ):
+                    log.info("context cache: hit for ticket %s", ticket_id)
+                    context_cache_hit = cached_ctx.outputs
+                else:
+                    log.info("context cache: %s", "stale" if cached_ctx else "miss")
+            except Exception as e:  # noqa: BLE001
+                log.warning(
+                    "Context cache load failed (%s); running context_gatherer.", e
+                )
+
         pipeline_result = await run_pipeline(
             pipeline_spec,
             event=event,
             agents=agents,
             runner=dispatcher,
             sandbox=sandbox,
+            pre_computed_stages=(
+                {"context_gatherer": context_cache_hit} if context_cache_hit else None
+            ),
         )
+
+        # ----- Store context_gatherer outputs to Tier-3 cache on success -----
+        if use_cache and pipeline_result.status == "ok":
+            ctx_stage = pipeline_result.stages.get("context_gatherer")
+            if ctx_stage and ctx_stage.outputs:
+                try:
+                    await store_context(
+                        repo,
+                        ticket_id,
+                        ctx_stage.outputs,
+                        workspace=Path(sandbox.workspace_path()),
+                        ticket_updated_at=ticket_updated_at,
+                        cache_root_override=config.sandbox.cache_root,
+                    )
+                    log.info("context cache: stored for ticket %s", ticket_id)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Context cache store failed (%s); continuing.", e)
 
         # ----- Terminal side effects -------------------------------------
 

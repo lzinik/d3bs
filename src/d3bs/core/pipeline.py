@@ -164,6 +164,8 @@ class StageResult:
     error: str | None = None
     # Number of attempts used (1 = succeeded on first try).
     attempts: int = 1
+    # Token usage from the underlying LLM call, if available.
+    token_usage: dict[str, Any] | None = None
 
 
 @dataclass
@@ -409,6 +411,7 @@ async def run_pipeline(
     agents: dict[str, AgentSpec],
     runner: StageRunner,
     sandbox: Sandbox | None = None,
+    pre_computed_stages: dict[str, dict[str, Any]] | None = None,
 ) -> PipelineResult:
     """Run a pipeline to completion.
 
@@ -425,11 +428,26 @@ async def run_pipeline(
     sandbox:
         A pre-started Sandbox, or None. Stages with `needs_sandbox: true`
         require this to be non-None.
+    pre_computed_stages:
+        Optional mapping of stage id → pre-computed outputs dict. When a
+        stage's id is present here, the pipeline injects a synthetic
+        ``StageResult(status="ok", outputs=<value>)`` and skips execution.
+        Used by the orchestrator to inject Tier-3 context cache hits so the
+        real LLM call is bypassed without modifying the pipeline YAML.
     """
     ctx: dict[str, Any] = {"event": event, "stages": {}}
     result = PipelineResult(pipeline_name=spec.name, status="ok")
+    _pre = pre_computed_stages or {}
 
     for stage in spec.stages:
+        # 0. pre-computed injection (Tier-3 cache hit)
+        if stage.id in _pre:
+            _log.info("stage %s: using pre-computed outputs (cache hit)", stage.id)
+            sr = StageResult(status="ok", outputs=_pre[stage.id])
+            result.stages[stage.id] = sr
+            ctx["stages"][stage.id] = {"status": sr.status, "outputs": sr.outputs}
+            continue
+
         # 1. skip_if
         if stage.skip_if is not None and _eval_skip_if(stage.skip_if, ctx):
             _log.info("stage %s skipped (skip_if=%r)", stage.id, stage.skip_if)

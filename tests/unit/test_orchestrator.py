@@ -174,7 +174,7 @@ def _make_fake_pipeline_runner(pipeline_result: PipelineResult):
     """Replace `run_pipeline` in the orchestrator with a fake that returns
     a pre-baked PipelineResult."""
 
-    async def fake_run(spec, *, event, agents, runner, sandbox=None):  # noqa: ARG001
+    async def fake_run(spec, *, event, agents, runner, sandbox=None, **_kwargs):  # noqa: ARG001
         return pipeline_result
 
     return fake_run
