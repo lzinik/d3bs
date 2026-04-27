@@ -16,6 +16,7 @@ from pathlib import Path
 import typer
 
 from .core.config import ConfigError, config_from_env, load_config, resolve_config
+from .core.log import setup_logging
 from .core.providers import RepoRef
 from .orchestrator import handle_comments, solve_ticket
 
@@ -26,11 +27,8 @@ app = typer.Typer(
 )
 
 
-def _setup_logging(verbose: bool) -> None:
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s %(message)s",
-    )
+def _setup_logging(verbose: bool, log_format: str = "text") -> None:
+    setup_logging(verbose=verbose, json_format=(log_format == "json"))
 
 
 def _parse_repo(repo_str: str, default_host: str | None = None) -> RepoRef:
@@ -259,9 +257,10 @@ def solve(
         ),
     ),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
+    log_format: str = typer.Option("text", "--log-format", help="Log output format: text (default) or json.", envvar="D3BS_LOG_FORMAT"),
 ) -> None:
     """Read a ticket, implement the fix in a sandbox, and open an MR."""
-    _setup_logging(verbose)
+    _setup_logging(verbose, log_format)
 
     try:
         config = resolve_config(config_path=config_path)
@@ -317,6 +316,7 @@ def comments(
         help="Directory with `agents/*.yaml` and/or `pipelines/*.yaml` overlays.",
     ),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
+    log_format: str = typer.Option("text", "--log-format", help="Log output format: text (default) or json.", envvar="D3BS_LOG_FORMAT"),
 ) -> None:
     """Process unresolved review comments on an MR.
 
@@ -324,7 +324,7 @@ def comments(
     disagreement_stylistic / disagreement_safety), applies the change
     or posts a reply, and pushes any edits back to the MR's source branch.
     """
-    _setup_logging(verbose)
+    _setup_logging(verbose, log_format)
 
     try:
         config = resolve_config(config_path=config_path)
@@ -654,6 +654,7 @@ def agent_run(
     ),
     config_path: Path | None = typer.Option(None, "--config"),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
+    log_format: str = typer.Option("text", "--log-format", help="Log output format: text (default) or json.", envvar="D3BS_LOG_FORMAT"),
 ) -> None:
     """Run a single built-in agent with auto-resolved parameters.
 
@@ -671,7 +672,7 @@ def agent_run(
 
     from .agent_runner import run_agent
 
-    _setup_logging(verbose)
+    _setup_logging(verbose, log_format)
 
     try:
         config = resolve_config(config_path=config_path)
@@ -899,6 +900,7 @@ def run_preset(
     ),
     config_path: Path | None = typer.Option(None, "--config"),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
+    log_format: str = typer.Option("text", "--log-format", help="Log output format: text (default) or json.", envvar="D3BS_LOG_FORMAT"),
 ) -> None:
     """Run a named mini-pipeline.
 
@@ -914,7 +916,7 @@ def run_preset(
 
     from .agent_runner import run_agent
 
-    _setup_logging(verbose)
+    _setup_logging(verbose, log_format)
 
     try:
         config = resolve_config(config_path=config_path)
@@ -1002,9 +1004,10 @@ def start(
     ),
     config_path: Path | None = typer.Option(None, "--config", help="Path to config YAML."),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
+    log_format: str = typer.Option("text", "--log-format", help="Log output format: text (default) or json.", envvar="D3BS_LOG_FORMAT"),
 ) -> None:
     """Start the d3bs daemon (webhook server + worker pool)."""
-    _setup_logging(verbose)
+    _setup_logging(verbose, log_format)
 
     try:
         config = resolve_config(config_path=config_path)

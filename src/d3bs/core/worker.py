@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import traceback
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from .config import DevflowConfig
+from .log import log_event
 from .providers import RepoRef
 from .queue import EventQueue
 from .webhooks import PipelineEvent
@@ -126,6 +128,7 @@ class WorkerPool:
 
         async with lock:
             self.status_counts["running"] += 1
+            _t0 = time.monotonic()
             try:
                 await self._dispatch(event)
                 self.status_counts["completed"] += 1
@@ -137,6 +140,14 @@ class WorkerPool:
                     event.event_type,
                     traceback.format_exc(),
                 )
+                log_event(
+                    _log, logging.ERROR, "worker.error",
+                    event_type=event.event_type,
+                    event_id=event.event_id,
+                    ticket_id=event.ticket_id,
+                    repo=event.repo_path,
+                    duration_ms=int((time.monotonic() - _t0) * 1000),
+                )
                 await self._post_needs_human(event)
             finally:
                 self.status_counts["running"] -= 1
@@ -145,22 +156,26 @@ class WorkerPool:
         """Route to solve_ticket or handle_comments based on event_type."""
         # Use module-level references (imported above) so tests can patch them.
         repo = self._build_repo_ref(event)
+        _t0 = time.monotonic()
 
         if event.event_type == "jira.ticket_triggered":
             if not event.ticket_id:
                 raise ValueError(f"Event {event.event_id} has no ticket_id")
-            _log.info(
-                "Dispatching solve_ticket for %s (event %s)",
-                event.ticket_id,
-                event.event_id,
+            log_event(
+                _log, logging.INFO, "worker.dispatch",
+                event_type=event.event_type, event_id=event.event_id,
+                ticket_id=event.ticket_id, repo=event.repo_path,
             )
             result = await solve_ticket(
                 event.ticket_id,
                 repo=repo,
                 config=self._config,
             )
-            _log.info(
-                "solve_ticket %s finished: %s", event.ticket_id, result.status
+            log_event(
+                _log, logging.INFO, "worker.complete",
+                event_type=event.event_type, ticket_id=event.ticket_id,
+                repo=event.repo_path, status=result.status,
+                duration_ms=int((time.monotonic() - _t0) * 1000),
             )
             if self._session_store and result.status in ("merged-ready", "escalated", "failed"):
                 await self._session_store.record_completion(event.ticket_id)
@@ -168,18 +183,21 @@ class WorkerPool:
         elif event.event_type == "gitlab.note_added":
             if not event.mr_id:
                 raise ValueError(f"Event {event.event_id} has no mr_id")
-            _log.info(
-                "Dispatching handle_comments for MR %s (event %s)",
-                event.mr_id,
-                event.event_id,
+            log_event(
+                _log, logging.INFO, "worker.dispatch",
+                event_type=event.event_type, event_id=event.event_id,
+                mr_id=event.mr_id, repo=event.repo_path,
             )
             result = await handle_comments(
                 event.mr_id,
                 repo=repo,
                 config=self._config,
             )
-            _log.info(
-                "handle_comments MR %s finished: %s", event.mr_id, result.status
+            log_event(
+                _log, logging.INFO, "worker.complete",
+                event_type=event.event_type, mr_id=event.mr_id,
+                repo=event.repo_path, status=result.status,
+                duration_ms=int((time.monotonic() - _t0) * 1000),
             )
 
         else:

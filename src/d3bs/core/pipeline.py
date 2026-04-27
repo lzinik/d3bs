@@ -21,6 +21,7 @@ canned dict of outputs.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +34,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .agent_loader import AgentSpec
 from .config import ConfigError, _read_yaml_bounded, _walk_and_expand
+from .log import log_event
 from .sandbox import Sandbox
 
 _log = logging.getLogger(__name__)
@@ -439,10 +441,23 @@ async def run_pipeline(
     result = PipelineResult(pipeline_name=spec.name, status="ok")
     _pre = pre_computed_stages or {}
 
+    pipeline_t0 = time.monotonic()
+    log_event(
+        _log,
+        logging.INFO,
+        "pipeline.start",
+        pipeline=spec.name,
+    )
+
     for stage in spec.stages:
         # 0. pre-computed injection (Tier-3 cache hit)
         if stage.id in _pre:
-            _log.info("stage %s: using pre-computed outputs (cache hit)", stage.id)
+            log_event(
+                _log,
+                logging.INFO,
+                "stage.cache_hit",
+                stage=stage.id,
+            )
             sr = StageResult(status="ok", outputs=_pre[stage.id])
             result.stages[stage.id] = sr
             ctx["stages"][stage.id] = {"status": sr.status, "outputs": sr.outputs}
@@ -450,7 +465,13 @@ async def run_pipeline(
 
         # 1. skip_if
         if stage.skip_if is not None and _eval_skip_if(stage.skip_if, ctx):
-            _log.info("stage %s skipped (skip_if=%r)", stage.id, stage.skip_if)
+            log_event(
+                _log,
+                logging.INFO,
+                "stage.skip",
+                stage=stage.id,
+                reason=f"skip_if={stage.skip_if!r}",
+            )
             sr = StageResult(status="skipped")
             result.stages[stage.id] = sr
             ctx["stages"][stage.id] = {
@@ -487,6 +508,8 @@ async def run_pipeline(
         # 5. run with retry (includes feedback_to loop)
         attempt = 0
         stage_result: StageResult | None = None
+        stage_t0 = time.monotonic()
+        log_event(_log, logging.INFO, "stage.start", stage=stage.id)
         while True:
             attempt += 1
             try:
@@ -501,11 +524,13 @@ async def run_pipeline(
             if attempt > stage.retry.max:
                 break  # exhausted retries
 
-            _log.warning(
-                "stage %s attempt %d failed (%s); retrying",
-                stage.id,
-                attempt,
-                stage_result.error,
+            log_event(
+                _log,
+                logging.WARNING,
+                "stage.retry",
+                stage=stage.id,
+                attempt=attempt,
+                error=stage_result.error,
             )
 
             # --- feedback_to loop ---
@@ -551,6 +576,7 @@ async def run_pipeline(
 
         assert stage_result is not None  # loop guarantees this
         stage_result.attempts = attempt
+        stage_duration_ms = int((time.monotonic() - stage_t0) * 1000)
 
         # 6. on retry exhaustion
         if stage_result.status != "ok":
@@ -572,6 +598,15 @@ async def run_pipeline(
             }
             result.status = stage_result.status
             result.error = f"Stage {stage.id} escalated: {stage_result.error}"
+            log_event(
+                _log,
+                logging.ERROR,
+                "stage.escalate",
+                stage=stage.id,
+                error=stage_result.error,
+                attempts=attempt,
+                duration_ms=stage_duration_ms,
+            )
             return result
 
         # 7. validate declared outputs are present (informational only — we
@@ -583,10 +618,34 @@ async def run_pipeline(
                 "stage %s did not produce declared outputs: %s", stage.id, missing
             )
 
+        # Unpack token usage for structured logging (may be None for non-LLM stages).
+        tu = stage_result.token_usage or {}
+        log_event(
+            _log,
+            logging.INFO,
+            "stage.complete",
+            stage=stage.id,
+            status=stage_result.status,
+            duration_ms=stage_duration_ms,
+            attempts=attempt,
+            token_input=tu.get("input_tokens"),
+            token_output=tu.get("output_tokens"),
+            token_cache_read=tu.get("cache_read_input_tokens"),
+        )
+
         result.stages[stage.id] = stage_result
         ctx["stages"][stage.id] = {
             "status": stage_result.status,
             "outputs": stage_result.outputs,
         }
 
+    pipeline_duration_ms = int((time.monotonic() - pipeline_t0) * 1000)
+    log_event(
+        _log,
+        logging.INFO,
+        "pipeline.complete",
+        pipeline=spec.name,
+        status=result.status,
+        duration_ms=pipeline_duration_ms,
+    )
     return result

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -34,6 +35,7 @@ from claude_agent_sdk import (
 
 from .agent_loader import AgentSpec
 from .handler_registry import RuntimeContext, build_hooks
+from .log import log_event
 from .pipeline import StageResult, StageSpec
 from .sandbox import Sandbox
 from .tool_server import ToolCallCapture, build_tool_server
@@ -76,10 +78,12 @@ def _make_precompact_hook(stage_id: str) -> Callable:
 
     async def _hook(hook_input: dict, context: Any, agent: Any) -> dict:  # noqa: ARG001
         trigger = hook_input.get("trigger", "auto")
-        _log.info(
-            "PreCompact hook fired for stage %r (trigger=%s); injecting summary instructions.",
-            stage_id,
-            trigger,
+        log_event(
+            _log,
+            logging.INFO,
+            "stage.compaction",
+            stage=stage_id,
+            trigger=trigger,
         )
         return {"decision": "continue", "custom_instructions": instructions}
 
@@ -88,9 +92,11 @@ def _make_precompact_hook(stage_id: str) -> Callable:
 
 async def _stop_hook(hook_input: dict, context: Any, agent: Any) -> dict:  # noqa: ARG001
     """Stop hook — logs token usage for observability. No compaction logic."""
-    _log.info(
-        "Stage stop hook fired (stop_hook_active=%s)",
-        hook_input.get("stop_hook_active"),
+    log_event(
+        _log,
+        logging.DEBUG,
+        "stage.stop",
+        stop_hook_active=hook_input.get("stop_hook_active"),
     )
     return {}
 
@@ -234,6 +240,7 @@ class DefaultStageRunner:
             return assistant_texts, result_message
 
         # S2: wall-clock timeout from AgentSpec.timeout_seconds (if set).
+        sdk_t0 = time.monotonic()
         try:
             if rendered_spec.timeout_seconds is not None:
                 assistant_texts, result_message = await asyncio.wait_for(
@@ -251,6 +258,7 @@ class DefaultStageRunner:
             )
         except Exception as e:  # noqa: BLE001
             return StageResult(status="failed", error=f"SDK query raised: {e}")
+        sdk_duration_ms = int((time.monotonic() - sdk_t0) * 1000)
 
         # --- terminal state resolution ---
 
@@ -283,6 +291,21 @@ class DefaultStageRunner:
             )
 
         token_usage = getattr(result_message, "usage", None) if result_message else None
+        tu = token_usage if isinstance(token_usage, dict) else (
+            token_usage.__dict__ if token_usage is not None else {}
+        )
+        log_event(
+            _log,
+            logging.INFO,
+            "stage.sdk_complete",
+            stage=stage.id,
+            model=rendered_spec.model or self._default_model,
+            duration_ms=sdk_duration_ms,
+            token_input=tu.get("input_tokens"),
+            token_output=tu.get("output_tokens"),
+            token_cache_read=tu.get("cache_read_input_tokens"),
+            token_cache_write=tu.get("cache_creation_input_tokens"),
+        )
         return StageResult(
             status="ok",
             outputs=_outputs_with_extras({}),

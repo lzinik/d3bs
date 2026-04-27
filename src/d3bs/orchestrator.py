@@ -20,6 +20,7 @@ this file — the LLM agents never call networked tools. This is the
 from __future__ import annotations
 
 import logging
+import time
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,6 +52,7 @@ from .core.pipeline import (
 from .core.providers import MR, RepoRef, ReviewComment, Ticket
 from .core.providers.gitlab import GitLabClient
 from .core.providers.jira import JiraClient
+from .core.log import log_event
 from .core.runners.diff_capture import make_diff_capture_runner
 from .core.runners.validator import make_validator_runner
 from .core.sandbox.docker import DockerSandbox
@@ -184,6 +186,12 @@ async def solve_ticket(
     # (helpers that embed `ticket.id` in the message themselves) are left
     # alone — they're already identifiable.
     log = _ticket_log(ticket_id)
+    _solve_t0 = time.monotonic()
+    log_event(
+        _log, logging.INFO, "solve.start",
+        ticket_id=ticket_id,
+        repo=repo.full_path,
+    )
 
     # Track which clients we own so we only aclose() ours (T5 fix).
     owned_jira = False
@@ -263,22 +271,24 @@ async def solve_ticket(
                     refresh=refresh_cache,
                 )
                 if cache_status != "bypass":
-                    log.info(
-                        "clone cache: %s (warm at %s)",
-                        cache_status,
-                        cached_path,
+                    log_event(
+                        _log, logging.INFO, "solve.cache",
+                        tier="clone", status=cache_status,
+                        ticket_id=ticket_id, repo=repo.full_path,
                     )
                     await _copy_cache_into(cached_path, sandbox_workspace)
                     cold_clone = False
                 else:
-                    log.info(
-                        "clone cache: bypass (lock contention); falling back "
-                        "to cold clone"
+                    log_event(
+                        _log, logging.WARNING, "solve.cache",
+                        tier="clone", status="bypass",
+                        ticket_id=ticket_id, repo=repo.full_path,
                     )
             except Exception as e:  # noqa: BLE001 — never fail solve on cache
-                log.warning(
-                    "Warm-clone path failed (%s); falling back to cold clone.",
-                    e,
+                log_event(
+                    _log, logging.WARNING, "solve.cache",
+                    tier="clone", status="error", error=str(e),
+                    ticket_id=ticket_id, repo=repo.full_path,
                 )
         if cold_clone:
             log.info(
@@ -432,13 +442,24 @@ async def solve_ticket(
                     ticket_updated_at,
                     Path(sandbox.workspace_path()),
                 ):
-                    log.info("context cache: hit for ticket %s", ticket_id)
+                    log_event(
+                        _log, logging.INFO, "solve.cache",
+                        tier="context", status="hit",
+                        ticket_id=ticket_id, repo=repo.full_path,
+                    )
                     context_cache_hit = cached_ctx.outputs
                 else:
-                    log.info("context cache: %s", "stale" if cached_ctx else "miss")
+                    _ctx_status = "stale" if cached_ctx else "miss"
+                    log_event(
+                        _log, logging.INFO, "solve.cache",
+                        tier="context", status=_ctx_status,
+                        ticket_id=ticket_id, repo=repo.full_path,
+                    )
             except Exception as e:  # noqa: BLE001
-                log.warning(
-                    "Context cache load failed (%s); running context_gatherer.", e
+                log_event(
+                    _log, logging.WARNING, "solve.cache",
+                    tier="context", status="error", error=str(e),
+                    ticket_id=ticket_id, repo=repo.full_path,
                 )
 
         pipeline_result = await run_pipeline(
@@ -465,15 +486,29 @@ async def solve_ticket(
                         ticket_updated_at=ticket_updated_at,
                         cache_root_override=config.sandbox.cache_root,
                     )
-                    log.info("context cache: stored for ticket %s", ticket_id)
+                    log_event(
+                        _log, logging.INFO, "solve.cache",
+                        tier="context", status="stored",
+                        ticket_id=ticket_id, repo=repo.full_path,
+                    )
                 except Exception as e:  # noqa: BLE001
-                    log.warning("Context cache store failed (%s); continuing.", e)
+                    log_event(
+                        _log, logging.WARNING, "solve.cache",
+                        tier="context", status="store_error", error=str(e),
+                        ticket_id=ticket_id, repo=repo.full_path,
+                    )
 
         # ----- Terminal side effects -------------------------------------
 
         if pipeline_result.status == "escalated":
             reason = pipeline_result.error or "pipeline escalated"
             await _post_needs_human(jira, ticket, reason)
+            log_event(
+                _log, logging.WARNING, "solve.complete",
+                ticket_id=ticket_id, repo=repo.full_path,
+                status="escalated", error=reason,
+                duration_ms=int((time.monotonic() - _solve_t0) * 1000),
+            )
             return SolveResult(
                 ticket_id=ticket_id,
                 status="escalated",
@@ -484,6 +519,12 @@ async def solve_ticket(
         if pipeline_result.status != "ok":
             err = pipeline_result.error or "unknown failure"
             await _post_needs_human(jira, ticket, err)
+            log_event(
+                _log, logging.ERROR, "solve.complete",
+                ticket_id=ticket_id, repo=repo.full_path,
+                status="failed", error=err,
+                duration_ms=int((time.monotonic() - _solve_t0) * 1000),
+            )
             return SolveResult(
                 ticket_id=ticket_id,
                 status="failed",
@@ -507,6 +548,12 @@ async def solve_ticket(
             ) or "upstream stage flagged requires_human=true"
             log.info("Ticket flagged requires_human=true; escalating without MR.")
             await _post_needs_human(jira, ticket, reason)
+            log_event(
+                _log, logging.WARNING, "solve.complete",
+                ticket_id=ticket_id, repo=repo.full_path,
+                status="escalated", error=reason,
+                duration_ms=int((time.monotonic() - _solve_t0) * 1000),
+            )
             return SolveResult(
                 ticket_id=ticket_id,
                 status="escalated",
@@ -526,6 +573,12 @@ async def solve_ticket(
             ticket=ticket,
             repo=repo,
             pipeline_result=pipeline_result,
+        )
+        log_event(
+            _log, logging.INFO, "solve.complete",
+            ticket_id=ticket_id, repo=repo.full_path,
+            status="ok", mr_url=mr.url if mr else None,
+            duration_ms=int((time.monotonic() - _solve_t0) * 1000),
         )
         return SolveResult(
             ticket_id=ticket_id,
