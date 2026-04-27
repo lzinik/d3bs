@@ -234,6 +234,7 @@ async def solve_ticket(
         memory_limit=config.sandbox.memory_limit,
         cpu_limit=config.sandbox.cpu_limit,
         pids_limit=config.sandbox.pids_limit,
+        network_mode=config.sandbox.network_mode,
     )
     try:
         log.info("Starting sandbox")
@@ -946,6 +947,7 @@ async def handle_comments(
             memory_limit=config.sandbox.memory_limit,
             cpu_limit=config.sandbox.cpu_limit,
             pids_limit=config.sandbox.pids_limit,
+            network_mode=config.sandbox.network_mode,
         )
         try:
             await sandbox.start()

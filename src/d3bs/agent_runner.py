@@ -175,6 +175,7 @@ async def _resolve_sandbox_and_workspace(
             memory_limit=config.sandbox.memory_limit,
             cpu_limit=config.sandbox.cpu_limit,
             pids_limit=config.sandbox.pids_limit,
+            network_mode=config.sandbox.network_mode,
             external_workspace=local_workspace,
             external_readonly=readonly_workspace,
         )
@@ -200,6 +201,7 @@ async def _resolve_sandbox_and_workspace(
             memory_limit=config.sandbox.memory_limit,
             cpu_limit=config.sandbox.cpu_limit,
             pids_limit=config.sandbox.pids_limit,
+            network_mode=config.sandbox.network_mode,
         )
         await sandbox.start()
         await gitlab.clone(repo, dest=Path(sandbox.workspace_path()))

@@ -1,0 +1,97 @@
+# d3bs sandbox image — polyglot base for solve_ticket / handle_comments runs.
+#
+# Pre-installs the toolchains the implementer + validator stages need so that:
+#   1. Sandbox start-up time stays low (no apt-get on every run).
+#   2. The container can be launched with `--network none` for hardened
+#      deployments — no runtime dependency fetch.
+#
+# Build:    docker build -f Dockerfile.sandbox -t d3bs-sandbox:latest .
+# Use:      d3bs solve PROJ-123 --sandbox-image d3bs-sandbox:latest
+#           or set D3BS_SANDBOX_IMAGE=d3bs-sandbox:latest
+#
+# Sizing:   ~600 MB. If you only target Python repos or only JS repos,
+#           strip the unused half by deleting the corresponding RUN block.
+#
+# Pin (recommended for production):
+#   docker images --digests d3bs-sandbox:latest
+#   → set sandbox.image_digest in your config.yaml to the @sha256:... line
+#   so a compromised registry can't swap your image silently.
+
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LC_ALL=C.UTF-8 \
+    LANG=C.UTF-8 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    NPM_CONFIG_LOGLEVEL=warn \
+    NPM_CONFIG_FUND=false \
+    NPM_CONFIG_AUDIT=false
+
+# ---------- Base OS + git (mandatory; orchestrator runs git inside the sandbox)
+RUN apt-get update -qq \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        jq \
+        make \
+        ripgrep \
+        openssh-client \
+        gnupg \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    # Pre-create a sane git config so git stops complaining at first commit.
+    && git config --system init.defaultBranch main \
+    && git config --system advice.detachedHead false
+
+# ---------- Python toolchain
+# Pinned pip + ruff + pytest + uv. uv resolves & installs much faster than pip,
+# important when the validator runs `uv pip install -r requirements.txt`.
+RUN apt-get update -qq \
+    && apt-get install -y --no-install-recommends \
+        python3 \
+        python3-pip \
+        python3-venv \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m pip install --break-system-packages --no-cache-dir \
+        "pip>=24.0" \
+        "ruff>=0.5" \
+        "pytest>=8.0" \
+        "uv>=0.4"
+
+# ---------- Node.js toolchain (LTS) + common test runners
+# We install npm packages globally so `npm test` / `eslint` / `jest` resolve
+# without a per-run network fetch. Matches what most teams expect locally.
+ARG NODE_MAJOR=20
+RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+        | gpg --dearmor -o /usr/share/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
+        > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update -qq \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install -g --omit=dev \
+        eslint \
+        prettier \
+        jest \
+        typescript \
+    && npm cache clean --force
+
+# Workspace mount point — d3bs bind-mounts /tmp/d3bs-run-<uuid>/workspace at
+# the same absolute path so the same path resolves on host and inside the
+# container ("1:1 mount" property the orchestrator depends on).
+WORKDIR /workspace
+
+# Note on user: we deliberately stay as root inside the container. The
+# bind-mounted scratch dir is owned by whichever host user invoked d3bs
+# (often UID != 1000), and a USER switch would hit "permission denied" on
+# every write. The actual perimeter is the *outer* docker flags d3bs sets
+# at runtime: --security-opt=no-new-privileges, --memory, --cpus,
+# --pids-limit, and (optionally) --network none. To opt into a non-root
+# user, add `RUN useradd -u <your-host-uid> sandbox` + `USER sandbox`
+# in your own derived Dockerfile.
+
+# Default command: sleep forever — d3bs uses `docker exec` for every step.
+# The orchestrator overrides this to `sleep infinity` explicitly anyway.
+CMD ["sleep", "infinity"]

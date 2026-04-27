@@ -308,10 +308,31 @@ class SandboxConfig(BaseModel):
     memory_limit: str | None = "2g"
     cpu_limit: str | None = "2"  # passed to --cpus
     pids_limit: int | None = 512
+    # Container network mode (passed to `docker run --network <mode>`):
+    #   - "bridge" (default): full outbound network. Required for repos that
+    #     do `npm install` / `pip install` during tests, but allows a
+    #     malicious LLM-directed curl to exfiltrate data.
+    #   - "none": NO network access at all. Most secure. Use this when the
+    #     sandbox image has the project's deps pre-installed (recommended for
+    #     hardened production deployments).
+    #   - any other string ("host", a named docker network, etc.) is passed
+    #     through verbatim — escape hatch for advanced setups.
+    # Override at runtime via `D3BS_SANDBOX_NETWORK` env var or YAML.
+    network_mode: str = "bridge"
     # None → defer to cache.cache_root()'s XDG / env / home-dir fallback
     # chain. An explicit path forces that exact directory (useful in tests
     # and on hosts where $HOME is not a sensible cache location).
     cache_root: str | None = None
+
+    @field_validator("network_mode")
+    @classmethod
+    def _validate_network_mode(cls, v: str) -> str:
+        # Reject obviously bogus inputs that could be mistaken for flags.
+        if not v or v.startswith("-") or any(c.isspace() for c in v):
+            raise ValueError(
+                f"network_mode must be a docker network name (no leading '-' or whitespace), got {v!r}"
+            )
+        return v
 
     @field_validator("image_digest")
     @classmethod
@@ -553,6 +574,7 @@ def config_from_env(
         log_level=e.get("D3BS_LOG_LEVEL", "INFO"),  # type: ignore[arg-type]
         sandbox=SandboxConfig(
             image=e.get("D3BS_SANDBOX_IMAGE", "python:3.12-slim"),
+            network_mode=e.get("D3BS_SANDBOX_NETWORK", "bridge"),
         ),
         providers=providers,
     )

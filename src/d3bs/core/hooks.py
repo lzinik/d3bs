@@ -160,10 +160,21 @@ def guard_file_tools_to_workspace(sandbox: Sandbox) -> PreToolUseHook:
             }
 
         for t in targets:
+            # Relative paths are resolved against the WORKSPACE, not the
+            # d3bs process cwd. This matters because the agent's mental
+            # model is "I'm working inside the repo at /workspace" — a
+            # relative `path="src/foo.py"` should mean
+            # `<workspace>/src/foo.py`, not whatever directory d3bs was
+            # launched from. Without this, an agent invoking
+            # `Grep(path="..")` from a deeply-nested d3bs cwd could
+            # escape sideways.
+            if os.path.isabs(t):
+                resolved = os.path.realpath(t)
+            else:
+                resolved = os.path.realpath(os.path.join(workspace, t))
             # realpath resolves symlinks AND normalizes `..`. For non-existent
             # leaves it resolves as much as it can, so creating a new file
             # under a symlinked intermediate directory is correctly caught.
-            resolved = os.path.realpath(t)
             if not (resolved == workspace or resolved.startswith(workspace_prefix)):
                 return {
                     "hookSpecificOutput": {

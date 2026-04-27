@@ -9,7 +9,9 @@ Creates a testable FastAPI app that:
 
 from __future__ import annotations
 
+import hmac
 import logging
+import os
 from typing import Any
 
 from fastapi import FastAPI, Request, Response
@@ -32,6 +34,30 @@ from .jira_handler import (
 _log = logging.getLogger(__name__)
 
 
+class DaemonStartupError(RuntimeError):
+    """Raised when the daemon cannot start safely (missing secret, etc.)."""
+
+
+def _validate_webhook_secrets(config: DevflowConfig) -> None:
+    """Refuse to start if a configured provider has an empty webhook_secret.
+
+    With an empty Jira ``webhook_secret``, the HMAC verification computes
+    ``HMAC(b"", payload)`` — which any attacker can also compute. That's a
+    silent auth-bypass. Fail loudly instead.
+    """
+    for name in ("jira", "gitlab"):
+        cfg = config.providers.get(name)
+        if cfg is None:
+            continue
+        if not (getattr(cfg, "webhook_secret", "") or "").strip():
+            raise DaemonStartupError(
+                f"{name} provider is configured but webhook_secret is empty. "
+                f"Set {name.upper()}_WEBHOOK_SECRET (or remove the provider) "
+                f"before starting the daemon — empty secrets defeat the "
+                f"signature/token check."
+            )
+
+
 def create_webhook_app(
     config: DevflowConfig,
     queue: EventQueue,
@@ -52,6 +78,10 @@ def create_webhook_app(
     worker_pool:
         Optional WorkerPool reference for /status reporting.
     """
+    # Fail-secure: never start with an empty webhook secret on a configured
+    # provider — that's a silent auth bypass.
+    _validate_webhook_secrets(config)
+
     app = FastAPI(title="d3bs daemon", version="0.0.1")
 
     # Attach state for access inside route handlers
@@ -59,17 +89,77 @@ def create_webhook_app(
     app.state.queue = queue
     app.state.idempotency = idempotency
     app.state.worker_pool = worker_pool
+    # Optional Bearer token guarding /status. Webhook endpoints are already
+    # auth'd by per-provider HMAC/token. /health stays public so load
+    # balancers and k8s probes can reach it without credentials.
+    app.state.api_token = (os.environ.get("D3BS_DAEMON_API_TOKEN") or "").strip()
 
     # ----- /health -----------------------------------------------------------
 
     @app.get("/health")
-    async def health() -> dict:
-        return {"status": "ok"}
+    async def health(response: Response) -> dict:
+        """Liveness + readiness combined.
+
+        Returns 200 only when:
+          - the HTTP server is up (implicit — we got here); AND
+          - the worker pool has not been stopped; AND
+          - all configured workers are still alive.
+
+        Otherwise returns 503 with details so a load balancer / k8s probe
+        rotates the instance out of service.
+        """
+        wp = app.state.worker_pool
+        if wp is None:
+            # No pool wired — used in unit tests. Treat as healthy.
+            return {"status": "ok", "workers_live": 0, "workers_expected": 0}
+
+        live = wp.live_workers() if hasattr(wp, "live_workers") else 0
+        expected = wp.expected_workers if hasattr(wp, "expected_workers") else 0
+        stopped = wp.stopped if hasattr(wp, "stopped") else False
+
+        if stopped or live < expected:
+            response.status_code = 503
+            return {
+                "status": "degraded",
+                "workers_live": live,
+                "workers_expected": expected,
+                "stopped": stopped,
+            }
+        return {
+            "status": "ok",
+            "workers_live": live,
+            "workers_expected": expected,
+        }
+
+    def _require_api_token(request: Request) -> Response | None:
+        """Return a 401 Response if the request lacks a valid Bearer token.
+
+        No-op when ``D3BS_DAEMON_API_TOKEN`` is unset — that's the dev /
+        single-host operator default. Production deployments should set it
+        and place the daemon behind a reverse proxy doing TLS termination.
+        """
+        expected = app.state.api_token
+        if not expected:
+            return None
+        header = request.headers.get("Authorization", "")
+        prefix = "Bearer "
+        if not header.startswith(prefix) or not hmac.compare_digest(
+            header[len(prefix):], expected
+        ):
+            return Response(
+                content='{"error": "unauthorized"}',
+                status_code=401,
+                media_type="application/json",
+            )
+        return None
 
     # ----- /status -----------------------------------------------------------
 
     @app.get("/status")
-    async def status() -> dict:
+    async def status(request: Request) -> Any:
+        unauthorized = _require_api_token(request)
+        if unauthorized is not None:
+            return unauthorized
         q: EventQueue = app.state.queue
         wp = app.state.worker_pool
         counts: dict = {}

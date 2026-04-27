@@ -76,6 +76,29 @@ class WorkerPool:
         ]
         _log.info("WorkerPool started with %d workers", self._concurrency)
 
+    # ------------------------------------------------------------------
+    # Health introspection (consumed by /health endpoint)
+    # ------------------------------------------------------------------
+
+    def live_workers(self) -> int:
+        """Return the count of worker tasks that are still alive (not done).
+
+        A worker that crashed or finished early would otherwise be invisible
+        to a load balancer — it'd see uvicorn responding 200 on /health while
+        the queue silently grew. ``live_workers() < concurrency`` is a
+        signal that the pool is degraded.
+        """
+        return sum(1 for t in self._tasks if not t.done())
+
+    @property
+    def expected_workers(self) -> int:
+        """Configured worker count — what ``live_workers()`` should equal."""
+        return self._concurrency
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
+
     async def stop(self) -> None:
         """Graceful shutdown: drain queue (up to 30s), then cancel workers."""
         self._stopped = True

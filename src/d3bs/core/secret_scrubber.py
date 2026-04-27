@@ -38,6 +38,25 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     # GitHub classic + fine-grained PATs.
     ("github_pat", re.compile(r"ghp_[A-Za-z0-9]{30,}")),
     ("github_fg_pat", re.compile(r"github_pat_[A-Za-z0-9_]{50,}")),
+    # GitHub OAuth, server, refresh, app installation tokens.
+    ("github_other", re.compile(r"\b(?:gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}")),
+    # Anthropic API keys (d3bs's own LLM provider — leaks here would echo
+    # back to Anthropic via the next tool-result turn).
+    ("anthropic_key", re.compile(r"sk-ant-(?:api|admin)\d{2}-[A-Za-z0-9_-]{40,}")),
+    # OpenAI API keys + project keys (multi-LLM future-proofing). Length
+    # >= 40 reduces false positives from `sk-` strings in code samples; real
+    # OpenAI keys are 51+ chars after the prefix.
+    ("openai_key", re.compile(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{40,}")),
+    # Atlassian / Jira API tokens. Modern format: ATATT3xFfGF0...
+    ("atlassian_token", re.compile(r"ATATT3xFfGF0[A-Za-z0-9_=\-]{20,}")),
+    # Slack bot/user/app/refresh tokens.
+    ("slack_token", re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}")),
+    # NPM publish tokens.
+    ("npm_token", re.compile(r"npm_[A-Za-z0-9]{36}")),
+    # Google API keys.
+    ("google_api_key", re.compile(r"AIza[A-Za-z0-9_-]{35}")),
+    # Stripe live keys (test keys are safe to leak; live keys are not).
+    ("stripe_live_key", re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{24,}")),
     # JWT (three base64url chunks separated by dots).
     (
         "jwt",

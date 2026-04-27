@@ -82,6 +82,7 @@ class DockerSandbox(Sandbox):
         memory_limit: str | None = "2g",
         cpu_limit: str | None = "2",
         pids_limit: int | None = 512,
+        network_mode: str = "bridge",
         external_workspace: str | Path | None = None,
         external_readonly: bool = True,
     ) -> None:
@@ -120,6 +121,12 @@ class DockerSandbox(Sandbox):
         self._memory_limit = memory_limit
         self._cpu_limit = cpu_limit
         self._pids_limit = pids_limit
+        # H5: container network mode. "bridge" = full outbound (legacy default,
+        # required for `npm install` / `pip install` during tests). "none" =
+        # NO network (recommended for hardened deployments where the sandbox
+        # image already has all deps installed). Validated upstream by
+        # SandboxConfig._validate_network_mode (rejects "-…" / whitespace).
+        self._network_mode = network_mode
 
     # ------------------------------------------------------------------ API
 
@@ -181,6 +188,9 @@ class DockerSandbox(Sandbox):
             argv += ["--cpus", self._cpu_limit]
         if self._pids_limit is not None:
             argv += ["--pids-limit", str(self._pids_limit)]
+        # H5: --network <mode>. Default "bridge" preserves legacy behaviour;
+        # "none" eliminates the LLM-directed-curl exfiltration vector entirely.
+        argv += ["--network", self._network_mode]
         argv += [
             "-v",
             mount_arg,

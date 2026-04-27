@@ -1050,5 +1050,146 @@ def status(
         raise typer.Exit(code=1)
 
 
+# ---------------------------------------------------------------------------
+#  `d3bs cache` — inspect and reclaim disk used by the on-disk caches
+# ---------------------------------------------------------------------------
+
+cache_app = typer.Typer(help="Inspect and clean the d3bs cache (clone/profile/context tiers).")
+app.add_typer(cache_app, name="cache")
+
+
+def _format_bytes(n: int) -> str:
+    """Render byte count as human-friendly string (1.2 GB / 234 MB / 8 KB)."""
+    units = ["B", "KB", "MB", "GB", "TB"]
+    val = float(n)
+    i = 0
+    while val >= 1024 and i < len(units) - 1:
+        val /= 1024
+        i += 1
+    return f"{val:,.1f} {units[i]}"
+
+
+@cache_app.command("status")
+def cache_status(
+    cache_root: Path | None = typer.Option(
+        None,
+        "--cache-root",
+        help="Override the cache root path (defaults to $XDG_CACHE_HOME/d3bs or ~/.cache/d3bs).",
+        envvar="D3BS_CACHE_ROOT",
+    ),
+) -> None:
+    """Show cache size and entry counts per tier."""
+    from .core.cache.gc import measure_cache
+
+    stats = measure_cache(cache_root_override=cache_root)
+    typer.echo(
+        f"  clones    {stats.clones_entries:>4} entries   {_format_bytes(stats.clones_bytes):>10}"
+    )
+    typer.echo(
+        f"  profiles  {stats.profiles_entries:>4} entries   {_format_bytes(stats.profiles_bytes):>10}"
+    )
+    typer.echo(
+        f"  contexts  {stats.contexts_entries:>4} entries   {_format_bytes(stats.contexts_bytes):>10}"
+    )
+    typer.echo(
+        f"  ────────────────────────────────────────"
+    )
+    typer.echo(
+        f"  total     {stats.total_entries:>4} entries   {_format_bytes(stats.total_bytes):>10}"
+    )
+
+
+@cache_app.command("clean")
+def cache_clean(
+    older_than: str | None = typer.Option(
+        None,
+        "--older-than",
+        help="Delete only entries older than this (e.g. 30d, 12h, 1w). Omit to delete ALL entries.",
+    ),
+    tiers: str | None = typer.Option(
+        None,
+        "--tiers",
+        help="Comma-separated subset: clones,profiles,contexts. Default: all three.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        "-n",
+        help="Walk the cache and report what would be deleted; touch nothing.",
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        "-f",
+        help="Skip the confirmation prompt for the all-tiers blast.",
+    ),
+    cache_root: Path | None = typer.Option(
+        None, "--cache-root", envvar="D3BS_CACHE_ROOT"
+    ),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+    log_format: str = typer.Option("text", "--log-format", help="Log output format: text (default) or json.", envvar="D3BS_LOG_FORMAT"),
+) -> None:
+    """Reclaim disk used by the on-disk caches.
+
+    Examples
+    --------
+
+    \b
+      d3bs cache clean --older-than 30d        # tidy: drop stale entries
+      d3bs cache clean --dry-run               # preview a full wipe
+      d3bs cache clean --tiers contexts -f     # nuke only Tier-3 (no prompt)
+      d3bs cache clean -f                      # nuke everything (no prompt)
+    """
+    from .core.cache.gc import clean_cache, parse_duration
+
+    _setup_logging(verbose, log_format)
+
+    if older_than:
+        try:
+            cutoff = parse_duration(older_than)
+        except ValueError as e:
+            typer.secho(f"--older-than: {e}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=2)
+        policy: str = "older-than"
+    else:
+        cutoff = None
+        policy = "all"
+
+    selected_tiers = (
+        [t.strip() for t in tiers.split(",") if t.strip()] if tiers else None
+    )
+
+    # Confirm before nuking everything (dry-run skips the prompt).
+    if policy == "all" and not dry_run and not force:
+        typer.secho(
+            "About to delete EVERY cache entry "
+            f"({'all tiers' if not selected_tiers else ', '.join(selected_tiers)}). "
+            "Pass --older-than for incremental cleanup, --dry-run to preview, "
+            "or -f to skip this prompt.",
+            fg=typer.colors.YELLOW,
+        )
+        if not typer.confirm("Continue?"):
+            typer.echo("Aborted.")
+            raise typer.Exit(code=1)
+
+    report = asyncio.run(
+        clean_cache(
+            policy=policy,  # type: ignore[arg-type]
+            older_than_seconds=cutoff,
+            tiers=selected_tiers,
+            cache_root_override=cache_root,
+            dry_run=dry_run,
+        )
+    )
+
+    prefix = "would free" if dry_run else "freed"
+    typer.echo(
+        f"  {prefix} {_format_bytes(report.bytes_freed)} "
+        f"across {report.entries_removed} entries"
+    )
+    for s in report.skipped:
+        typer.secho(f"  skipped: {s}", fg=typer.colors.YELLOW, err=True)
+
+
 if __name__ == "__main__":
     app()

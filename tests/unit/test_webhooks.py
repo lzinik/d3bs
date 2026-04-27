@@ -261,7 +261,11 @@ class TestWebhookServer:
     def test_health(self, client):
         resp = client.get("/health")
         assert resp.status_code == 200
-        assert resp.json() == {"status": "ok"}
+        body = resp.json()
+        # Health now also reports worker-pool liveness; only enforce status==ok
+        # (the worker counts depend on whether a pool is wired in, which the
+        # webhook server tests don't necessarily do).
+        assert body["status"] == "ok"
 
     def test_status(self, client):
         resp = client.get("/status")
