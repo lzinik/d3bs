@@ -405,13 +405,14 @@ app.add_typer(auth_app, name="auth")
 def login(
     jira_only: bool = typer.Option(False, "--jira", help="Configure Jira only."),
     gitlab_only: bool = typer.Option(False, "--gitlab", help="Configure GitLab only."),
+    anthropic_only: bool = typer.Option(False, "--anthropic", help="Configure Anthropic only."),
     jira_url: str | None = typer.Option(None, "--jira-url", help="Jira base URL (skips that prompt)."),
     jira_email: str | None = typer.Option(None, "--jira-email", help="Jira email (basic auth)."),
     jira_auth: str | None = typer.Option(None, "--jira-auth", help="'basic' or 'bearer'."),
     jira_token: str | None = typer.Option(
         None,
         "--jira-token",
-        help="Jira API token or PAT. Bypasses the interactive prompt (useful when terminal paste is blocked).",
+        help="Jira API token or PAT. Bypasses the interactive prompt.",
         envvar="D3BS_LOGIN_JIRA_TOKEN",
     ),
     gitlab_url: str | None = typer.Option(None, "--gitlab-url", help="GitLab base URL."),
@@ -421,6 +422,12 @@ def login(
         help="GitLab PAT. Bypasses the interactive prompt.",
         envvar="D3BS_LOGIN_GITLAB_TOKEN",
     ),
+    anthropic_key: str | None = typer.Option(
+        None,
+        "--anthropic-key",
+        help="Anthropic API key. Bypasses the interactive prompt.",
+        envvar="D3BS_LOGIN_ANTHROPIC_KEY",
+    ),
     show_input: bool = typer.Option(
         False,
         "--show-input",
@@ -429,27 +436,36 @@ def login(
 ) -> None:
     """Interactive login — stores credentials in the OS keyring.
 
-    Flags let you skip any prompt. Tokens can be supplied via `--jira-token`
-    or `--gitlab-token` (or the env vars `D3BS_LOGIN_JIRA_TOKEN` /
-    `D3BS_LOGIN_GITLAB_TOKEN`) — this is the recommended path when your
-    terminal blocks paste into hidden prompts (macOS Terminal.app does).
+    Configures Jira, GitLab, **and Anthropic** by default (all three are
+    required for `d3bs solve`). Use `--jira`, `--gitlab`, or `--anthropic`
+    to configure only one provider.
+
+    Tokens can be supplied via flags or env vars to avoid interactive prompts:
+      D3BS_LOGIN_JIRA_TOKEN, D3BS_LOGIN_GITLAB_TOKEN, D3BS_LOGIN_ANTHROPIC_KEY
 
     Examples:
 
-      # Fully interactive (paste-friendly; tokens visible briefly)
+      # Fully interactive (tokens visible — easier to paste)
       d3bs auth login --show-input
 
       # Non-interactive one-liner
       d3bs auth login \\
           --jira-url https://you.atlassian.net --jira-email you@x.com \\
           --jira-token xxxx \\
-          --gitlab-url https://gitlab.com --gitlab-token glpat-xxxx
-    """
-    from .core.auth_verify import AuthVerifyError, verify_gitlab, verify_jira
-    from .core.credentials import store_gitlab, store_jira
+          --gitlab-url https://gitlab.com --gitlab-token glpat-xxxx \\
+          --anthropic-key sk-ant-xxxx
 
-    do_jira = not gitlab_only
-    do_gitlab = not jira_only
+      # Anthropic key only (Jira/GitLab already stored)
+      d3bs auth login --anthropic --anthropic-key sk-ant-xxxx
+    """
+    from .core.auth_verify import AuthVerifyError, verify_anthropic, verify_gitlab, verify_jira
+    from .core.credentials import store_anthropic, store_gitlab, store_jira
+
+    # When any single-provider flag is passed, skip the others.
+    any_single = jira_only or gitlab_only or anthropic_only
+    do_jira = jira_only or not any_single
+    do_gitlab = gitlab_only or not any_single
+    do_anthropic = anthropic_only or not any_single
     hide = not show_input
 
     async def _login() -> None:
@@ -512,6 +528,31 @@ def login(
                 typer.secho(f"  ✗ {e}", fg=typer.colors.RED, err=True)
                 raise typer.Exit(code=1)
 
+        if do_anthropic:
+            typer.echo("\n  Anthropic")
+            typer.echo("  " + "─" * 40)
+
+            if anthropic_key:
+                key = anthropic_key
+            else:
+                typer.echo(
+                    "  API key\n"
+                    "  (create at https://console.anthropic.com/settings/keys)"
+                )
+                if hide:
+                    typer.echo(
+                        "  TIP: if paste fails, re-run with --show-input "
+                        "or --anthropic-key <value>."
+                    )
+                key = typer.prompt("  →", hide_input=hide)
+            try:
+                display = await verify_anthropic(key)
+                typer.secho(f"  ✓ {display}", fg=typer.colors.GREEN)
+                store_anthropic(key)
+            except AuthVerifyError as e:
+                typer.secho(f"  ✗ {e}", fg=typer.colors.RED, err=True)
+                raise typer.Exit(code=1)
+
         typer.secho("\n  Credentials saved to OS keyring.", fg=typer.colors.GREEN)
 
     asyncio.run(_login())
@@ -543,16 +584,19 @@ def status() -> None:
 def logout(
     jira: bool = typer.Option(False, "--jira", help="Clear Jira only."),
     gitlab: bool = typer.Option(False, "--gitlab", help="Clear GitLab only."),
+    anthropic: bool = typer.Option(False, "--anthropic", help="Clear Anthropic only."),
 ) -> None:
-    """Remove stored credentials from the OS keyring."""
+    """Remove stored credentials from the OS keyring.
+
+    Without flags, clears all stored credentials.
+    """
     from .core.credentials import clear_all, clear_provider
 
-    if jira and not gitlab:
-        clear_provider("jira")
-        typer.secho("Cleared Jira credentials.", fg=typer.colors.GREEN)
-    elif gitlab and not jira:
-        clear_provider("gitlab")
-        typer.secho("Cleared GitLab credentials.", fg=typer.colors.GREEN)
+    providers_to_clear = [p for p, flag in [("jira", jira), ("gitlab", gitlab), ("anthropic", anthropic)] if flag]
+    if providers_to_clear:
+        for p in providers_to_clear:
+            clear_provider(p)
+            typer.secho(f"Cleared {p.capitalize()} credentials.", fg=typer.colors.GREEN)
     else:
         clear_all()
         typer.secho("Cleared all d3bs credentials.", fg=typer.colors.GREEN)
@@ -934,6 +978,70 @@ def run_preset(
             return 1
 
     sys.exit(asyncio.run(_run()))
+
+
+# ---------------------------------------------------------------------------
+#  `d3bs daemon` — background webhook server
+# ---------------------------------------------------------------------------
+
+daemon_app = typer.Typer(help="Run d3bs as a background webhook server.")
+app.add_typer(daemon_app, name="daemon")
+
+
+@daemon_app.command()
+def start(
+    host: str = typer.Option("0.0.0.0", "--host", help="Bind address."),
+    port: int = typer.Option(
+        8080, "--port", envvar="D3BS_DAEMON_PORT", help="TCP port."
+    ),
+    workers: int = typer.Option(
+        3, "--workers", envvar="D3BS_DAEMON_WORKERS", help="Number of pipeline workers."
+    ),
+    config_path: Path | None = typer.Option(None, "--config", help="Path to config YAML."),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+) -> None:
+    """Start the d3bs daemon (webhook server + worker pool)."""
+    _setup_logging(verbose)
+
+    try:
+        config = resolve_config(config_path=config_path)
+    except ConfigError as e:
+        typer.secho(f"config error: {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2)
+
+    from .daemon import run_daemon
+
+    typer.secho(
+        f"Starting d3bs daemon on {host}:{port} with {workers} worker(s)...",
+        fg=typer.colors.GREEN,
+    )
+    asyncio.run(run_daemon(config, host=host, port=port, workers=workers))
+
+
+@daemon_app.command()
+def status(
+    port: int = typer.Option(8080, "--port", envvar="D3BS_DAEMON_PORT"),
+) -> None:
+    """Query the running daemon's status."""
+    import json
+
+    import httpx
+
+    url = f"http://localhost:{port}/status"
+    try:
+        resp = httpx.get(url, timeout=5.0)
+        resp.raise_for_status()
+        typer.echo(json.dumps(resp.json(), indent=2))
+    except httpx.ConnectError:
+        typer.secho(
+            f"Could not connect to daemon at {url}. Is it running?",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except Exception as e:
+        typer.secho(f"Error: {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

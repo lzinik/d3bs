@@ -30,6 +30,7 @@ ALL_KEYS = (
     "jira_token",
     "gitlab_url",
     "gitlab_token",
+    "anthropic_api_key",
 )
 
 
@@ -90,6 +91,16 @@ def store_gitlab(url: str, token: str) -> None:
     store("gitlab_token", token)
 
 
+def store_anthropic(api_key: str) -> None:
+    """Persist the Anthropic API key."""
+    store("anthropic_api_key", api_key)
+
+
+def load_anthropic_key() -> str | None:
+    """Return the stored Anthropic API key, or None if absent."""
+    return load("anthropic_api_key")
+
+
 def load_provider_config(provider: str) -> ProviderConfig | None:
     """Build a `ProviderConfig` from stored keyring values.
 
@@ -139,12 +150,21 @@ def get_stored_status() -> dict[str, dict[str, Any]]:
             "has_token": bool(load("gitlab_token")),
         }
 
+    anthropic_key = load("anthropic_api_key")
+    if anthropic_key:
+        result["anthropic"] = {
+            "url": "api.anthropic.com",
+            "has_token": True,
+        }
+
     return result
 
 
 __all__ = [
     "store_jira",
     "store_gitlab",
+    "store_anthropic",
+    "load_anthropic_key",
     "load_provider_config",
     "clear_provider",
     "clear_all",

@@ -1,0 +1,212 @@
+"""FastAPI webhook server factory for d3bs daemon.
+
+Creates a testable FastAPI app that:
+  - POST /webhooks/jira  — parse, verify, dedup, enqueue
+  - POST /webhooks/gitlab — same
+  - GET  /health         — liveness probe
+  - GET  /status         — queue depth + worker counts
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from fastapi import FastAPI, Request, Response
+
+from ..config import DevflowConfig
+from ..idempotency import IdempotencyStore
+from ..queue import EventQueue
+from . import PipelineEvent
+from .gitlab_handler import (
+    GitLabTokenError,
+    GitLabWebhookError,
+    parse_gitlab_webhook,
+)
+from .jira_handler import (
+    JiraSignatureError,
+    JiraWebhookError,
+    parse_jira_webhook,
+)
+
+_log = logging.getLogger(__name__)
+
+
+def create_webhook_app(
+    config: DevflowConfig,
+    queue: EventQueue,
+    idempotency: IdempotencyStore,
+    *,
+    worker_pool: Any = None,  # WorkerPool | None — avoid circular import
+) -> FastAPI:
+    """Build and return the FastAPI application.
+
+    Parameters
+    ----------
+    config:
+        Loaded DevflowConfig (used to read webhook_secret per provider).
+    queue:
+        Event queue to enqueue accepted events.
+    idempotency:
+        Dedup store.
+    worker_pool:
+        Optional WorkerPool reference for /status reporting.
+    """
+    app = FastAPI(title="d3bs daemon", version="0.0.1")
+
+    # Attach state for access inside route handlers
+    app.state.config = config
+    app.state.queue = queue
+    app.state.idempotency = idempotency
+    app.state.worker_pool = worker_pool
+
+    # ----- /health -----------------------------------------------------------
+
+    @app.get("/health")
+    async def health() -> dict:
+        return {"status": "ok"}
+
+    # ----- /status -----------------------------------------------------------
+
+    @app.get("/status")
+    async def status() -> dict:
+        q: EventQueue = app.state.queue
+        wp = app.state.worker_pool
+        counts: dict = {}
+        if wp is not None and hasattr(wp, "status_counts"):
+            counts = dict(wp.status_counts)
+        workers = counts.get("running", 0)
+        return {
+            "queue_size": q.qsize(),
+            "workers": workers,
+            "completed": counts.get("completed", 0),
+            "failed": counts.get("failed", 0),
+        }
+
+    # ----- /webhooks/jira ----------------------------------------------------
+
+    @app.post("/webhooks/jira")
+    async def webhook_jira(request: Request) -> Response:
+        raw_body = await request.body()
+        payload: dict = {}
+        try:
+            import json
+            payload = json.loads(raw_body)
+        except Exception:
+            return Response(
+                content='{"error": "invalid JSON"}',
+                status_code=400,
+                media_type="application/json",
+            )
+
+        jira_cfg = app.state.config.providers.get("jira")
+        secret = (jira_cfg.webhook_secret if jira_cfg else None) or ""
+
+        # Derive repo info from gitlab config
+        gitlab_cfg = app.state.config.providers.get("gitlab")
+        repo_path = ""
+        repo_host = ""
+        if gitlab_cfg:
+            from urllib.parse import urlparse
+            parsed = urlparse(gitlab_cfg.url)
+            repo_host = parsed.hostname or ""
+
+        try:
+            event = parse_jira_webhook(
+                payload,
+                webhook_secret=secret,
+                signature_header=request.headers.get("X-Hub-Signature-256", ""),
+                payload_bytes=raw_body,
+                event_id_header=request.headers.get("X-Atlassian-Webhook-Identifier"),
+                repo_path=repo_path,
+                repo_host=repo_host,
+            )
+        except JiraSignatureError as e:
+            _log.warning("Jira signature error: %s", e)
+            return Response(
+                content=f'{{"error": "unauthorized", "detail": "{e}"}}',
+                status_code=401,
+                media_type="application/json",
+            )
+        except JiraWebhookError as e:
+            _log.info("Jira webhook parse/filter: %s", e)
+            return Response(
+                content=f'{{"error": "bad_request", "detail": "{e}"}}',
+                status_code=400,
+                media_type="application/json",
+            )
+
+        return await _dedup_and_enqueue(event, app.state.queue, app.state.idempotency)
+
+    # ----- /webhooks/gitlab --------------------------------------------------
+
+    @app.post("/webhooks/gitlab")
+    async def webhook_gitlab(request: Request) -> Response:
+        raw_body = await request.body()
+        payload: dict = {}
+        try:
+            import json
+            payload = json.loads(raw_body)
+        except Exception:
+            return Response(
+                content='{"error": "invalid JSON"}',
+                status_code=400,
+                media_type="application/json",
+            )
+
+        gitlab_cfg = app.state.config.providers.get("gitlab")
+        secret = (gitlab_cfg.webhook_secret if gitlab_cfg else None) or ""
+
+        try:
+            event = parse_gitlab_webhook(
+                payload,
+                webhook_secret=secret,
+                token_header=request.headers.get("X-Gitlab-Token", ""),
+                event_id_header=request.headers.get("X-Gitlab-Event-UUID"),
+            )
+        except GitLabTokenError as e:
+            _log.warning("GitLab token error: %s", e)
+            return Response(
+                content=f'{{"error": "unauthorized", "detail": "{e}"}}',
+                status_code=401,
+                media_type="application/json",
+            )
+        except GitLabWebhookError as e:
+            _log.info("GitLab webhook parse/filter: %s", e)
+            return Response(
+                content=f'{{"error": "bad_request", "detail": "{e}"}}',
+                status_code=400,
+                media_type="application/json",
+            )
+
+        return await _dedup_and_enqueue(event, app.state.queue, app.state.idempotency)
+
+    return app
+
+
+async def _dedup_and_enqueue(
+    event: PipelineEvent,
+    queue: EventQueue,
+    idempotency: IdempotencyStore,
+) -> Response:
+    """Check idempotency, enqueue if new, return appropriate HTTP response."""
+    import json
+
+    is_new = await idempotency.check_and_mark(event.event_id)
+    if not is_new:
+        _log.info("Duplicate event %s; ignoring.", event.event_id)
+        return Response(
+            content=json.dumps(
+                {"status": "duplicate", "event_id": event.event_id}
+            ),
+            status_code=409,
+            media_type="application/json",
+        )
+
+    await queue.put(event)
+    _log.info("Queued event %s (%s)", event.event_id, event.event_type)
+    return Response(
+        content=json.dumps({"status": "queued", "event_id": event.event_id}),
+        status_code=200,
+        media_type="application/json",
+    )

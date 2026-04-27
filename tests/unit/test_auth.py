@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from d3bs.core.auth_verify import AuthVerifyError, verify_gitlab, verify_jira
+from d3bs.core.auth_verify import AuthVerifyError, verify_anthropic, verify_gitlab, verify_jira
 from d3bs.core.config import ConfigError, resolve_config
 from d3bs.core.credentials import (
     SERVICE,
@@ -25,8 +25,10 @@ from d3bs.core.credentials import (
     clear_provider,
     get_stored_status,
     load,
+    load_anthropic_key,
     load_provider_config,
     store,
+    store_anthropic,
     store_gitlab,
     store_jira,
 )
@@ -278,3 +280,96 @@ def test_resolve_config_env_takes_precedence_over_keyring() -> None:
     # Env should win over keyring.
     assert cfg.providers["jira"].auth.token == "env-wins"
     assert cfg.providers["gitlab"].auth.token == "gl-env-wins"
+
+
+# ===========================================================================
+#  Anthropic credentials + verify
+# ===========================================================================
+
+
+def test_store_and_load_anthropic_key() -> None:
+    store_anthropic("sk-ant-test-key")
+    assert load_anthropic_key() == "sk-ant-test-key"
+    assert load("anthropic_api_key") == "sk-ant-test-key"
+
+
+def test_clear_provider_anthropic() -> None:
+    store_anthropic("sk-ant-test")
+    clear_provider("anthropic")
+    assert load_anthropic_key() is None
+
+
+def test_clear_all_includes_anthropic() -> None:
+    store_jira("https://jira.example.com", "bearer", "tok")
+    store_anthropic("sk-ant-test")
+    clear_all()
+    assert load_anthropic_key() is None
+    assert load("jira_url") is None
+
+
+def test_get_stored_status_includes_anthropic() -> None:
+    store_jira("https://jira.example.com", "bearer", "tok")
+    store_anthropic("sk-ant-test")
+    status = get_stored_status()
+    assert "anthropic" in status
+    assert status["anthropic"]["url"] == "api.anthropic.com"
+    assert status["anthropic"]["has_token"] is True
+
+
+async def test_verify_anthropic_success() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "claude-3-5-sonnet"}, {"id": "claude-3-haiku"}], "has_more": False},
+        )
+
+    result = await verify_anthropic("sk-ant-test", _transport=httpx.MockTransport(handler))
+    assert "2 model(s)" in result
+
+
+async def test_verify_anthropic_401() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401)
+
+    with pytest.raises(AuthVerifyError, match="401"):
+        await verify_anthropic("bad-key", _transport=httpx.MockTransport(handler))
+
+
+async def test_verify_anthropic_403() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403)
+
+    with pytest.raises(AuthVerifyError, match="403"):
+        await verify_anthropic("restricted-key", _transport=httpx.MockTransport(handler))
+
+
+def test_config_from_keyring_injects_anthropic_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """config_from_keyring() should set ANTHROPIC_API_KEY in os.environ if stored."""
+    import os
+
+    store_jira("https://jira.example.com", "bearer", "tok")
+    store_gitlab("https://gitlab.example.com", "glpat-kr")
+    store_anthropic("sk-ant-injected")
+
+    # Ensure it's not in the env before calling.
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    resolve_config(env={})  # triggers keyring tier
+    assert os.environ.get("ANTHROPIC_API_KEY") == "sk-ant-injected"
+
+
+def test_config_from_keyring_does_not_overwrite_existing_anthropic_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If ANTHROPIC_API_KEY is already set, keyring value should NOT overwrite it."""
+    import os
+
+    store_jira("https://jira.example.com", "bearer", "tok")
+    store_gitlab("https://gitlab.example.com", "glpat-kr")
+    store_anthropic("sk-ant-keyring")
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-from-env")
+
+    resolve_config(env={})
+    # Existing env var must be preserved.
+    assert os.environ.get("ANTHROPIC_API_KEY") == "sk-ant-from-env"

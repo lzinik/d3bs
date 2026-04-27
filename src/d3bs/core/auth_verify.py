@@ -120,4 +120,56 @@ async def verify_gitlab(
         return f"@{username}"
 
 
-__all__ = ["verify_jira", "verify_gitlab", "AuthVerifyError"]
+async def verify_anthropic(
+    api_key: str,
+    *,
+    _transport: httpx.AsyncBaseTransport | None = None,
+) -> str:
+    """Verify an Anthropic API key by fetching the models list.
+
+    Returns a display string like "12 model(s) accessible" on success.
+    Raises `AuthVerifyError` with a user-friendly message on failure.
+
+    `_transport` is for testing only.
+    """
+    kw: dict = dict(
+        base_url="https://api.anthropic.com",
+        timeout=15.0,
+        headers={
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "Accept": "application/json",
+        },
+    )
+    if _transport is not None:
+        kw["transport"] = _transport
+
+    async with httpx.AsyncClient(**kw) as client:
+        try:
+            resp = await client.get("/v1/models")
+        except httpx.TransportError as e:
+            raise AuthVerifyError(
+                f"Could not reach api.anthropic.com: {e}"
+            ) from e
+
+        if resp.status_code == 401:
+            raise AuthVerifyError(
+                "401 Unauthorized — check your API key "
+                "(create one at https://console.anthropic.com/settings/keys)."
+            )
+        if resp.status_code == 403:
+            raise AuthVerifyError(
+                "403 Forbidden — the key may be restricted or revoked."
+            )
+        if resp.status_code != 200:
+            raise AuthVerifyError(
+                f"Unexpected response {resp.status_code}: {resp.text[:200]}"
+            )
+
+        data = resp.json()
+        # Anthropic returns {"data": [...models...], "has_more": bool}
+        n = len(data.get("data", []))
+        return f"{n} model(s) accessible"
+
+
+__all__ = ["verify_jira", "verify_gitlab", "verify_anthropic", "AuthVerifyError"]

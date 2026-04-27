@@ -510,8 +510,15 @@ def config_from_keyring() -> DevflowConfig:
 
     This is the third tier in the `resolve_config()` cascade:
     YAML file > env vars > keyring > error.
+
+    Side-effect: if an Anthropic API key is stored in the keyring and
+    ``ANTHROPIC_API_KEY`` is NOT already set in the process env, we inject
+    it now.  ``claude_agent_sdk`` reads ``ANTHROPIC_API_KEY`` from
+    ``os.environ`` at call time — this is the cleanest way to surface a
+    keyring-stored key without exposing it through ``DevflowConfig``
+    (it's not a provider config, so it doesn't belong in the providers dict).
     """
-    from .credentials import load_provider_config
+    from .credentials import load_anthropic_key, load_provider_config
 
     jira_cfg = load_provider_config("jira")
     gitlab_cfg = load_provider_config("gitlab")
@@ -526,6 +533,11 @@ def config_from_keyring() -> DevflowConfig:
             "No credentials found. Run `d3bs auth login` or set env vars "
             "(JIRA_URL, JIRA_TOKEN, GITLAB_URL, GITLAB_TOKEN)."
         )
+
+    # Inject Anthropic key into env if stored and not already present.
+    anthropic_key = load_anthropic_key()
+    if anthropic_key and not os.environ.get("ANTHROPIC_API_KEY"):
+        os.environ["ANTHROPIC_API_KEY"] = anthropic_key
 
     return DevflowConfig(providers=providers)
 
