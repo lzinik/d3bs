@@ -11,30 +11,32 @@ from __future__ import annotations
 
 from pathlib import Path
 from textwrap import dedent
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
-from d3bs.core.auth_verify import AuthVerifyError, verify_anthropic, verify_llm_key, verify_gitlab, verify_jira
+from d3bs.core.auth_verify import (
+    AuthVerifyError,
+    verify_anthropic,
+    verify_gitlab,
+    verify_jira,
+    verify_llm_key,
+)
 from d3bs.core.config import ConfigError, resolve_config
 from d3bs.core.credentials import (
-    SERVICE,
     clear_all,
     clear_provider,
     get_stored_status,
     load,
-    load_llm_key,
     load_anthropic_key,  # legacy alias — tested for backward compat
+    load_llm_key,
     load_provider_config,
     store,
-    store_llm_key,
     store_anthropic,  # legacy alias
     store_gitlab,
     store_jira,
+    store_llm_key,
 )
-
 
 # ===========================================================================
 #  credentials.py — keyring wrapper

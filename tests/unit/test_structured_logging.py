@@ -15,12 +15,11 @@ import logging
 import re
 from io import StringIO
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from d3bs.core.log import JSONFormatter, log_event, setup_logging
-
 
 # ---------------------------------------------------------------------------
 #  JSONFormatter

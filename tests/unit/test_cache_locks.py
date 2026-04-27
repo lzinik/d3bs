@@ -19,6 +19,7 @@ Concurrency contract (verified here):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import time
 from pathlib import Path
@@ -26,7 +27,6 @@ from pathlib import Path
 import pytest
 
 from d3bs.core.cache.locks import LockTimeoutError, flock_ctx
-
 
 pytestmark = pytest.mark.asyncio
 
@@ -106,10 +106,8 @@ async def test_exclusive_timeout_raises(tmp_path: Path) -> None:
     async def hold_forever() -> None:
         async with flock_ctx(lock_file, exclusive=True, timeout_seconds=5.0):
             held.set()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.sleep(10.0)
-            except asyncio.CancelledError:
-                pass
 
     holder_task = asyncio.create_task(hold_forever())
     await held.wait()
@@ -129,10 +127,8 @@ async def test_exclusive_timeout_raises(tmp_path: Path) -> None:
     assert excinfo.value.timeout_seconds == 0.2
 
     holder_task.cancel()
-    try:
+    with contextlib.suppress(asyncio.CancelledError):
         await holder_task
-    except asyncio.CancelledError:
-        pass
 
 
 # ----------------------------------------------------------------------------
@@ -253,7 +249,7 @@ async def test_repeated_acquire_release_does_not_leak_fds(tmp_path: Path) -> Non
     obvious ``open fd, forget close`` bug.
     """
     lock_file = tmp_path / ".lock"
-    fd_dir = Path(f"/dev/fd")
+    fd_dir = Path("/dev/fd")
     if not fd_dir.is_dir():
         pytest.skip("/dev/fd not available on this platform")
 

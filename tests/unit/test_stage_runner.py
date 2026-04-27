@@ -10,12 +10,11 @@ from __future__ import annotations
 
 from typing import Any
 
-import pytest
 from claude_agent_sdk import ResultMessage
 
+from d3bs.core import stage_runner as sr
 from d3bs.core.agent_loader import AgentSpec, HookRef
 from d3bs.core.pipeline import StageSpec
-from d3bs.core import stage_runner as sr
 from d3bs.core.stage_runner import DefaultStageRunner
 from d3bs.core.tool_server import ToolCallCapture, build_tool_server
 

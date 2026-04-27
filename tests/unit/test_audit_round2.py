@@ -16,19 +16,14 @@ Each test targets one of the issues catalogued during the second audit:
 
 from __future__ import annotations
 
-import json
 import os
-from typing import Any
 
 import pytest
 from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
 
-from d3bs.core import stage_runner as sr
 from d3bs.core.agent_loader import (
     AgentSpec,
-    HookRef,
     _render_prompt,
-    load_agent,
 )
 from d3bs.core.config import (
     AuthConfig,
@@ -41,23 +36,17 @@ from d3bs.core.hooks import (
 )
 from d3bs.core.pipeline import (
     PipelineError,
-    PipelineSpec,
-    StageResult,
     StageSpec,
     _eval_skip_if,
     _resolve_ref,
-    run_pipeline,
 )
 from d3bs.core.providers import RepoRef, Ticket
 from d3bs.core.sandbox import ExecResult, Sandbox
 from d3bs.core.stage_runner import DefaultStageRunner
 from d3bs.core.tool_server import (
-    ToolCallCapture,
     _make_run_tests_tool,
-    build_tool_server,
 )
 from d3bs.orchestrator import solve_ticket
-
 
 # ---------- S1: repo.host validation --------------------------------------
 
@@ -86,7 +75,6 @@ async def test_s1_rejects_repo_host_not_matching_gitlab_url() -> None:
 async def test_s1_accepts_matching_host_with_port_in_config() -> None:
     """A URL `https://gitlab.example.com:8443` with repo `gitlab.example.com`
     matches — port is stripped for comparison."""
-    from d3bs.core.config import DevflowConfig, SandboxConfig
     from d3bs.orchestrator import _host_of, _normalize_host
 
     assert _host_of("https://gitlab.example.com:8443") == "gitlab.example.com"
@@ -287,7 +275,6 @@ def test_s7_docker_env_excludes_secrets_and_unrelated_vars() -> None:
 
 
 async def test_s8_rejects_path_traversal_in_ticket_key() -> None:
-    import httpx
     from d3bs.core.providers.jira import JiraClient
 
     cfg = ProviderConfig(
@@ -386,6 +373,7 @@ async def test_s9b_file_guard_allows_grep_without_path() -> None:
 
 async def test_t1_ticket_extras_empty_by_default() -> None:
     import httpx
+
     from d3bs.core.providers.jira import JiraClient
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -421,6 +409,7 @@ async def test_t1_ticket_extras_empty_by_default() -> None:
 
 async def test_t1_ticket_extras_raw_when_opted_in() -> None:
     import httpx
+
     from d3bs.core.providers.jira import JiraClient
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -457,7 +446,6 @@ async def test_t1_ticket_extras_raw_when_opted_in() -> None:
 async def test_t2_assistant_texts_not_collected_when_opt_out() -> None:
     """Confirm that opt-out not only omits assistant_text from outputs, but
     also skips the text-scan loop entirely (no CPU/memory cost)."""
-    block_reads = 0
 
     # Subclass TextBlock-like to detect .text access.
     class _CountingBlock:
@@ -509,8 +497,8 @@ async def test_t2_assistant_texts_not_collected_when_opt_out() -> None:
 async def test_t5_orchestrator_closes_only_its_own_clients(monkeypatch) -> None:
     """When jira/gitlab are NOT supplied by caller, orchestrator builds them
     and MUST close them. When supplied, MUST NOT close."""
-    from d3bs.core.config import DevflowConfig, SandboxConfig
     from d3bs import orchestrator as orch_mod
+    from d3bs.core.config import DevflowConfig, SandboxConfig
     from d3bs.core.pipeline import PipelineResult
 
     config = DevflowConfig(

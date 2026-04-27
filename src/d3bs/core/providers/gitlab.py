@@ -30,7 +30,7 @@ from pydantic import TypeAdapter
 
 from ..config import ProviderConfig
 from ..http_retry import request_with_retry
-from . import MR, ReviewComment, RepoProvider, RepoRef
+from . import MR, RepoProvider, RepoRef, ReviewComment
 
 _log = logging.getLogger(__name__)
 
@@ -482,17 +482,18 @@ class GitLabClient(RepoProvider):
         next_path: str | None = path + "?per_page=100"
         while next_path:
             current = next_path
+            # Bind `current` via default arg so the lambda captures the
+            # current iteration's value, not the loop-variable's binding.
+            # Without this, B023 fires and a future refactor that defers the
+            # lambda's evaluation would silently fetch the wrong page.
             resp = await request_with_retry(
-                lambda: client.get(current),
+                lambda c=current: client.get(c),
                 label=f"gitlab discussions {mr_id}",
             )
             resp.raise_for_status()
             all_discussions.extend(resp.json())
             next_page = resp.headers.get("X-Next-Page", "").strip()
-            if next_page:
-                next_path = path + f"?per_page=100&page={next_page}"
-            else:
-                next_path = None
+            next_path = path + f"?per_page=100&page={next_page}" if next_page else None
 
         comments: list[ReviewComment] = []
         for disc in all_discussions:

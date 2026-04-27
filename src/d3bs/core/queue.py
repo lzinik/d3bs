@@ -17,9 +17,9 @@ if TYPE_CHECKING:
 class EventQueue(Protocol):
     """Interface for the event queue used by the daemon worker pool."""
 
-    async def put(self, event: "PipelineEvent") -> None: ...
+    async def put(self, event: PipelineEvent) -> None: ...
 
-    async def get(self) -> "PipelineEvent": ...
+    async def get(self) -> PipelineEvent: ...
 
     def qsize(self) -> int: ...
 
@@ -28,12 +28,12 @@ class AsyncioEventQueue:
     """In-process asyncio queue implementation of EventQueue."""
 
     def __init__(self, maxsize: int = 1000) -> None:
-        self._q: asyncio.Queue["PipelineEvent"] = asyncio.Queue(maxsize=maxsize)
+        self._q: asyncio.Queue[PipelineEvent] = asyncio.Queue(maxsize=maxsize)
 
-    async def put(self, event: "PipelineEvent") -> None:
+    async def put(self, event: PipelineEvent) -> None:
         await self._q.put(event)
 
-    async def get(self) -> "PipelineEvent":
+    async def get(self) -> PipelineEvent:
         return await self._q.get()
 
     def qsize(self) -> int:

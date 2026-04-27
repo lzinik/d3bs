@@ -26,10 +26,10 @@ from importlib.resources import files
 from typing import Any
 
 from ..core.tools import (
+    COMMENT_DECISION_TOOL_NAME,
     CONTEXT_TOOL_NAME,
     ESCALATION_TOOL_NAME,
     MR_METADATA_TOOL_NAME,
-    COMMENT_DECISION_TOOL_NAME,
     RUN_TESTS_TOOL_NAME,
     TICKET_ANALYSIS_TOOL_NAME,
 )

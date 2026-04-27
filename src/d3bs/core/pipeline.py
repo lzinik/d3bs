@@ -110,9 +110,9 @@ def load_pipeline(
     doesn't exist, the built-in is used as-is (not an error).
     """
     # Local import avoids a cycle.
-    from ..pipelines import BUILTIN_PIPELINES
-
     import os as _os
+
+    from ..pipelines import BUILTIN_PIPELINES
 
     if name not in BUILTIN_PIPELINES:
         raise ConfigError(
@@ -568,11 +568,11 @@ async def run_pipeline(
                         )
                         return result
                     # Re-resolve this stage's inputs so they pick up the
-                    # target's updated outputs.
-                    try:
+                    # target's updated outputs. Ref resolution may transiently
+                    # fail; let the next iteration surface it.
+                    import contextlib as _ctxlib
+                    with _ctxlib.suppress(PipelineError):
                         resolved_inputs = _resolve_inputs(stage.inputs, ctx)
-                    except PipelineError:
-                        pass  # ref resolution may fail; let the next iteration surface it
 
         assert stage_result is not None  # loop guarantees this
         stage_result.attempts = attempt

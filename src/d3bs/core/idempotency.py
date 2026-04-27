@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -53,7 +53,7 @@ class IdempotencyStore:
         """Returns True if this is the first time (and marks it). False = duplicate."""
         conn = self._get_conn()
         try:
-            now = datetime.now(timezone.utc).isoformat()
+            now = datetime.now(UTC).isoformat()
             cursor = conn.execute(
                 "INSERT OR IGNORE INTO processed_events (event_id, processed_at) VALUES (?, ?)",
                 (event_id, now),

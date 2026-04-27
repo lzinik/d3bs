@@ -38,6 +38,7 @@ packages = ["src/d3bs"]
 # Include the bundled prompt markdown files inside the package.
 [tool.hatch.build.targets.wheel.force-include]
 "src/d3bs/agents/prompts" = "d3bs/agents/prompts"
+"src/d3bs/resources/Dockerfile.sandbox" = "d3bs/resources/Dockerfile.sandbox"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -47,8 +48,36 @@ markers = [
 ]
 
 [tool.ruff]
-line-length = 100
+line-length = 110
 target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+# B008: function call in default arg — typer/FastAPI's `typer.Option(...)` and
+#       FastAPI's `Depends(...)` patterns require this. Standard usage; safe.
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+# Pipeline definitions and CLI help strings are intentionally long for clarity.
+"src/d3bs/pipelines/__init__.py" = ["E501"]
+"src/d3bs/cli.py" = ["E501"]
+# Long inline comments documenting docker / SDK invariants.
+"src/d3bs/core/sandbox/docker.py" = ["E501"]
+"src/d3bs/core/tools/__init__.py" = ["E501"]
+# Test files: long fixture strings are normal.
+"tests/**/*.py" = ["E501", "B017"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+check_untyped_defs = false
+warn_unused_ignores = true
+warn_redundant_casts = true
+# The codebase isn't fully typed yet — keep mypy as a smoke test for obvious
+# bugs (TypeError, undefined names) rather than a strict gate.
+follow_imports = "silent"
+disable_error_code = ["import-untyped"]
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+ignore_errors = true

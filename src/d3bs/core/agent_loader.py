@@ -295,9 +295,9 @@ def load_agent(
     neither is given, the built-in prompt stays.
     """
     # Local import avoids a cycle: d3bs.agents imports AgentSpec from here.
-    from ..agents import BUILTIN_AGENTS
-
     import os as _os
+
+    from ..agents import BUILTIN_AGENTS
 
     if name not in BUILTIN_AGENTS:
         raise ConfigError(

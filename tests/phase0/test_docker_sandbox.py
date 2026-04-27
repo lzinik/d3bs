@@ -9,7 +9,6 @@ Requires Docker to be running locally. Proves:
 
 from __future__ import annotations
 
-import os
 import shutil
 import socket
 from pathlib import Path

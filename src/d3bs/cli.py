@@ -8,14 +8,14 @@ built-in agent or pipeline.
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 import typer
 
-from .core.config import ConfigError, config_from_env, load_config, resolve_config
+from .core.config import ConfigError, resolve_config
 from .core.log import setup_logging
 from .core.providers import RepoRef
 from .orchestrator import handle_comments, solve_ticket
@@ -266,8 +266,7 @@ def solve(
         config = resolve_config(config_path=config_path)
     except ConfigError as e:
         typer.secho(f"config error: {e}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=2)
-
+        raise typer.Exit(code=2) from e
     repo_ref = _resolve_repo(repo, default_branch=default_branch)
 
     async def run() -> int:
@@ -330,8 +329,7 @@ def comments(
         config = resolve_config(config_path=config_path)
     except ConfigError as e:
         typer.secho(f"config error: {e}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=2)
-
+        raise typer.Exit(code=2) from e
     repo_ref = _resolve_repo(repo)
 
     async def run() -> int:
@@ -458,8 +456,8 @@ def login(
       # Anthropic key only (Jira/GitLab already stored)
       d3bs auth login --anthropic --anthropic-key sk-ant-xxxx
     """
-    from .core.auth_verify import AuthVerifyError, verify_llm_key, verify_gitlab, verify_jira
-    from .core.credentials import store_llm_key, store_gitlab, store_jira
+    from .core.auth_verify import AuthVerifyError, verify_gitlab, verify_jira, verify_llm_key
+    from .core.credentials import store_gitlab, store_jira, store_llm_key
 
     # When any single-provider flag is passed, skip the others.
     any_single = jira_only or gitlab_only or anthropic_only
@@ -498,8 +496,7 @@ def login(
                 store_jira(url, auth_type, token, email)
             except AuthVerifyError as e:
                 typer.secho(f"  ✗ {e}", fg=typer.colors.RED, err=True)
-                raise typer.Exit(code=1)
-
+                raise typer.Exit(code=1) from e
         if do_gitlab:
             typer.echo("\n  GitLab")
             typer.echo("  " + "─" * 40)
@@ -526,8 +523,7 @@ def login(
                 store_gitlab(url, token)
             except AuthVerifyError as e:
                 typer.secho(f"  ✗ {e}", fg=typer.colors.RED, err=True)
-                raise typer.Exit(code=1)
-
+                raise typer.Exit(code=1) from e
         if do_anthropic:
             typer.echo("\n  LLM (Anthropic)")
             typer.echo("  " + "─" * 40)
@@ -551,8 +547,7 @@ def login(
                 store_llm_key(key)
             except AuthVerifyError as e:
                 typer.secho(f"  ✗ {e}", fg=typer.colors.RED, err=True)
-                raise typer.Exit(code=1)
-
+                raise typer.Exit(code=1) from e
         typer.secho("\n  Credentials saved to OS keyring.", fg=typer.colors.GREEN)
 
     asyncio.run(_login())
@@ -614,8 +609,7 @@ def config_check(
         cfg = resolve_config(config_path=config_path)
     except ConfigError as e:
         typer.secho(f"config error: {e}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=2)
-
+        raise typer.Exit(code=2) from e
     typer.echo(f"llm.provider:  {cfg.llm.provider}")
     typer.echo(f"llm.model:     {cfg.llm.model}")
     typer.echo(f"log_level:     {cfg.log_level}")
@@ -678,8 +672,7 @@ def agent_run(
         config = resolve_config(config_path=config_path)
     except ConfigError as e:
         typer.secho(f"config error: {e}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=2)
-
+        raise typer.Exit(code=2) from e
     # Some agents (ticket_reader) don't need a repo at all, so missing
     # --repo is fine. If given, parse; if not, try auto-detect but
     # tolerate failure silently — agent_runner decides whether the repo
@@ -701,8 +694,7 @@ def agent_run(
             overrides = json.loads(json_input)
         except json.JSONDecodeError as e:
             typer.secho(f"invalid --json: {e}", fg=typer.colors.RED, err=True)
-            raise typer.Exit(code=2)
-
+            raise typer.Exit(code=2) from e
     async def _run() -> int:
         try:
             result = await run_agent(
@@ -922,8 +914,7 @@ def run_preset(
         config = resolve_config(config_path=config_path)
     except ConfigError as e:
         typer.secho(f"config error: {e}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=2)
-
+        raise typer.Exit(code=2) from e
     # Same rule as `agent run`: explicit --repo wins, otherwise attempt
     # auto-detect but silently accept None (not every preset needs a repo
     # — `analyze` is ticket-only).
@@ -1013,8 +1004,7 @@ def start(
         config = resolve_config(config_path=config_path)
     except ConfigError as e:
         typer.secho(f"config error: {e}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=2)
-
+        raise typer.Exit(code=2) from e
     from .daemon import run_daemon
 
     typer.secho(
@@ -1024,8 +1014,8 @@ def start(
     asyncio.run(run_daemon(config, host=host, port=port, workers=workers))
 
 
-@daemon_app.command()
-def status(
+@daemon_app.command("status")
+def daemon_status(
     port: int = typer.Option(8080, "--port", envvar="D3BS_DAEMON_PORT"),
 ) -> None:
     """Query the running daemon's status."""
@@ -1038,17 +1028,16 @@ def status(
         resp = httpx.get(url, timeout=5.0)
         resp.raise_for_status()
         typer.echo(json.dumps(resp.json(), indent=2))
-    except httpx.ConnectError:
+    except httpx.ConnectError as e:
         typer.secho(
             f"Could not connect to daemon at {url}. Is it running?",
             fg=typer.colors.RED,
             err=True,
         )
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=1) from e
     except Exception as e:
         typer.secho(f"Error: {e}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1)
-
+        raise typer.Exit(code=1) from e
 
 # ---------------------------------------------------------------------------
 #  `d3bs cache` — inspect and reclaim disk used by the on-disk caches
@@ -1092,7 +1081,7 @@ def cache_status(
         f"  contexts  {stats.contexts_entries:>4} entries   {_format_bytes(stats.contexts_bytes):>10}"
     )
     typer.echo(
-        f"  ────────────────────────────────────────"
+        "  ────────────────────────────────────────"
     )
     typer.echo(
         f"  total     {stats.total_entries:>4} entries   {_format_bytes(stats.total_bytes):>10}"
@@ -1149,7 +1138,7 @@ def cache_clean(
             cutoff = parse_duration(older_than)
         except ValueError as e:
             typer.secho(f"--older-than: {e}", fg=typer.colors.RED, err=True)
-            raise typer.Exit(code=2)
+            raise typer.Exit(code=2) from e
         policy: str = "older-than"
     else:
         cutoff = None
@@ -1189,6 +1178,255 @@ def cache_clean(
     )
     for s in report.skipped:
         typer.secho(f"  skipped: {s}", fg=typer.colors.YELLOW, err=True)
+
+
+# ---------------------------------------------------------------------------
+#  `d3bs init` — interactive bootstrap for new installations
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def init(
+    skip_auth: bool = typer.Option(
+        False,
+        "--skip-auth",
+        help="Skip the interactive auth login step. Use when credentials are "
+        "already in the keyring or when running in a non-interactive setup.",
+    ),
+    skip_build: bool = typer.Option(
+        False,
+        "--skip-build",
+        help="Skip the sandbox image build. Use if you've already built "
+        "d3bs-sandbox:latest or if you want to use a different image.",
+    ),
+    skip_smoke: bool = typer.Option(
+        False,
+        "--skip-smoke",
+        help="Skip the post-build sandbox smoke test.",
+    ),
+    image_tag: str = typer.Option(
+        "d3bs-sandbox:latest",
+        "--tag",
+        help="Tag for the sandbox image being built.",
+    ),
+    non_interactive: bool = typer.Option(
+        False,
+        "--non-interactive",
+        help="Don't prompt; only run steps whose inputs are present in env "
+        "vars. Suitable for CI / automated provisioning.",
+    ),
+) -> None:
+    """One-shot interactive bootstrap for new d3bs installations.
+
+    Walks through:
+      1. Prereq checks (Python, Docker daemon, git)
+      2. Authentication (Jira + GitLab + Anthropic) into the OS keyring
+      3. Sandbox image build (extracts the bundled Dockerfile, runs `docker build`)
+      4. Sandbox smoke test (start, exec git/python/node, destroy)
+
+    Each step is independently skippable. Re-runnable safely — finished
+    steps are detected and skipped automatically (existing keyring entries,
+    existing image tag).
+    """
+    import asyncio as _asyncio
+
+    from .init_flow import (
+        build_sandbox_image,
+        get_image_digest,
+        run_prereq_checks,
+        smoke_test_sandbox,
+        stored_provider_status,
+    )
+
+    typer.echo("")
+    typer.secho(
+        "  ╔══════════════════════════════════════════════════╗",
+        fg=typer.colors.CYAN,
+    )
+    typer.secho(
+        "  ║         d3bs initial setup                       ║",
+        fg=typer.colors.CYAN,
+    )
+    typer.secho(
+        "  ╚══════════════════════════════════════════════════╝",
+        fg=typer.colors.CYAN,
+    )
+    typer.echo("")
+
+    # ----- Step 1 / 4 — prereqs ------------------------------------------
+    typer.secho("  Step 1/4  Check prerequisites", bold=True)
+    prereq_results = run_prereq_checks()
+    any_prereq_failed = False
+    for r in prereq_results:
+        if r.ok:
+            typer.secho(f"    ✓ {r.message}", fg=typer.colors.GREEN)
+        else:
+            typer.secho(f"    ✗ {r.message}", fg=typer.colors.RED)
+            any_prereq_failed = True
+    if any_prereq_failed:
+        typer.secho(
+            "\n  Prerequisites missing; fix the items above and re-run `d3bs init`.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    typer.echo("")
+
+    # ----- Step 2 / 4 — auth login --------------------------------------
+    typer.secho("  Step 2/4  Authentication", bold=True)
+    if skip_auth:
+        typer.secho("    (skipped via --skip-auth)", fg=typer.colors.YELLOW)
+    else:
+        existing = stored_provider_status()
+        already_auth = all(existing.values())
+        if already_auth and not non_interactive:
+            typer.echo(
+                "    All providers already in the OS keyring. "
+                "Run `d3bs auth login --force` later if you need to refresh."
+            )
+        elif non_interactive:
+            typer.secho(
+                "    (--non-interactive: skipping auth; run `d3bs auth login` separately)",
+                fg=typer.colors.YELLOW,
+            )
+        else:
+            typer.echo(
+                "    Configure your provider credentials. Press Ctrl-C "
+                "to skip any provider you don't use."
+            )
+            try:
+                # Defer to the existing auth_login command. Calling the
+                # decorated function directly works even though Typer wraps
+                # it — Typer uses the underlying function as the body.
+                from .cli import login as _login  # type: ignore[no-redef]
+
+                _login(  # noqa: F841 — invoking for side effect
+                    jira_only=False,
+                    gitlab_only=False,
+                    anthropic_only=False,
+                    jira_url=None,
+                    jira_token=None,
+                    gitlab_url=None,
+                    gitlab_token=None,
+                    anthropic_key=None,
+                    skip_verify=False,
+                    force=False,
+                    verbose=False,
+                    log_format="text",
+                )
+            except Exception as e:  # noqa: BLE001
+                typer.secho(
+                    f"    ✗ auth login failed: {e}", fg=typer.colors.RED, err=True
+                )
+                # Don't bail — user may want to continue with image build
+                # and run auth login manually later.
+    typer.echo("")
+
+    # ----- Step 3 / 4 — sandbox image build -----------------------------
+    typer.secho("  Step 3/4  Sandbox image", bold=True)
+    if skip_build:
+        typer.secho("    (skipped via --skip-build)", fg=typer.colors.YELLOW)
+        digest = None
+    else:
+        # Check whether the image already exists. If yes and the user
+        # didn't pass --force, skip.
+        try:
+            existing_check = subprocess.run(
+                ["docker", "image", "inspect", image_tag],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if existing_check.returncode == 0:
+                typer.secho(
+                    f"    ✓ {image_tag} already built; reusing.",
+                    fg=typer.colors.GREEN,
+                )
+                build_result_ok = True
+            else:
+                typer.echo(f"    Building {image_tag} (~5 min, ~600 MB)...")
+
+                def _print(line: str) -> None:
+                    # Show only the high-signal lines from the docker build
+                    # output; full log too noisy for an interactive flow.
+                    if line.startswith(("#", "Step ", " --->")) or "ERROR" in line:
+                        typer.echo(f"      {line}")
+
+                result = build_sandbox_image(
+                    tag=image_tag, on_progress=_print
+                )
+                if result.ok:
+                    typer.secho(
+                        f"    ✓ {result.message}", fg=typer.colors.GREEN
+                    )
+                    build_result_ok = True
+                else:
+                    typer.secho(
+                        f"    ✗ {result.message}",
+                        fg=typer.colors.RED,
+                        err=True,
+                    )
+                    build_result_ok = False
+        except (OSError, subprocess.TimeoutExpired) as e:
+            typer.secho(
+                f"    ✗ docker inspect failed: {e}", fg=typer.colors.RED, err=True
+            )
+            build_result_ok = False
+
+        digest = get_image_digest(image_tag) if build_result_ok else None
+        if digest:
+            typer.echo(f"      digest: {digest}")
+            typer.echo(
+                "      Tip: pin this in production via "
+                "`D3BS_SANDBOX_IMAGE_DIGEST` for supply-chain safety."
+            )
+
+        if not build_result_ok:
+            raise typer.Exit(code=1)
+    typer.echo("")
+
+    # ----- Step 4 / 4 — smoke test --------------------------------------
+    typer.secho("  Step 4/4  Sandbox smoke test", bold=True)
+    if skip_smoke or skip_build:
+        typer.secho(
+            "    (skipped — pass without --skip-smoke and --skip-build to run)",
+            fg=typer.colors.YELLOW,
+        )
+    else:
+        typer.echo("    Launching sandbox, exec'ing tool versions, destroying...")
+        smoke_result = _asyncio.run(smoke_test_sandbox(image=image_tag))
+        if smoke_result.ok:
+            typer.secho(f"    ✓ {smoke_result.message}", fg=typer.colors.GREEN)
+        else:
+            typer.secho(
+                f"    ✗ {smoke_result.message}",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
+    # ----- Done ----------------------------------------------------------
+    typer.echo("")
+    typer.secho(
+        "  ╔══════════════════════════════════════════════════╗",
+        fg=typer.colors.GREEN,
+    )
+    typer.secho(
+        "  ║   Ready!                                         ║",
+        fg=typer.colors.GREEN,
+    )
+    typer.secho(
+        "  ╚══════════════════════════════════════════════════╝",
+        fg=typer.colors.GREEN,
+    )
+    typer.echo("")
+    typer.echo("  Try:")
+    typer.echo("    d3bs solve PROJ-123 --repo team/app")
+    typer.echo("    d3bs daemon start  (for webhook mode)")
+    typer.echo("")
+    typer.echo("  For deployment: see docs/deployment.md")
+    typer.echo("")
 
 
 if __name__ == "__main__":

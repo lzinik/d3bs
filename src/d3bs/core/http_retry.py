@@ -12,7 +12,6 @@ import asyncio
 import logging
 import random
 from collections.abc import Awaitable, Callable
-from typing import Any
 
 import httpx
 
@@ -60,13 +59,11 @@ async def request_with_retry(
     provider simultaneously.
     """
     attempt = 0
-    last_exc: Exception | None = None
     while True:
         attempt += 1
         try:
             resp = await send()
         except httpx.TransportError as e:
-            last_exc = e
             if attempt >= max_attempts:
                 raise
             delay = _backoff_delay(attempt, base_delay, max_delay)

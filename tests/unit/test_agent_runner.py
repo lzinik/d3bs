@@ -6,8 +6,6 @@ instantly with no network, no Docker, no Claude tokens.
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -20,7 +18,6 @@ from d3bs.core.config import (
     ProviderConfig,
     SandboxConfig,
 )
-from d3bs.core.pipeline import StageResult
 from d3bs.core.providers import RepoRef, Ticket
 
 

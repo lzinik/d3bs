@@ -16,11 +16,8 @@ M10 — httpx calls retry on 429 / 5xx with exponential backoff and
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from pathlib import Path
-from textwrap import dedent
-from typing import Any
 
 import httpx
 import pytest
@@ -47,7 +44,6 @@ from d3bs.core.pipeline import (
 )
 from d3bs.core.providers import RepoRef
 from d3bs.core.providers.jira import JiraClient
-
 
 # ===========================================================================
 #  M1 — Docker image digest pinning

@@ -10,28 +10,22 @@ Covers:
 from __future__ import annotations
 
 import json
-import logging
 
-import pytest
-
-from d3bs.core.agent_loader import _render_prompt, _truncate_diff
+from d3bs.core.agent_loader import AgentSpec, HookRef, _render_prompt, _truncate_diff
 from d3bs.core.handler_registry import (
     HANDLER_REGISTRY,
     RuntimeContext,
     build_hooks,
 )
-from d3bs.core.agent_loader import AgentSpec, HookRef
 from d3bs.core.sandbox import ExecResult, Sandbox
 from d3bs.core.tool_server import (
     CONTEXT_TOOL_NAME,
     MR_METADATA_TOOL_NAME,
-    RUN_TESTS_TOOL_NAME,
     TICKET_ANALYSIS_TOOL_NAME,
     ToolCallCapture,
     _make_run_tests_tool,
     build_tool_server,
 )
-
 
 # ---------- S1/T1: per-agent tool filter ----------------------------------
 

@@ -35,7 +35,6 @@ from d3bs.core.pipeline import PipelineResult, StageResult
 from d3bs.core.providers import MR, RepoRef, ReviewComment
 from d3bs.pipelines import BUILTIN_PIPELINES
 
-
 # ---------- registry smoke tests ------------------------------------------
 
 

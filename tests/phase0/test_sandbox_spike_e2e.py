@@ -56,7 +56,6 @@ from d3bs.core.hooks import (  # noqa: E402
 )
 from d3bs.core.sandbox.docker import DockerSandbox  # noqa: E402
 
-
 SECRET_PHRASE = "peregrine-falcon-2027"
 
 

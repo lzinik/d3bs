@@ -15,9 +15,8 @@ names without pulling the whole SDK server setup.
 
 from __future__ import annotations
 
-from typing import Literal
-
 import re
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -173,7 +172,7 @@ class ContextArgs(BaseModel):
     requires_human_reason: str = Field(default="")
 
     @model_validator(mode="after")
-    def _enforce_scope_discipline(self) -> "ContextArgs":
+    def _enforce_scope_discipline(self) -> ContextArgs:
         # 1. Calling record_context with essentially empty fields is a cop-out.
         #    If the agent hasn't figured anything out, it shouldn't call the
         #    tool at all — keep exploring.

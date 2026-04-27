@@ -18,7 +18,6 @@ from d3bs.core.config import ConfigError
 from d3bs.core.pipeline import load_pipeline
 from d3bs.pipelines import BUILTIN_PIPELINES
 
-
 # ---------- built-in agents: zero-config path -------------------------------
 
 

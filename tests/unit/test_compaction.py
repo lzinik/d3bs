@@ -15,15 +15,13 @@ from typing import Any
 import pytest
 from claude_agent_sdk import ResultMessage
 
-from d3bs.core import stage_runner as sr
-from d3bs.core.pipeline import StageResult, StageSpec
 from d3bs.core.agent_loader import AgentSpec
+from d3bs.core.pipeline import StageSpec
 from d3bs.core.stage_runner import (
     DefaultStageRunner,
     _make_precompact_hook,
     _stop_hook,
 )
-
 
 pytestmark = pytest.mark.asyncio
 

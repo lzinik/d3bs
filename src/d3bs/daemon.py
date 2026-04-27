@@ -118,7 +118,7 @@ async def run_daemon(
     # Wait for the server task to finish
     try:
         await asyncio.wait_for(server_task, timeout=10.0)
-    except (asyncio.TimeoutError, asyncio.CancelledError):
+    except (TimeoutError, asyncio.CancelledError):
         server_task.cancel()
 
     _log.info("d3bs daemon stopped.")

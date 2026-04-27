@@ -10,6 +10,7 @@ easy to enumerate / clear.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any
 
@@ -53,10 +54,8 @@ def load(key: str) -> str | None:
 
 def delete(key: str) -> None:
     """Remove a credential. Silent if it doesn't exist."""
-    try:
+    with contextlib.suppress(keyring.errors.PasswordDeleteError, keyring.errors.KeyringError):
         keyring.delete_password(SERVICE, key)
-    except (keyring.errors.PasswordDeleteError, keyring.errors.KeyringError):
-        pass
 
 
 def clear_provider(provider: str) -> None:

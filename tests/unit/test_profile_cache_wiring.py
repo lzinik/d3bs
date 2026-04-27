@@ -24,17 +24,14 @@ contract. They DO NOT test the profile cache's own detection logic
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from d3bs.core.agent_loader import load_agent
 from d3bs.core.cache.profile_cache import ProjectProfile, TopLevelLayout
 from d3bs.core.pipeline import load_pipeline
-from d3bs.core.providers import RepoRef, Ticket
+from d3bs.core.providers import Ticket
 from d3bs.core.tool_server import ToolCallCapture, build_tool_server
 from d3bs.orchestrator import _build_agents
-
 
 # `async` tests below need the asyncio mark; sync ones shouldn't. Rather
 # than a module-level mark (which warns on sync tests), apply it per-test.

@@ -60,7 +60,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-
 _DEFAULT_CACHE_DIRNAME = "d3bs"
 
 

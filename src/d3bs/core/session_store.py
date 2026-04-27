@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +72,7 @@ class SessionStore:
         """Returns (session_id, is_resumed)."""
         conn = self._get_conn()
         try:
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             cutoff = (now - timedelta(hours=_STALE_HOURS)).isoformat()
 
             row = conn.execute(
@@ -115,7 +115,7 @@ class SessionStore:
     def _record_completion_sync(self, ticket_id: str) -> None:
         conn = self._get_conn()
         try:
-            now = datetime.now(timezone.utc).isoformat()
+            now = datetime.now(UTC).isoformat()
             conn.execute(
                 """
                 UPDATE sessions SET status = 'completed', last_used = ?

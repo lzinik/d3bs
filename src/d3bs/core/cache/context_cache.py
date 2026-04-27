@@ -53,12 +53,13 @@ if we ever add a second hash. Implemented in pure stdlib — no dependencies.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -94,7 +95,7 @@ class CachedContext(BaseModel):
         description="ISO 8601 UTC timestamp of the ticket at cache time, or None.",
     )
     cached_at: str = Field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat(),
+        default_factory=lambda: datetime.now(UTC).isoformat(),
         description="ISO 8601 UTC timestamp of when the cache entry was written.",
     )
     relevant_file_shas: dict[str, str] = Field(
@@ -128,7 +129,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _context_dir(
-    repo: "RepoRef",
+    repo: RepoRef,
     *,
     cache_root_override: str | None = None,
 ) -> Path:
@@ -154,10 +155,8 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
         os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, path)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp_name)
-        except OSError:
-            pass
         raise
 
 
@@ -179,7 +178,7 @@ def _load_json_safe(path: Path) -> dict | None:
 
 
 def context_cache_path(
-    repo: "RepoRef",
+    repo: RepoRef,
     ticket_id: str,
     *,
     cache_root_override: str | None = None,
@@ -197,7 +196,7 @@ def context_cache_path(
 
 
 async def load_context(
-    repo: "RepoRef",
+    repo: RepoRef,
     ticket_id: str,
     *,
     cache_root_override: str | None = None,
@@ -231,7 +230,7 @@ async def load_context(
 
 
 async def store_context(
-    repo: "RepoRef",
+    repo: RepoRef,
     ticket_id: str,
     outputs: dict,
     workspace: Path,
@@ -317,9 +316,12 @@ def is_context_fresh(
     file content is validated.
     """
     # 1. Ticket timestamp check.
-    if ticket_updated_at is not None and cached.ticket_updated_at is not None:
-        if ticket_updated_at > cached.ticket_updated_at:
-            return False
+    if (
+        ticket_updated_at is not None
+        and cached.ticket_updated_at is not None
+        and ticket_updated_at > cached.ticket_updated_at
+    ):
+        return False
 
     # 2. File content check.
     for abs_path, expected_sha in cached.relevant_file_shas.items():

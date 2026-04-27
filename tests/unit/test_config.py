@@ -9,7 +9,6 @@ import pytest
 
 from d3bs.core.config import ConfigError, _expand_env, load_config
 
-
 # ------------- _expand_env unit tests --------------------------------------
 
 

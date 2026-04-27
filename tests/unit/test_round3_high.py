@@ -14,8 +14,6 @@ H4 — Docker containers start with `--memory`, `--cpus`, `--pids-limit`
 
 from __future__ import annotations
 
-import os
-import re
 from pathlib import Path
 from textwrap import dedent
 
@@ -29,7 +27,6 @@ from d3bs.core.handler_registry import (
     _scrub_secrets_factory,
 )
 from d3bs.core.secret_scrubber import SecretRedactor
-
 
 # ===========================================================================
 #  H1 — SecretRedactor patterns + scrub_secrets hook

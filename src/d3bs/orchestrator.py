@@ -20,8 +20,8 @@ this file — the LLM agents never call networked tools. This is the
 from __future__ import annotations
 
 import logging
-import time
 import shlex
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,8 @@ from urllib.parse import urlparse
 from .core.agent_loader import AgentSpec, load_agent
 from .core.cache.clone_cache import (
     copy_into as _copy_cache_into,
+)
+from .core.cache.clone_cache import (
     ensure_warm_clone as _ensure_warm_clone,
 )
 from .core.cache.context_cache import (
@@ -39,9 +41,12 @@ from .core.cache.context_cache import (
 )
 from .core.cache.profile_cache import (
     ProjectProfile,
+)
+from .core.cache.profile_cache import (
     load_or_detect as _load_or_detect_profile,
 )
 from .core.config import ConfigError, DevflowConfig
+from .core.log import log_event
 from .core.pipeline import (
     PipelineResult,
     PipelineSpec,
@@ -52,7 +57,6 @@ from .core.pipeline import (
 from .core.providers import MR, RepoRef, ReviewComment, Ticket
 from .core.providers.gitlab import GitLabClient
 from .core.providers.jira import JiraClient
-from .core.log import log_event
 from .core.runners.diff_capture import make_diff_capture_runner
 from .core.runners.validator import make_validator_runner
 from .core.sandbox.docker import DockerSandbox
@@ -376,10 +380,11 @@ async def solve_ticket(
         # hook can redact them from tool output before the LLM sees it. A
         # token leaking through tool output would otherwise land in the next
         # turn's context and ship to Anthropic.
-        known_secrets = [
-            p.auth.token or p.auth.password
+        # Walrus + truthy filter narrows from `str | None` to `str`.
+        known_secrets: list[str] = [
+            s
             for p in config.providers.values()
-            if p.auth.token or p.auth.password
+            if (s := p.auth.token or p.auth.password)
         ]
         # Seed the run_tests tool's detection cache from the profile so
         # the first `run_tests` call doesn't spend sandbox round-trips
@@ -976,10 +981,10 @@ async def handle_comments(
                 pipeline_spec=pipeline_spec,
             )
 
-            known_secrets = [
-                p.auth.token or p.auth.password
+            known_secrets: list[str] = [
+                s
                 for p in config.providers.values()
-                if p.auth.token or p.auth.password
+                if (s := p.auth.token or p.auth.password)
             ]
             llm_runner = DefaultStageRunner(
                 default_model=config.default_model,

@@ -10,15 +10,13 @@ from __future__ import annotations
 
 from typing import Any
 
-import pytest
-
 from d3bs.core.sandbox import ExecResult, Sandbox
 from d3bs.core.tool_server import (
     ToolCallCapture,
+    _make_comment_decision_tool,
     _make_context_tool,
     _make_escalation_tool,
     _make_mr_metadata_tool,
-    _make_comment_decision_tool,
     _make_run_tests_tool,
     _make_ticket_analysis_tool,
 )
@@ -351,7 +349,7 @@ class _FakeSandbox(Sandbox):
 
 
 async def test_run_tests_uses_override_command() -> None:
-    cap = ToolCallCapture()  # unused but required by signature
+    ToolCallCapture()  # unused but required by signature
     sandbox = _FakeSandbox()
     tool_fn = _make_run_tests_tool(sandbox)
     await _invoke(tool_fn, {"command": "pytest tests/foo", "timeout_seconds": 30.0})

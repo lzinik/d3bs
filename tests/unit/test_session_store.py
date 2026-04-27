@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from unittest.mock import patch
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from d3bs.core.session_store import SessionStore, _STALE_HOURS, _MAX_TOKENS
+from d3bs.core.session_store import _MAX_TOKENS, _STALE_HOURS, SessionStore
 
 
 @pytest.fixture
@@ -36,11 +34,10 @@ async def test_get_or_create_stale_creates_new(store, tmp_path):
     """Session older than 24h should result in a new session."""
     # Create session with old timestamp by direct DB manipulation
     import sqlite3
-    from d3bs.core.session_store import _STALE_HOURS
 
     await store._ensure_initialized()
 
-    old_time = (datetime.now(timezone.utc) - timedelta(hours=_STALE_HOURS + 1)).isoformat()
+    old_time = (datetime.now(UTC) - timedelta(hours=_STALE_HOURS + 1)).isoformat()
     db_path = str(tmp_path / "sessions.db")
 
     def _insert_stale():
@@ -63,11 +60,11 @@ async def test_get_or_create_stale_creates_new(store, tmp_path):
 
 async def test_get_or_create_token_limit_creates_new(store, tmp_path):
     """Session with >= 50k tokens should result in a new session."""
-    import sqlite3
     import asyncio
+    import sqlite3
 
     await store._ensure_initialized()
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     db_path = str(tmp_path / "sessions.db")
 
     def _insert_fat():

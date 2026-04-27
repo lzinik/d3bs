@@ -28,6 +28,7 @@ without touching anything — used by ``d3bs cache status``.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shutil
@@ -102,10 +103,8 @@ def _dir_size(p: Path) -> int:
     total = 0
     for root, _dirs, files in os.walk(p, followlinks=False):
         for f in files:
-            try:
+            with contextlib.suppress(OSError):
                 total += (Path(root) / f).stat().st_size
-            except OSError:
-                pass
     return total
 
 
@@ -135,20 +134,16 @@ def measure_cache(
     if profiles_root.is_dir():
         for f in profiles_root.rglob("*.json"):
             stats.profiles_entries += 1
-            try:
+            with contextlib.suppress(OSError):
                 stats.profiles_bytes += f.stat().st_size
-            except OSError:
-                pass
 
     # --- contexts -------------------------------------------------------
     contexts_root = root / _TIERS["contexts"]
     if contexts_root.is_dir():
         for f in contexts_root.rglob("*.json"):
             stats.contexts_entries += 1
-            try:
+            with contextlib.suppress(OSError):
                 stats.contexts_bytes += f.stat().st_size
-            except OSError:
-                pass
 
     stats.total_bytes = stats.clones_bytes + stats.profiles_bytes + stats.contexts_bytes
     stats.total_entries = (
@@ -288,10 +283,8 @@ async def clean_cache(
                 if policy == "older-than" and age < (older_than_seconds or 0):
                     continue
                 if dry_run:
-                    try:
+                    with contextlib.suppress(OSError):
                         report.bytes_freed += f.stat().st_size
-                    except OSError:
-                        pass
                     report.entries_removed += 1
                 else:
                     report.bytes_freed += _safe_rmtree(f, root)
@@ -306,10 +299,8 @@ async def clean_cache(
                 if policy == "older-than" and age < (older_than_seconds or 0):
                     continue
                 if dry_run:
-                    try:
+                    with contextlib.suppress(OSError):
                         report.bytes_freed += f.stat().st_size
-                    except OSError:
-                        pass
                     report.entries_removed += 1
                 else:
                     report.bytes_freed += _safe_rmtree(f, root)

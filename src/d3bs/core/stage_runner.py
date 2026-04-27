@@ -30,6 +30,8 @@ from claude_agent_sdk import (
     Message,
     ResultMessage,
     TextBlock,
+)
+from claude_agent_sdk import (
     query as sdk_query_default,
 )
 
@@ -248,7 +250,7 @@ class DefaultStageRunner:
                 )
             else:
                 assistant_texts, result_message = await _drive_query()
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return StageResult(
                 status="failed",
                 error=(

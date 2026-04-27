@@ -149,7 +149,7 @@ def _sentinel_path(cache_path: Path) -> Path:
 
 async def ensure_warm_clone(
     repo: RepoRef,
-    gitlab: "GitLabClient",
+    gitlab: GitLabClient,
     *,
     cache_root_override: str | os.PathLike[str] | None = None,
     refresh: bool = False,
@@ -215,7 +215,7 @@ async def ensure_warm_clone(
 
 async def _ensure_warm_clone_locked(
     repo: RepoRef,
-    gitlab: "GitLabClient",
+    gitlab: GitLabClient,
     cache_path: Path,
     repo_key: str,
     *,
@@ -408,7 +408,7 @@ async def copy_into(
         _, stderr = await asyncio.wait_for(
             proc.communicate(), timeout=timeout_seconds
         )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         proc.kill()
         await proc.wait()
         raise RuntimeError(

@@ -74,12 +74,13 @@ Public API
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -167,7 +168,7 @@ class ProjectProfile(BaseModel):
         ),
     )
     detected_at: datetime = Field(
-        default_factory=lambda: datetime.now(timezone.utc),
+        default_factory=lambda: datetime.now(UTC),
         description="UTC timestamp of this detection run. Informational.",
     )
     head_sha: str | None = Field(
@@ -324,9 +325,8 @@ def _collect_top_level_layout(workspace: Path) -> TopLevelLayout:
             continue
         if entry.is_dir():
             dirs.append(name)
-        elif entry.is_file():
-            if name in always_key or name in manifest_names:
-                key_files.append(name)
+        elif entry.is_file() and (name in always_key or name in manifest_names):
+            key_files.append(name)
 
     return TopLevelLayout(dirs=dirs, key_files=sorted(set(key_files)))
 
@@ -494,10 +494,8 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
     except BaseException:
         # Clean up the tempfile on any failure path. We never leak partial
         # files into the cache dir.
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp_name)
-        except OSError:
-            pass
         raise
 
 

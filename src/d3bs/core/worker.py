@@ -19,15 +19,14 @@ import traceback
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
+# Import at module level so they're patchable in tests.
+# These are lazy-ish but present at module scope.
+from ..orchestrator import handle_comments, solve_ticket  # noqa: E402
 from .config import DevflowConfig
 from .log import log_event
 from .providers import RepoRef
 from .queue import EventQueue
 from .webhooks import PipelineEvent
-
-# Import at module level so they're patchable in tests.
-# These are lazy-ish but present at module scope.
-from ..orchestrator import handle_comments, solve_ticket  # noqa: E402
 
 if TYPE_CHECKING:
     from .session_store import SessionStore
@@ -43,7 +42,7 @@ class WorkerPool:
         queue: EventQueue,
         config: DevflowConfig,
         concurrency: int = 3,
-        session_store: "SessionStore | None" = None,
+        session_store: SessionStore | None = None,
     ) -> None:
         self._queue = queue
         self._config = config
@@ -108,7 +107,7 @@ class WorkerPool:
         if hasattr(self._queue, "join"):
             try:
                 await asyncio.wait_for(self._queue.join(), timeout=30.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 _log.warning("Queue drain timed out after 30s; cancelling workers.")
 
         # Cancel all worker tasks

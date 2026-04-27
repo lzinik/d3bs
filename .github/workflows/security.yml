@@ -1,0 +1,114 @@
+name: security
+
+# Weekly + on-demand. The work here is too slow to run on every PR but
+# important enough to surface routinely.
+on:
+  schedule:
+    # Mondays 06:00 UTC — early enough that any new advisories from over
+    # the weekend show up before the working week starts.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+  # Also run on PRs that touch the dependency surface — those are the
+  # changes most likely to introduce a new CVE.
+  pull_request:
+    paths:
+      - "pyproject.toml"
+      - "Dockerfile.sandbox"
+      - ".github/workflows/security.yml"
+
+permissions:
+  contents: read
+  # CodeQL needs this to upload SARIF results.
+  security-events: write
+
+jobs:
+  pip-audit:
+    name: pip-audit (Python deps)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install pip-audit
+        run: |
+          python -m pip install --upgrade pip
+          pip install pip-audit
+
+      - name: Audit installed deps
+        # Build the wheel + dev deps into a venv so we audit the EXACT
+        # closure d3bs runs with, not whatever ambient env happens to be
+        # on the runner.
+        run: |
+          python -m venv .audit-venv
+          .audit-venv/bin/pip install -e ".[dev]"
+          .audit-venv/bin/pip install fastapi httpx
+          pip-audit --strict --progress-spinner off \
+            -r <(.audit-venv/bin/pip freeze)
+
+  trivy-sandbox-image:
+    name: trivy (sandbox image vulnerabilities)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build sandbox image (no cache push — we throw it away)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.sandbox
+          tags: d3bs-sandbox:trivy
+          load: true
+
+      - name: Run Trivy scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: d3bs-sandbox:trivy
+          format: sarif
+          output: trivy-results.sarif
+          # Fail the workflow only on HIGH/CRITICAL findings — MEDIUMs
+          # would be too noisy for weekly cadence.
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+
+      - name: Upload SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+
+  gitleaks:
+    name: gitleaks (committed secrets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so gitleaks can scan everything that ever landed,
+          # not just the diff.
+          fetch-depth: 0
+
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          # gitleaks opensource-action license. Free for public repos; for
+          # private repos you'd add a GITLEAKS_LICENSE secret.
+          GITLEAKS_NOTIFY_USER_LIST: ""
+
+  codeql:
+    name: CodeQL (Python static analysis)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: python
+          # Default queries plus security-and-quality (broader than the
+          # default suite — catches more, with a bit more noise).
+          queries: security-and-quality
+
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: /language:python

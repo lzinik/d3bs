@@ -5,17 +5,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import sqlite3
-import tempfile
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
 
 from d3bs.core.idempotency import IdempotencyStore
 from d3bs.core.queue import AsyncioEventQueue
-from d3bs.core.webhooks import PipelineEvent
 from d3bs.core.webhooks.gitlab_handler import (
     GitLabTokenError,
     GitLabWebhookError,
@@ -27,7 +23,6 @@ from d3bs.core.webhooks.jira_handler import (
     parse_jira_webhook,
 )
 from d3bs.core.webhooks.server import create_webhook_app
-
 
 # ---------------------------------------------------------------------------
 # Helpers

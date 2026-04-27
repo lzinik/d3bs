@@ -1,0 +1,257 @@
+name: ci
+
+# Run on every PR and on every push to main.
+# `workflow_dispatch` lets ops run a fresh CI manually from the Actions tab.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Cancel in-progress runs when a new commit lands on the same ref.
+# Saves CI minutes and gives the author faster feedback.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Default permissions: read-only. Individual jobs that need write (e.g. PR
+# comments) opt in explicitly.
+permissions:
+  contents: read
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────
+  #  Fast feedback — lint and import-time errors
+  # ─────────────────────────────────────────────────────────────────────────
+
+  lint:
+    name: lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install ruff
+        run: |
+          python -m pip install --upgrade pip
+          pip install "ruff>=0.6"
+
+      - name: ruff check
+        run: ruff check src/ tests/
+
+      # Format-check is intentionally NOT enforced yet — see CONTRIBUTING.md.
+      # Run advisory only so contributors see the diff but PRs aren't blocked.
+      - name: ruff format (advisory)
+        continue-on-error: true
+        run: ruff format --check src/ tests/
+
+  hadolint:
+    name: lint (Dockerfile)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile.sandbox
+          # DL3008 = pin apt versions; DL3013 = pin pip versions. We
+          # intentionally accept floating versions inside the sandbox image
+          # because the digest pin (set by users via image_digest) is the
+          # supply-chain anchor, not pinned-by-name versions.
+          ignore: DL3008,DL3013,DL3018
+
+  # ─────────────────────────────────────────────────────────────────────────
+  #  Type checking — advisory until we get to clean mypy
+  # ─────────────────────────────────────────────────────────────────────────
+
+  typecheck:
+    name: typecheck (mypy, advisory)
+    runs-on: ubuntu-latest
+    # Non-blocking. The codebase has ~20 known SDK-typing gaps that we'll
+    # close incrementally; this job surfaces drift but doesn't gate merges.
+    # Flip this to false once we've reached zero mypy errors.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package and dev deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" mypy types-pyyaml
+
+      - name: Cache mypy
+        uses: actions/cache@v4
+        with:
+          path: .mypy_cache
+          key: mypy-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}
+
+      - name: mypy
+        run: mypy src/d3bs/
+
+  # ─────────────────────────────────────────────────────────────────────────
+  #  Unit tests — across supported Python versions
+  # ─────────────────────────────────────────────────────────────────────────
+
+  test:
+    name: test (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package and dev deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" httpx
+
+      - name: Run unit tests
+        # Excludes the Docker-spike tests — those need a live daemon AND
+        # an Anthropic key. They run in `nightly.yml`.
+        run: |
+          pytest tests/unit/ tests/phase0/test_hook_unit.py \
+            -q --tb=short --strict-markers --strict-config \
+            --durations=10
+
+  # ─────────────────────────────────────────────────────────────────────────
+  #  CLI smoke — catches import / Typer wiring regressions that pytest can miss
+  # ─────────────────────────────────────────────────────────────────────────
+
+  cli-smoke:
+    name: CLI smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Top-level help
+        run: d3bs --help
+
+      - name: Command groups expose --help
+        run: |
+          d3bs auth --help
+          d3bs cache --help
+          d3bs daemon --help
+          d3bs agent --help
+
+      - name: Cache status (empty)
+        # Run with a temp cache root so the runner's home stays untouched.
+        run: |
+          export D3BS_CACHE_ROOT="$(mktemp -d)/d3bs-cache"
+          d3bs cache status
+
+      - name: Cache clean dry-run
+        run: |
+          export D3BS_CACHE_ROOT="$(mktemp -d)/d3bs-cache"
+          d3bs cache clean --dry-run --force
+
+      - name: Auth status (no creds, expect graceful no-op)
+        # We don't have credentials in CI; this should print "no providers"
+        # without crashing. Allow non-zero exit for now since the message is
+        # the value, not the exit code.
+        continue-on-error: true
+        run: d3bs auth status
+
+  # ─────────────────────────────────────────────────────────────────────────
+  #  Sandbox image — verify Dockerfile.sandbox builds and the tools survive
+  # ─────────────────────────────────────────────────────────────────────────
+
+  build-sandbox:
+    name: build sandbox image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build sandbox image
+        # Use BuildKit's GitHub Actions cache so subsequent CI runs reuse
+        # layers (the apt + npm install layers are the slow ones).
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.sandbox
+          tags: d3bs-sandbox:ci
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test image contents
+        # Verify every tool we promise in the Dockerfile is present and
+        # runnable. If a `RUN apt-get install` silently dropped something,
+        # this catches it before users ever see the regression.
+        run: |
+          docker run --rm d3bs-sandbox:ci sh -c '
+            set -eu
+            git --version
+            python3 --version
+            ruff --version
+            pytest --version
+            uv --version
+            node --version
+            npm --version
+            jq --version
+            rg --version | head -1
+            # Globally-installed npm bins:
+            eslint --version
+            prettier --version
+            tsc --version
+            jest --version || jest --help | head -1
+          '
+
+  # ─────────────────────────────────────────────────────────────────────────
+  #  Aggregate gate — branch-protection rule should require this single check
+  # ─────────────────────────────────────────────────────────────────────────
+
+  ci-success:
+    # Setting branch protection on individual job names couples branch rules
+    # to the matrix. This single aggregate check stays stable across matrix
+    # changes. Mark it required in repo settings instead of the matrix jobs.
+    name: ci-success
+    needs: [lint, hadolint, test, cli-smoke, build-sandbox]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all required jobs succeeded
+        run: |
+          echo "lint=${{ needs.lint.result }}"
+          echo "hadolint=${{ needs.hadolint.result }}"
+          echo "test=${{ needs.test.result }}"
+          echo "cli-smoke=${{ needs.cli-smoke.result }}"
+          echo "build-sandbox=${{ needs.build-sandbox.result }}"
+          if [[ "${{ needs.lint.result }}" != "success" ]] \
+             || [[ "${{ needs.hadolint.result }}" != "success" ]] \
+             || [[ "${{ needs.test.result }}" != "success" ]] \
+             || [[ "${{ needs.cli-smoke.result }}" != "success" ]] \
+             || [[ "${{ needs.build-sandbox.result }}" != "success" ]]; then
+            exit 1
+          fi

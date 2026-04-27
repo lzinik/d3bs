@@ -27,13 +27,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .core.agent_loader import AgentSpec, load_agent
+from .core.agent_loader import load_agent
 from .core.config import ConfigError, DevflowConfig
-from .core.pipeline import StageResult, StageSpec
+from .core.pipeline import StageSpec
 from .core.providers import RepoRef, Ticket
 from .core.providers.gitlab import GitLabClient
 from .core.providers.jira import JiraClient
-from .core.runners.validator import make_validator_runner
 from .core.sandbox.docker import DockerSandbox
 from .core.stage_runner import DefaultStageRunner
 
@@ -323,10 +322,11 @@ async def _run_single_agent(
 ) -> dict[str, Any]:
     """Low-level: run one agent with pre-resolved parameters. No lifecycle."""
     _progress(f"{agent_name}: starting…")
-    known_secrets = [
-        p.auth.token or p.auth.password
+    # Walrus + truthy filter ensures the type narrows from `str | None` to `str`.
+    known_secrets: list[str] = [
+        s
         for p in config.providers.values()
-        if p.auth.token or p.auth.password
+        if (s := p.auth.token or p.auth.password)
     ]
     spec = load_agent(agent_name, parameters=parameters)
     stage = StageSpec(id=agent_name, agent=agent_name)

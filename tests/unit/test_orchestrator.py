@@ -16,17 +16,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 import pytest
 
+from d3bs import orchestrator as orch_mod
 from d3bs.core.config import AuthConfig, DevflowConfig, ProviderConfig, SandboxConfig
 from d3bs.core.pipeline import PipelineResult, StageResult
-from d3bs.core.providers import MR, RepoRef, ReviewComment, Ticket
+from d3bs.core.providers import MR, RepoRef, Ticket
 from d3bs.core.sandbox import ExecResult, Sandbox
-from d3bs import orchestrator as orch_mod
 from d3bs.orchestrator import solve_ticket
-
 
 # ---------- fakes ---------------------------------------------------------
 
