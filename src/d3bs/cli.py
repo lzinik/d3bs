@@ -458,8 +458,8 @@ def login(
       # Anthropic key only (Jira/GitLab already stored)
       d3bs auth login --anthropic --anthropic-key sk-ant-xxxx
     """
-    from .core.auth_verify import AuthVerifyError, verify_anthropic, verify_gitlab, verify_jira
-    from .core.credentials import store_anthropic, store_gitlab, store_jira
+    from .core.auth_verify import AuthVerifyError, verify_llm_key, verify_gitlab, verify_jira
+    from .core.credentials import store_llm_key, store_gitlab, store_jira
 
     # When any single-provider flag is passed, skip the others.
     any_single = jira_only or gitlab_only or anthropic_only
@@ -529,7 +529,7 @@ def login(
                 raise typer.Exit(code=1)
 
         if do_anthropic:
-            typer.echo("\n  Anthropic")
+            typer.echo("\n  LLM (Anthropic)")
             typer.echo("  " + "─" * 40)
 
             if anthropic_key:
@@ -546,9 +546,9 @@ def login(
                     )
                 key = typer.prompt("  →", hide_input=hide)
             try:
-                display = await verify_anthropic(key)
+                display = await verify_llm_key("anthropic", key)
                 typer.secho(f"  ✓ {display}", fg=typer.colors.GREEN)
-                store_anthropic(key)
+                store_llm_key(key)
             except AuthVerifyError as e:
                 typer.secho(f"  ✗ {e}", fg=typer.colors.RED, err=True)
                 raise typer.Exit(code=1)
@@ -577,6 +577,8 @@ def status() -> None:
             auth_type = info.get("auth_type", "?")
             email = info.get("email", "")
             extra = f" ({auth_type}" + (f", {email}" if email else "") + ")"
+        elif provider == "llm":
+            extra = " (anthropic)"
         typer.echo(f"  {provider:8} {url:50} {token_icon}{extra}")
 
 
@@ -592,7 +594,7 @@ def logout(
     """
     from .core.credentials import clear_all, clear_provider
 
-    providers_to_clear = [p for p, flag in [("jira", jira), ("gitlab", gitlab), ("anthropic", anthropic)] if flag]
+    providers_to_clear = [p for p, flag in [("jira", jira), ("gitlab", gitlab), ("llm", anthropic)] if flag]
     if providers_to_clear:
         for p in providers_to_clear:
             clear_provider(p)
@@ -614,7 +616,8 @@ def config_check(
         typer.secho(f"config error: {e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2)
 
-    typer.echo(f"default_model: {cfg.default_model}")
+    typer.echo(f"llm.provider:  {cfg.llm.provider}")
+    typer.echo(f"llm.model:     {cfg.llm.model}")
     typer.echo(f"log_level:     {cfg.log_level}")
     typer.echo(f"sandbox.image: {cfg.sandbox.image}")
     typer.echo("providers:")

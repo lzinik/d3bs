@@ -23,6 +23,9 @@ _log = logging.getLogger(__name__)
 SERVICE = "d3bs"
 
 # Every key we may store. Used by `clear_all` and `status`.
+# ``llm_api_key`` is the canonical key going forward.
+# ``anthropic_api_key`` is kept for migration — existing keyrings that
+# stored via the old name will still be found by ``load_llm_key()``.
 ALL_KEYS = (
     "jira_url",
     "jira_auth_type",
@@ -30,7 +33,8 @@ ALL_KEYS = (
     "jira_token",
     "gitlab_url",
     "gitlab_token",
-    "anthropic_api_key",
+    "llm_api_key",
+    "anthropic_api_key",  # legacy — superseded by llm_api_key
 )
 
 
@@ -91,14 +95,36 @@ def store_gitlab(url: str, token: str) -> None:
     store("gitlab_token", token)
 
 
+def store_llm_key(api_key: str) -> None:
+    """Persist the LLM API key (provider-agnostic name)."""
+    store("llm_api_key", api_key)
+    # Also clear the legacy key so clear_all() and status() stay consistent.
+    delete("anthropic_api_key")
+
+
+def load_llm_key() -> str | None:
+    """Return the stored LLM API key.
+
+    Checks ``llm_api_key`` first, then falls back to the legacy
+    ``anthropic_api_key`` so existing keyrings continue to work without
+    requiring a re-login.
+    """
+    return load("llm_api_key") or load("anthropic_api_key")
+
+
+# ---------------------------------------------------------------------------
+#  Legacy aliases — kept for backward compat; delegate to the generic names.
+# ---------------------------------------------------------------------------
+
+
 def store_anthropic(api_key: str) -> None:
-    """Persist the Anthropic API key."""
-    store("anthropic_api_key", api_key)
+    """Deprecated — use ``store_llm_key`` instead."""
+    store_llm_key(api_key)
 
 
 def load_anthropic_key() -> str | None:
-    """Return the stored Anthropic API key, or None if absent."""
-    return load("anthropic_api_key")
+    """Deprecated — use ``load_llm_key`` instead."""
+    return load_llm_key()
 
 
 def load_provider_config(provider: str) -> ProviderConfig | None:
@@ -150,9 +176,9 @@ def get_stored_status() -> dict[str, dict[str, Any]]:
             "has_token": bool(load("gitlab_token")),
         }
 
-    anthropic_key = load("anthropic_api_key")
-    if anthropic_key:
-        result["anthropic"] = {
+    llm_key = load_llm_key()
+    if llm_key:
+        result["llm"] = {
             "url": "api.anthropic.com",
             "has_token": True,
         }
@@ -163,6 +189,9 @@ def get_stored_status() -> dict[str, dict[str, Any]]:
 __all__ = [
     "store_jira",
     "store_gitlab",
+    "store_llm_key",
+    "load_llm_key",
+    # Legacy aliases — will be removed in a future version.
     "store_anthropic",
     "load_anthropic_key",
     "load_provider_config",

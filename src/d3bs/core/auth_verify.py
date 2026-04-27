@@ -172,4 +172,33 @@ async def verify_anthropic(
         return f"{n} model(s) accessible"
 
 
-__all__ = ["verify_jira", "verify_gitlab", "verify_anthropic", "AuthVerifyError"]
+async def verify_llm_key(
+    provider: str,
+    api_key: str,
+    base_url: str | None = None,
+    *,
+    _transport: httpx.AsyncBaseTransport | None = None,
+) -> str:
+    """Verify an LLM API key for the given provider.
+
+    Dispatches to the provider-specific verification function.  Currently
+    only ``"anthropic"`` is supported; future providers (``"azure-openai"``,
+    ``"openai-compatible"``) will be added here.
+
+    Returns a display string on success, raises ``AuthVerifyError`` on failure.
+    """
+    if provider == "anthropic":
+        return await verify_anthropic(api_key, _transport=_transport)
+    raise AuthVerifyError(
+        f"Unknown LLM provider {provider!r}. Supported: anthropic."
+    )
+
+
+__all__ = [
+    "verify_jira",
+    "verify_gitlab",
+    "verify_llm_key",
+    # Legacy alias.
+    "verify_anthropic",
+    "AuthVerifyError",
+]

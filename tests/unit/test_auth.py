@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from d3bs.core.auth_verify import AuthVerifyError, verify_anthropic, verify_gitlab, verify_jira
+from d3bs.core.auth_verify import AuthVerifyError, verify_anthropic, verify_llm_key, verify_gitlab, verify_jira
 from d3bs.core.config import ConfigError, resolve_config
 from d3bs.core.credentials import (
     SERVICE,
@@ -25,10 +25,12 @@ from d3bs.core.credentials import (
     clear_provider,
     get_stored_status,
     load,
-    load_anthropic_key,
+    load_llm_key,
+    load_anthropic_key,  # legacy alias — tested for backward compat
     load_provider_config,
     store,
-    store_anthropic,
+    store_llm_key,
+    store_anthropic,  # legacy alias
     store_gitlab,
     store_jira,
 )
@@ -287,33 +289,46 @@ def test_resolve_config_env_takes_precedence_over_keyring() -> None:
 # ===========================================================================
 
 
-def test_store_and_load_anthropic_key() -> None:
-    store_anthropic("sk-ant-test-key")
-    assert load_anthropic_key() == "sk-ant-test-key"
-    assert load("anthropic_api_key") == "sk-ant-test-key"
+def test_store_and_load_llm_key() -> None:
+    store_llm_key("sk-ant-test-key")
+    assert load_llm_key() == "sk-ant-test-key"
+    assert load("llm_api_key") == "sk-ant-test-key"
 
 
-def test_clear_provider_anthropic() -> None:
-    store_anthropic("sk-ant-test")
-    clear_provider("anthropic")
-    assert load_anthropic_key() is None
+def test_clear_provider_llm() -> None:
+    store_llm_key("sk-ant-test")
+    clear_provider("llm")
+    assert load_llm_key() is None
 
 
-def test_clear_all_includes_anthropic() -> None:
+def test_clear_all_includes_llm_key() -> None:
     store_jira("https://jira.example.com", "bearer", "tok")
-    store_anthropic("sk-ant-test")
+    store_llm_key("sk-ant-test")
     clear_all()
-    assert load_anthropic_key() is None
+    assert load_llm_key() is None
     assert load("jira_url") is None
 
 
-def test_get_stored_status_includes_anthropic() -> None:
+def test_get_stored_status_includes_llm() -> None:
     store_jira("https://jira.example.com", "bearer", "tok")
-    store_anthropic("sk-ant-test")
+    store_llm_key("sk-ant-test")
     status = get_stored_status()
-    assert "anthropic" in status
-    assert status["anthropic"]["url"] == "api.anthropic.com"
-    assert status["anthropic"]["has_token"] is True
+    assert "llm" in status
+    assert status["llm"]["url"] == "api.anthropic.com"
+    assert status["llm"]["has_token"] is True
+
+
+def test_legacy_store_anthropic_delegates_to_llm_key() -> None:
+    """store_anthropic() (legacy) writes to llm_api_key and load_llm_key() finds it."""
+    store_anthropic("sk-ant-legacy")
+    assert load_llm_key() == "sk-ant-legacy"
+    assert load_anthropic_key() == "sk-ant-legacy"  # alias still works
+
+
+def test_store_and_load_anthropic_key() -> None:
+    """Legacy alias load_anthropic_key() reads from the canonical llm_api_key."""
+    store_llm_key("sk-ant-test-key")
+    assert load_anthropic_key() == "sk-ant-test-key"
 
 
 async def test_verify_anthropic_success() -> None:
@@ -343,16 +358,17 @@ async def test_verify_anthropic_403() -> None:
         await verify_anthropic("restricted-key", _transport=httpx.MockTransport(handler))
 
 
-def test_config_from_keyring_injects_anthropic_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """config_from_keyring() should set ANTHROPIC_API_KEY in os.environ if stored."""
+def test_config_from_keyring_injects_llm_key_as_anthropic_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """config_from_keyring() should set ANTHROPIC_API_KEY in os.environ from llm_api_key."""
     import os
 
     store_jira("https://jira.example.com", "bearer", "tok")
     store_gitlab("https://gitlab.example.com", "glpat-kr")
-    store_anthropic("sk-ant-injected")
+    store_llm_key("sk-ant-injected")
 
-    # Ensure it's not in the env before calling.
+    # Ensure neither env var is set before calling.
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("D3BS_API_KEY", raising=False)
 
     resolve_config(env={})  # triggers keyring tier
     assert os.environ.get("ANTHROPIC_API_KEY") == "sk-ant-injected"
@@ -366,10 +382,28 @@ def test_config_from_keyring_does_not_overwrite_existing_anthropic_env(
 
     store_jira("https://jira.example.com", "bearer", "tok")
     store_gitlab("https://gitlab.example.com", "glpat-kr")
-    store_anthropic("sk-ant-keyring")
+    store_llm_key("sk-ant-keyring")
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-from-env")
 
     resolve_config(env={})
     # Existing env var must be preserved.
     assert os.environ.get("ANTHROPIC_API_KEY") == "sk-ant-from-env"
+
+
+async def test_verify_llm_key_anthropic() -> None:
+    """verify_llm_key('anthropic', ...) dispatches to verify_anthropic."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "claude-3-5-sonnet"}], "has_more": False},
+        )
+
+    result = await verify_llm_key("anthropic", "sk-ant-test", _transport=httpx.MockTransport(handler))
+    assert "model" in result
+
+
+async def test_verify_llm_key_unknown_provider() -> None:
+    """verify_llm_key raises AuthVerifyError for unrecognised providers."""
+    with pytest.raises(AuthVerifyError, match="Unknown LLM provider"):
+        await verify_llm_key("openai", "sk-openai-test")

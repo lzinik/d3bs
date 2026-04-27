@@ -326,6 +326,43 @@ class SandboxConfig(BaseModel):
         return v
 
 
+class LLMConfig(BaseModel):
+    """LLM backend configuration for d3bs.
+
+    d3bs currently targets Anthropic's Claude models (via ``claude_agent_sdk``).
+    The ``provider`` field is reserved for future backends; only ``"anthropic"``
+    is supported today.  Adding a new provider means implementing a new
+    ``LLMDriver`` — the interface is kept intentionally minimal so that the
+    orchestration layer (pipeline, hooks, sandbox) stays provider-agnostic at
+    the call-site level.
+
+    Fields
+    ------
+    provider:
+        Which LLM backend to use. Currently only ``"anthropic"`` is supported.
+        Future: ``"azure-openai"``, ``"openai-compatible"``.
+    model:
+        Model identifier passed to the backend. Serves as the global default
+        for every agent stage that doesn't declare its own ``model:`` in YAML.
+        Per-agent override: set ``model: <name>`` in the agent's YAML overlay.
+    api_key:
+        API key for the chosen provider. When ``None`` (the default) d3bs
+        resolves the key in this order:
+        1. ``ANTHROPIC_API_KEY`` / ``D3BS_API_KEY`` environment variable.
+        2. The OS keyring value stored by ``d3bs auth login``.
+        Never put a real key in a committed config file — use ``${D3BS_API_KEY}``
+        with env-var expansion instead.
+    base_url:
+        Optional base URL override (for Azure OpenAI endpoints or OpenAI-compatible
+        proxies). Leave ``None`` for direct Anthropic API access.
+    """
+
+    provider: str = "anthropic"
+    model: str = "claude-sonnet-4-5"
+    api_key: str | None = None
+    base_url: str | None = None
+
+
 class DevflowConfig(BaseModel):
     """Root configuration object for a d3bs run.
 
@@ -340,39 +377,30 @@ class DevflowConfig(BaseModel):
 
     Fields
     ------
-    default_model:
-        Claude model name. Applied to any `AgentSpec` whose ``model`` is
-        None. Override per-agent via YAML overlay. Override globally via
-        ``D3BS_DEFAULT_MODEL`` env var.
+    llm:
+        ``LLMConfig`` — which model to use, the API key, and optional base URL.
+        Per-agent model override: set ``model: <name>`` in the agent YAML.
+        The ``default_model`` property is a convenience alias for ``llm.model``
+        so existing call-sites (orchestrator, agent_runner) need no changes.
     log_level:
         Process-wide Python logging level. One of
         DEBUG/INFO/WARNING/ERROR. ``-v`` on the CLI forces DEBUG.
     sandbox:
-        `SandboxConfig` — the Docker sandbox defaults. See that class's
-        docstring for each field.
+        ``SandboxConfig`` — the Docker sandbox defaults.
     providers:
-        Dict of provider name → `ProviderConfig`. Must include both
-        ``"jira"`` and ``"gitlab"`` for ``d3bs solve`` to run; can
-        include more if/when other providers land (GitHub is planned;
-        see ARCHITECTURE.md §11).
+        Dict of provider name → ``ProviderConfig``. Must include both
+        ``"jira"`` and ``"gitlab"`` for ``d3bs solve`` to run.
     agents_dir, pipelines_dir, prompts_dir:
         Paths (resolved relative to the config file's directory) for
-        user overlay YAMLs. Today these are only consulted when the CLI
-        is invoked with ``--overrides <dir>`` — which looks for
-        ``<dir>/agents/*.yaml`` and ``<dir>/pipelines/*.yaml``. The
-        fields are declared here so future auto-discovery / daemon-mode
-        can pick them up without a schema change.
+        user overlay YAMLs.
 
     Path resolution
     ---------------
     Use ``resolve(field_name)`` to get a concrete path — it prepends the
     loaded config file's directory when the field value is relative.
-    For config built from env or keyring, no base dir is set and
-    relative paths stay relative (the orchestrator currently doesn't
-    need those paths in that mode).
     """
 
-    default_model: str = "claude-sonnet-4-5"
+    llm: LLMConfig = Field(default_factory=LLMConfig)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
@@ -383,6 +411,11 @@ class DevflowConfig(BaseModel):
 
     # Populated during load(); not part of the YAML schema.
     _base_dir: Path | None = None
+
+    @property
+    def default_model(self) -> str:
+        """Convenience alias — downstream code reads config.default_model."""
+        return self.llm.model
 
     def resolve(self, path_field: str) -> Path:
         """Resolve a path field against the config file's directory."""
@@ -447,16 +480,21 @@ def config_from_env(
     """Build a `DevflowConfig` purely from environment variables.
 
     This is the zero-YAML startup path. Required env vars:
-      - `JIRA_URL`
-      - `JIRA_EMAIL` and `JIRA_TOKEN`   (Cloud, basic auth)
-        OR `JIRA_TOKEN` alone          (Server/DC, bearer)
-      - `GITLAB_URL`
-      - `GITLAB_TOKEN`
+      - ``JIRA_URL``
+      - ``JIRA_EMAIL`` and ``JIRA_TOKEN``  (Cloud, basic auth)
+        OR ``JIRA_TOKEN`` alone            (Server/DC, bearer)
+      - ``GITLAB_URL``
+      - ``GITLAB_TOKEN``
 
     Optional:
-      - `D3BS_DEFAULT_MODEL` — default model for agents without their own
-      - `D3BS_LOG_LEVEL`     — DEBUG/INFO/WARNING/ERROR (default INFO)
-      - `D3BS_SANDBOX_IMAGE` — Docker image for the sandbox (default python:3.12-slim)
+      - ``D3BS_LLM_MODEL`` / ``D3BS_DEFAULT_MODEL`` — model for agents
+        without their own ``model:`` override (old name accepted as alias)
+      - ``D3BS_API_KEY`` / ``ANTHROPIC_API_KEY`` — LLM API key
+        (``ANTHROPIC_API_KEY`` accepted as alias for the anthropic provider)
+      - ``D3BS_LLM_PROVIDER``  — LLM backend (default: ``anthropic``)
+      - ``D3BS_LLM_BASE_URL``  — optional base-URL override (Azure / proxies)
+      - ``D3BS_LOG_LEVEL``     — DEBUG/INFO/WARNING/ERROR (default INFO)
+      - ``D3BS_SANDBOX_IMAGE`` — Docker image for the sandbox
     """
     e = env if env is not None else dict(os.environ)
 
@@ -495,8 +533,23 @@ def config_from_env(
         ),
     }
 
+    # LLM config — D3BS_LLM_MODEL takes precedence over the old D3BS_DEFAULT_MODEL alias.
+    llm_model = (
+        e.get("D3BS_LLM_MODEL")
+        or e.get("D3BS_DEFAULT_MODEL")
+        or "claude-sonnet-4-5"
+    )
+    # D3BS_API_KEY is the generic name; ANTHROPIC_API_KEY is accepted as a
+    # backward-compat / convenience alias for the anthropic provider.
+    llm_api_key = e.get("D3BS_API_KEY") or e.get("ANTHROPIC_API_KEY") or None
+
     return DevflowConfig(
-        default_model=e.get("D3BS_DEFAULT_MODEL", "claude-sonnet-4-5"),
+        llm=LLMConfig(
+            provider=e.get("D3BS_LLM_PROVIDER", "anthropic"),
+            model=llm_model,
+            api_key=llm_api_key,
+            base_url=e.get("D3BS_LLM_BASE_URL") or None,
+        ),
         log_level=e.get("D3BS_LOG_LEVEL", "INFO"),  # type: ignore[arg-type]
         sandbox=SandboxConfig(
             image=e.get("D3BS_SANDBOX_IMAGE", "python:3.12-slim"),
@@ -508,17 +561,17 @@ def config_from_env(
 def config_from_keyring() -> DevflowConfig:
     """Build a `DevflowConfig` from OS keyring credentials.
 
-    This is the third tier in the `resolve_config()` cascade:
+    This is the third tier in the ``resolve_config()`` cascade:
     YAML file > env vars > keyring > error.
 
-    Side-effect: if an Anthropic API key is stored in the keyring and
-    ``ANTHROPIC_API_KEY`` is NOT already set in the process env, we inject
-    it now.  ``claude_agent_sdk`` reads ``ANTHROPIC_API_KEY`` from
-    ``os.environ`` at call time — this is the cleanest way to surface a
-    keyring-stored key without exposing it through ``DevflowConfig``
-    (it's not a provider config, so it doesn't belong in the providers dict).
+    Side-effect: if an LLM API key is stored in the keyring and
+    ``ANTHROPIC_API_KEY`` / ``D3BS_API_KEY`` is NOT already set in the
+    process env, we inject it now so ``claude_agent_sdk`` picks it up
+    automatically at call time.  We don't expose it through
+    ``DevflowConfig.llm.api_key`` here because the keyring is the source
+    of truth; explicitly set env vars always win.
     """
-    from .credentials import load_anthropic_key, load_provider_config
+    from .credentials import load_llm_key, load_provider_config
 
     jira_cfg = load_provider_config("jira")
     gitlab_cfg = load_provider_config("gitlab")
@@ -534,10 +587,11 @@ def config_from_keyring() -> DevflowConfig:
             "(JIRA_URL, JIRA_TOKEN, GITLAB_URL, GITLAB_TOKEN)."
         )
 
-    # Inject Anthropic key into env if stored and not already present.
-    anthropic_key = load_anthropic_key()
-    if anthropic_key and not os.environ.get("ANTHROPIC_API_KEY"):
-        os.environ["ANTHROPIC_API_KEY"] = anthropic_key
+    # Inject the LLM key into env if stored and not already present.
+    # ANTHROPIC_API_KEY is the env var claude_agent_sdk looks for.
+    llm_key = load_llm_key()
+    if llm_key and not os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("D3BS_API_KEY"):
+        os.environ["ANTHROPIC_API_KEY"] = llm_key
 
     return DevflowConfig(providers=providers)
 
