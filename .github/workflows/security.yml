@@ -85,21 +85,21 @@ jobs:
         # Pin to a real, released tag. Releases use the `v` prefix
         # (`v0.36.0`, not `0.36.0`); the bare form is unpublished.
         # Dependabot covers routine refresh.
+        #
+        # SARIF upload would land in the GitHub "Security" tab, but that
+        # feature is part of GitHub Advanced Security — paid on private
+        # repos. We use `format: table` so findings show up in the
+        # workflow log instead, and `exit-code: 1` still fails CI on
+        # HIGH/CRITICAL. When GHAS is enabled on this repo, swap back
+        # to `format: sarif` + the SARIF upload step.
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: d3bs-sandbox:trivy
-          format: sarif
-          output: trivy-results.sarif
+          format: table
           # Fail the workflow only on HIGH/CRITICAL findings — MEDIUMs
           # would be too noisy for weekly cadence.
           severity: HIGH,CRITICAL
           exit-code: "1"
-
-      - name: Upload SARIF
-        if: always()
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: trivy-results.sarif
 
   gitleaks:
     name: gitleaks (committed secrets)
@@ -122,19 +122,29 @@ jobs:
           # private repos you'd add a GITLEAKS_LICENSE secret.
           GITLEAKS_NOTIFY_USER_LIST: ""
 
-  codeql:
-    name: CodeQL (Python static analysis)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: github/codeql-action/init@v3
-        with:
-          languages: python
-          # Default queries plus security-and-quality (broader than the
-          # default suite — catches more, with a bit more noise).
-          queries: security-and-quality
-
-      - uses: github/codeql-action/analyze@v3
-        with:
-          category: /language:python
+  # ---------------------------------------------------------------------------
+  # CodeQL: requires GitHub Advanced Security (free on public repos, paid
+  # on private). The init+analyze actions auto-upload to the Security tab
+  # and hard-fail when Code Scanning isn't enabled — no offline mode.
+  #
+  # Disabled for now since this repo is private without GHAS. To re-enable:
+  #   1. Repo Settings → Security → Code security and analysis →
+  #      Enable "Code scanning" (requires GHAS subscription on private repos)
+  #   2. Uncomment the job below.
+  # ---------------------------------------------------------------------------
+  # codeql:
+  #   name: CodeQL (Python static analysis)
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #
+  #     - uses: github/codeql-action/init@v3
+  #       with:
+  #         languages: python
+  #         # Default queries plus security-and-quality (broader than the
+  #         # default suite — catches more, with a bit more noise).
+  #         queries: security-and-quality
+  #
+  #     - uses: github/codeql-action/analyze@v3
+  #       with:
+  #         category: /language:python
