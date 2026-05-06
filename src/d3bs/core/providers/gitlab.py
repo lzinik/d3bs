@@ -436,7 +436,12 @@ class GitLabClient(RepoProvider):
         # entirely (GitLab defaults to no labels).
         if labels:
             seen: set[str] = set()
-            clean = [name for name in labels if not (name in seen or seen.add(name))]
+            clean: list[str] = []
+            for name in labels:
+                if name in seen:
+                    continue
+                seen.add(name)
+                clean.append(name)
             payload["labels"] = ",".join(clean)
         resp = await request_with_retry(
             lambda: client.post(path, json=payload),
@@ -486,8 +491,12 @@ class GitLabClient(RepoProvider):
             # current iteration's value, not the loop-variable's binding.
             # Without this, B023 fires and a future refactor that defers the
             # lambda's evaluation would silently fetch the wrong page.
+            # Annotate the default arg explicitly so mypy can infer the
+            # lambda's return type (httpx.Response) without ambiguity.
+            def _send(c: str = current) -> Any:
+                return client.get(c)
             resp = await request_with_retry(
-                lambda c=current: client.get(c),
+                _send,
                 label=f"gitlab discussions {mr_id}",
             )
             resp.raise_for_status()

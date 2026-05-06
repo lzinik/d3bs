@@ -248,6 +248,10 @@ def _make_comment_decision_tool(capture: ToolCallCapture):
         result = _validate(CommentDecisionArgs, args)
         if isinstance(result, dict):
             return result
+        # _validate returns the validated CommentDecisionArgs instance; this
+        # assert narrows the BaseModel return to the specific subclass so
+        # mypy permits attribute access below.
+        assert isinstance(result, CommentDecisionArgs)
         # Multiple reply decisions can stack; keep them as a list under `decisions`.
         decisions = capture.outputs.setdefault("decisions", [])
         decisions.append(result.model_dump())
@@ -273,7 +277,9 @@ def _make_escalation_tool(capture: ToolCallCapture):
         result = _validate(EscalationArgs, args)
         if isinstance(result, dict):
             return result
-        capture.escalation = result  # type: ignore[assignment]
+        # Narrow BaseModel to EscalationArgs for typed attribute access.
+        assert isinstance(result, EscalationArgs)
+        capture.escalation = result
         capture.tool_calls.append(
             {"tool": "record_escalation_decision", "args": result.model_dump()}
         )
@@ -349,7 +355,9 @@ def _make_run_tests_tool(
         if sandbox is None:
             return _err("run_tests called with no sandbox bound.")
 
-        cmd = result.command.strip()  # type: ignore[union-attr]
+        # Narrow BaseModel to RunTestsArgs for typed attribute access.
+        assert isinstance(result, RunTestsArgs)
+        cmd = result.command.strip()
         if cmd:
             if not _is_allowed_test_command(cmd):
                 return _err(
@@ -363,7 +371,7 @@ def _make_run_tests_tool(
             if cache_key not in detected_cache:
                 detected_cache[cache_key] = await _detect_test_command(sandbox)
             cmd = detected_cache[cache_key]
-        exec_result = await sandbox.exec(cmd, timeout=result.timeout_seconds)  # type: ignore[union-attr]
+        exec_result = await sandbox.exec(cmd, timeout=result.timeout_seconds)
         # Adaptive tail: on pass, "it's green" is all the LLM needs, so return
         # a tiny tail. On failure, keep a large tail so the agent can diagnose.
         if exec_result.ok:

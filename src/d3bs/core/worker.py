@@ -188,7 +188,7 @@ class WorkerPool:
                 event_type=event.event_type, event_id=event.event_id,
                 ticket_id=event.ticket_id, repo=event.repo_path,
             )
-            result = await solve_ticket(
+            solve_result = await solve_ticket(
                 event.ticket_id,
                 repo=repo,
                 config=self._config,
@@ -196,10 +196,10 @@ class WorkerPool:
             log_event(
                 _log, logging.INFO, "worker.complete",
                 event_type=event.event_type, ticket_id=event.ticket_id,
-                repo=event.repo_path, status=result.status,
+                repo=event.repo_path, status=solve_result.status,
                 duration_ms=int((time.monotonic() - _t0) * 1000),
             )
-            if self._session_store and result.status in ("merged-ready", "escalated", "failed"):
+            if self._session_store and solve_result.status in ("merged-ready", "escalated", "failed"):
                 await self._session_store.record_completion(event.ticket_id)
 
         elif event.event_type == "gitlab.note_added":
@@ -210,7 +210,7 @@ class WorkerPool:
                 event_type=event.event_type, event_id=event.event_id,
                 mr_id=event.mr_id, repo=event.repo_path,
             )
-            result = await handle_comments(
+            comments_result = await handle_comments(
                 event.mr_id,
                 repo=repo,
                 config=self._config,
@@ -218,7 +218,7 @@ class WorkerPool:
             log_event(
                 _log, logging.INFO, "worker.complete",
                 event_type=event.event_type, mr_id=event.mr_id,
-                repo=event.repo_path, status=result.status,
+                repo=event.repo_path, status=comments_result.status,
                 duration_ms=int((time.monotonic() - _t0) * 1000),
             )
 
