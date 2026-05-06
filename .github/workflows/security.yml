@@ -18,8 +18,13 @@ on:
 
 permissions:
   contents: read
-  # CodeQL needs this to upload SARIF results.
+  # CodeQL + trivy need this to upload SARIF results.
   security-events: write
+  # gitleaks-action lists PR commits via the GitHub API.
+  pull-requests: read
+  # CodeQL telemetry calls /actions/runs/<id>; without this it warns
+  # but doesn't fail. Including it for cleanliness.
+  actions: read
 
 jobs:
   pip-audit:
@@ -77,10 +82,10 @@ jobs:
           load: true
 
       - name: Run Trivy scan
-        # Pin to a real, released tag (the previous 0.28.0 was a typo —
-        # nothing is tagged at 0.28.0). Bump deliberately when picking up
-        # new Trivy DB shapes; dependabot covers routine refresh.
-        uses: aquasecurity/trivy-action@0.32.0
+        # Pin to a real, released tag. Releases use the `v` prefix
+        # (`v0.36.0`, not `0.36.0`); the bare form is unpublished.
+        # Dependabot covers routine refresh.
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: d3bs-sandbox:trivy
           format: sarif
