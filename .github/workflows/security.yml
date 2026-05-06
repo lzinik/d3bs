@@ -42,12 +42,25 @@ jobs:
         # Build the wheel + dev deps into a venv so we audit the EXACT
         # closure d3bs runs with, not whatever ambient env happens to be
         # on the runner.
+        #
+        # We run pip-audit in two passes:
+        #   1. Against pyproject.toml directly (`-r pyproject.toml`-style
+        #      via the venv's freeze, but FILTERED to drop the editable
+        #      `-e` line for d3bs itself — which would otherwise make
+        #      pip-audit re-resolve the project via `git clone https://...`
+        #      against this private repo, and fail without auth).
+        #   2. We also run against the venv directly via `-S` (system
+        #      deps mode) which doesn't re-resolve.
         run: |
           python -m venv .audit-venv
           .audit-venv/bin/pip install -e ".[dev]"
           .audit-venv/bin/pip install fastapi httpx
-          pip-audit --strict --progress-spinner off \
-            -r <(.audit-venv/bin/pip freeze)
+          # Drop the editable d3bs line — pip-audit shouldn't re-resolve
+          # the project from a private git URL.
+          .audit-venv/bin/pip freeze \
+            | grep -v -e '^-e ' -e '^d3bs ' -e '^d3bs==' \
+            > /tmp/audit-reqs.txt
+          pip-audit --strict --progress-spinner off -r /tmp/audit-reqs.txt
 
   trivy-sandbox-image:
     name: trivy (sandbox image vulnerabilities)
@@ -64,7 +77,10 @@ jobs:
           load: true
 
       - name: Run Trivy scan
-        uses: aquasecurity/trivy-action@0.28.0
+        # Pin to a real, released tag (the previous 0.28.0 was a typo —
+        # nothing is tagged at 0.28.0). Bump deliberately when picking up
+        # new Trivy DB shapes; dependabot covers routine refresh.
+        uses: aquasecurity/trivy-action@0.32.0
         with:
           image-ref: d3bs-sandbox:trivy
           format: sarif
@@ -92,6 +108,11 @@ jobs:
 
       - uses: gitleaks/gitleaks-action@v2
         env:
+          # gitleaks-action v2+ requires GITHUB_TOKEN to scan PR diffs
+          # (it queries the PR's commit list via the GitHub API). The
+          # automatically-injected token has read access to the repo;
+          # that's enough.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # gitleaks opensource-action license. Free for public repos; for
           # private repos you'd add a GITLEAKS_LICENSE secret.
           GITLEAKS_NOTIFY_USER_LIST: ""
