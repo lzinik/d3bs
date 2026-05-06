@@ -1,0 +1,76 @@
+# Changelog
+
+All notable changes to d3bs are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
+project adheres to [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+_Nothing yet._
+
+## [0.1.0] — 2026-05-06
+
+First tagged release. All major subsystems landed; suitable for
+opt-in real-world use by the maintainer and authorized collaborators.
+
+### Added
+
+- **Six-stage agent pipeline** with deterministic auto-resolution of
+  per-stage inputs: `ticket_reader → context_gatherer → implementer
+  → validator → diff_capture → mr_author`. Each agent returns
+  Pydantic-validated structured data via recorder tools; the
+  orchestrator performs every side-effect.
+- **OS keyring-backed authentication** (`d3bs auth login` /
+  `status` / `logout`) for Jira, GitLab, and Anthropic credentials.
+  Replaces env-var-only configuration as the developer-laptop default.
+- **Three-tier on-disk cache**:
+  1. Warm clones (refreshed via `git fetch` per access),
+  2. Project profiles (invalidated by manifest SHA-256),
+  3. Per-ticket context (skips the whole `context_gatherer` stage on
+     retries / daemon re-events).
+  Inspect with `d3bs cache status`; reclaim with `d3bs cache clean`.
+- **Daemon mode** (`d3bs daemon start`): FastAPI webhook ingress for
+  Jira + GitLab, asyncio in-process queue, configurable worker pool.
+  HMAC-verified signatures, SQLite-backed deduplication, structured
+  health/status endpoints.
+- **`d3bs init` bootstrap**: prereq checks, interactive auth login,
+  bundled `Dockerfile.sandbox` build, post-build sandbox smoke test.
+  Re-runnable safely; finished steps auto-detected and skipped.
+- **Production hardening**:
+  - `D3BS_SANDBOX_NETWORK=none` blocks LLM-directed `curl`
+    exfiltration when the image is self-contained.
+  - `scrub_secrets` PostToolUse hook scrubs tokens (Jira, GitLab,
+    GitHub, JWT, generic patterns) from every tool output before it
+    re-enters the LLM context.
+  - Webhook secrets are validated at daemon startup — empty secrets
+    fail-secure (refuse to boot) rather than fail-open.
+  - Sandbox image digest pinning via `D3BS_SANDBOX_IMAGE_DIGEST`.
+  - PAT never enters the sandbox: cloned URL is scrubbed
+    immediately, subsequent `git fetch`/`push` use
+    `http.extraHeader` from the host.
+- **Structured JSON logging** (`D3BS_LOG_FORMAT=json`): per-stage
+  `event=stage.complete` records carrying `duration_ms`, token
+  counts (input/output/cache_read/cache_write), and status. Designed
+  for log-aggregator dashboards and the cost model in
+  `docs/soak-methodology.md`.
+- **CI + security workflows**: ruff lint, mypy smoke typecheck, unit
+  tests, pip-audit dependency scan, secret-scan on PRs.
+- **Soak methodology** (`docs/soak-methodology.md`): five-tier
+  fixture-based regression methodology covering trivial → adversarial
+  workloads, with cost/latency baseline harness sketch.
+- **Deployment guide** (`docs/deployment.md`): systemd unit, nginx
+  reverse-proxy template, weekly cache-clean cron, security
+  checklist for going live.
+
+### Known limitations
+
+- **GitLab is the only repo provider** today. The `RepoProvider` ABC
+  exists; `GitHubClient` is the missing concrete implementation.
+- **Single-tenant.** One Jira/GitLab tenant per daemon. Run multiple
+  daemon instances on different ports for multi-tenant.
+- **In-process queue.** To scale beyond one host, swap
+  `AsyncioEventQueue` for a Redis/SQS-backed implementation —
+  `EventQueue` is the extension Protocol.
+
+[Unreleased]: https://github.com/lzinik/d3bs/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/lzinik/d3bs/releases/tag/v0.1.0

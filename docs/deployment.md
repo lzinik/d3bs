@@ -49,6 +49,26 @@ the Jira webhook UI (and likewise for GitLab). Use long random values —
 the daemon refuses to start with empty secrets, but a short one is just
 HMAC-bruteforceable.
 
+> **Note on webhook secrets.** The `*_WEBHOOK_SECRET` env vars above are
+> consumed by a YAML config that references them via `${VAR}` expansion
+> — they are *not* read directly by `config_from_env()`. The minimal
+> `config.yaml` you point the daemon at via `--config` looks like:
+>
+> ```yaml
+> providers:
+>   jira:
+>     url: ${JIRA_URL}
+>     auth: { type: basic, username: ${JIRA_EMAIL}, password: ${JIRA_TOKEN} }
+>     webhook_secret: ${JIRA_WEBHOOK_SECRET}
+>   gitlab:
+>     url: ${GITLAB_URL}
+>     auth: { type: token, token: ${GITLAB_TOKEN} }
+>     webhook_secret: ${GITLAB_WEBHOOK_SECRET}
+> ```
+>
+> Without YAML, the daemon refuses to boot because the configured
+> providers have empty `webhook_secret` fields.
+
 ---
 
 ## Sandbox image
@@ -172,7 +192,7 @@ WorkingDirectory=/var/lib/d3bs
 # Secrets live in this file (mode 0600). Never commit it.
 EnvironmentFile=/etc/d3bs/daemon.env
 
-ExecStart=/usr/local/bin/d3bs daemon start --host 127.0.0.1 --port 8080
+ExecStart=/usr/local/bin/d3bs daemon start --host 127.0.0.1 --port 8080 --config /etc/d3bs/config.yaml --log-format json
 Restart=on-failure
 RestartSec=5
 
@@ -284,7 +304,7 @@ event=worker.error     event_type=jira.ticket_triggered  ticket_id=PROJ-99    du
 
 ## Security checklist before going live
 
-- [ ] All four `*_WEBHOOK_SECRET` env vars set to >= 32-char random strings.
+- [ ] Both `JIRA_WEBHOOK_SECRET` and `GITLAB_WEBHOOK_SECRET` env vars set to >= 32-char random strings.
 - [ ] `D3BS_DAEMON_API_TOKEN` set; `/status` returns 401 without it.
 - [ ] Daemon binds on `127.0.0.1`, NOT `0.0.0.0`.
 - [ ] Reverse proxy terminates TLS with a valid cert (Let's Encrypt is fine).
