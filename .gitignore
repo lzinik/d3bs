@@ -64,3 +64,4 @@ tasks/scratch/
 
 # Claude Code worktree directories — transient, never commit them.
 .claude/
+.pr-draft.md
