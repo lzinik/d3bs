@@ -13,7 +13,7 @@ runs in well under a second.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -30,7 +30,6 @@ from d3bs.core.followup import (
     MRRebaseWatcher,
 )
 from d3bs.core.followup.scheduler import NoopDispatcher
-
 
 # ===========================================================================
 #  FollowupStore — persistence
@@ -130,7 +129,7 @@ async def test_store_list_active_excludes_terminal_statuses(
 
 @pytest.mark.asyncio
 async def test_store_list_active_oldest_polled_first(store: FollowupStore) -> None:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     await store.add(_record(mr_id="1", last_polled_at=now))
     await store.add(_record(mr_id="2", last_polled_at=now - timedelta(hours=1)))
     await store.add(_record(mr_id="3", last_polled_at=now - timedelta(hours=2)))

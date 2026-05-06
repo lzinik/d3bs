@@ -12,11 +12,12 @@ hide the JSON serialization.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -36,10 +37,10 @@ class FollowupRecord:
     branch_name: str
     ticket_id: str | None = None
     opened_at: datetime = field(
-        default_factory=lambda: datetime.now(timezone.utc)
+        default_factory=lambda: datetime.now(UTC)
     )
     last_polled_at: datetime = field(
-        default_factory=lambda: datetime.now(timezone.utc)
+        default_factory=lambda: datetime.now(UTC)
     )
     status: FollowupStatus = "watching"
     failure_streak: int = 0
@@ -115,11 +116,9 @@ class FollowupStore:
             self._conn.row_factory = sqlite3.Row
             # WAL is meaningless for :memory: but harmless. For real
             # files it gives us concurrent readers + atomicity.
-            try:
+            # Some platforms reject WAL on :memory: — that's fine, suppress.
+            with contextlib.suppress(sqlite3.OperationalError):
                 self._conn.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.OperationalError:
-                # :memory: rejects WAL on some platforms — that's fine.
-                pass
             self._conn.execute("PRAGMA foreign_keys=ON")
         return self._conn
 

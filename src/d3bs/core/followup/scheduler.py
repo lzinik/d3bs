@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
 
 from ..log import log_event
@@ -238,7 +238,7 @@ class FollowupScheduler:
         action: FollowupAction,
     ) -> None:
         """Translate a FollowupAction into store mutations + side effects."""
-        record.last_polled_at = datetime.now(timezone.utc)
+        record.last_polled_at = datetime.now(UTC)
 
         if action.decision == "noop":
             await self._store.update(record)
