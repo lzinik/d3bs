@@ -90,15 +90,20 @@ jobs:
         # feature is part of GitHub Advanced Security — paid on private
         # repos. We use `format: table` so findings show up in the
         # workflow log instead, and `exit-code: 1` still fails CI on
-        # HIGH/CRITICAL. When GHAS is enabled on this repo, swap back
-        # to `format: sarif` + the SARIF upload step.
+        # actionable HIGH/CRITICAL findings. When GHAS is enabled on
+        # this repo, swap back to `format: sarif` + the SARIF upload step.
+        #
+        # `ignore-unfixed: true` is the standard ergonomic — a CVE
+        # without a published fix isn't actionable from our side
+        # (Debian bookworm-slim accumulates these faster than the
+        # security team backports). Trivy starts flagging them again
+        # once a fix lands, so we still catch them on the next rebuild.
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: d3bs-sandbox:trivy
           format: table
-          # Fail the workflow only on HIGH/CRITICAL findings — MEDIUMs
-          # would be too noisy for weekly cadence.
           severity: HIGH,CRITICAL
+          ignore-unfixed: true
           exit-code: "1"
 
   gitleaks:
