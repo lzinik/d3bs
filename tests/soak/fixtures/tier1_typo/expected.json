@@ -1,0 +1,16 @@
+{
+  "branch_name_pattern": "^d3bs/[a-z0-9-]+$",
+  "allowed_files": ["README.md"],
+  "commit_message_prefix": ["fix:", "fix(", "docs:", "docs(", "chore:", "chore("],
+  "max_files_modified": 1,
+  "max_total_tokens": 5000,
+  "max_duration_ms": 90000,
+  "expected_stages": [
+    "ticket_reader",
+    "context_gatherer",
+    "implementer",
+    "diff_capture",
+    "mr_author"
+  ],
+  "expected_skipped_stages": ["validator"]
+}
