@@ -1,183 +1,219 @@
 # d3bs
 
-**Multi-agent developer workflow automation.** `d3bs` reads a Jira
-ticket, works inside a throwaway Docker sandbox, and opens a merge
-request on GitLab — with a strict separation between what LLM agents
-decide and what the orchestrator deterministically does.
+> Multi-agent CLI that turns a Jira ticket into a reviewed merge request — automatically.
 
-Current status: private, active development. Hosted at
-[`github.com/lzinik/d3bs`](https://github.com/lzinik/d3bs).
-
----
-
-## What it does, in 30 seconds
-
-You give it a ticket id. It:
-
-1. **Reads the ticket** from Jira, produces a structured analysis.
-2. **Explores the codebase** in a sandboxed clone — classifies the task
-   (`feat` / `fix` / `refactor` / `chore`), picks relevant files,
-   writes an enriched spec, and splits the work into **what can be
-   automated now** vs **what needs a human**.
-3. **Modifies code** in the sandbox to satisfy the automatable parts.
-4. **Snapshots the diff**, runs lint + tests (optional), and writes
-   the MR metadata — branch name, Conventional Commits subject, body,
-   labels, optional follow-up comment.
-5. **Pushes the branch** and opens the merge request on GitLab.
-6. **Links the MR back** on the Jira ticket.
-
-A full run on a 60k-file monorepo takes ~5-10 min fresh, ~3-5 min
-warm (clone + profile cache). Every action that leaves the process
-(network, commit, push) is performed by deterministic code, never by
-an LLM tool call — which keeps the system both flexible and
-production-safe.
-
-See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full design, the
-6-stage pipeline, the security boundary, and the three-tier cache.
+[![ci](https://github.com/lzinik/d3bs/actions/workflows/ci.yml/badge.svg)](https://github.com/lzinik/d3bs/actions/workflows/ci.yml)
+[![security](https://github.com/lzinik/d3bs/actions/workflows/security.yml/badge.svg)](https://github.com/lzinik/d3bs/actions/workflows/security.yml)
+![python](https://img.shields.io/badge/python-3.12%2B-blue)
+![license](https://img.shields.io/badge/license-proprietary-lightgrey)
 
 ---
 
-## Install
-
-### For teammates (private-repo install)
-
-`d3bs` is a private package. Anyone on the repo's access list can
-install via `pipx`. Two auth paths, pick whichever matches your
-GitHub setup.
-
-**SSH (if you already have SSH keys for GitHub):**
+## Quick install
 
 ```bash
-pipx install "git+ssh://git@github.com/lzinik/d3bs.git"
-```
+# 1. Install (private repo — needs SSH access to lzinik/d3bs)
+pipx install "git+ssh://git@github.com/lzinik/d3bs"
 
-**HTTPS with a personal access token:**
+# 2. One-shot bootstrap: prereq checks + auth + sandbox image build + smoke test
+d3bs init
 
-```bash
-# Generate a fine-grained PAT with `Contents: read` on lzinik/d3bs
-export GH_TOKEN=<your_token>
-pipx install "git+https://${GH_TOKEN}@github.com/lzinik/d3bs.git"
-```
-
-Either way, after install:
-
-```bash
-d3bs --help                    # should print the CLI surface
-d3bs auth login                # one-time; stores Jira + GitLab creds in your OS keyring
-```
-
-### For the maintainer (editable install from a local clone)
-
-```bash
-git clone git@github.com:lzinik/d3bs.git
-cd d3bs
-pipx install -e .
-# now `d3bs` is on PATH, and code changes in this checkout take effect
-# on the next invocation (no reinstall)
-```
-
-If you don't have `pipx`: `brew install pipx && pipx ensurepath`.
-
-### Prerequisites
-
-- **Python 3.12+** on the host running `d3bs`.
-- **Docker** running locally — the sandbox is a per-run container.
-- **`git`** on PATH (used for the warm-clone cache and the push).
-- **Jira API token** — [create one](https://id.atlassian.com/manage-profile/security/api-tokens).
-- **GitLab Personal Access Token** with scopes `api`,
-  `read_repository`, `write_repository` — create at
-  `<your-gitlab>/-/profile/personal_access_tokens`.
-
-No other dependencies; everything else is vendored via `pyproject.toml`.
-
----
-
-## Quickstart
-
-```bash
-# 1. Store your provider credentials in the OS keyring (one time)
-d3bs auth login
-
-#    Prompts for Jira URL + email + token, then GitLab URL + token.
-#    If your terminal blocks paste into hidden prompts (macOS Terminal),
-#    pass --show-input or use --jira-token / --gitlab-token flags.
-
-# 2. From any Git working copy whose `origin` points at the target repo:
+# 3. Solve a ticket
 cd ~/work/my-project
 d3bs solve PROJ-123
-
-#    That's it. d3bs auto-detects the repo from `git remote get-url origin`,
-#    runs the 6-stage pipeline, pushes a `d3bs/feat-proj-123-<slug>` branch,
-#    opens the MR, and posts the link back on PROJ-123.
-
-# 3. For repos whose test runtime isn't in the sandbox image (e.g. a
-#    Node/PHP repo with the default Python sandbox), skip tests and
-#    open the MR as a draft for a human reviewer:
-d3bs solve PROJ-123 --skip-tests
 ```
 
-See every command's options with `d3bs <cmd> --help`.
+`d3bs init` is re-runnable and idempotent — finished steps (existing
+keyring entries, existing image tag) are detected and skipped.
 
 ---
 
-## Command reference
+## What it does
 
-```
-d3bs solve <ticket-id>              Run the full pipeline; open an MR.
-d3bs comments <mr-id>               Process unresolved review comments on an MR.
-d3bs run <preset> <target>          Run a named mini-pipeline:
-                                      analyze <ticket>    (ticket_reader only)
-                                      explore <ticket>    (+ context_gatherer)
-                                      enrich-mr <mr-id>   (mr_author only)
-d3bs agent run <agent> --ticket X   Invoke one agent in isolation.
-d3bs agents                         List built-in agents.
-d3bs pipelines                      List built-in pipelines.
-d3bs auth login / status / logout   Manage provider credentials.
-d3bs config-check                   Validate configuration without running anything.
-```
+`d3bs` reads a Jira ticket, runs a **6-stage agent pipeline** inside a
+throwaway Docker sandbox, and opens a merge request on GitLab. The
+stages are: **ticket_reader → context_gatherer → implementer →
+validator → diff_capture → mr_author**. A run on a 60k-file monorepo
+takes ~5–10 min fresh, ~3–5 min warm (clone + profile cache hit).
 
-All commands accept `--repo <ns/name>` to override the auto-detected
-repository, `--config <path>` to point at a `config.yaml`, and
-`-v/--verbose` for DEBUG-level logs.
+The core design principle is **LLM decides, orchestrator acts**. Agents
+return Pydantic-validated structured data via recorder tools
+(`record_ticket_analysis`, `record_context`, `record_mr_metadata`, …).
+Deterministic Python performs every action that leaves the process —
+`git push`, MR creation, Jira comments, secret scrubbing. Each ticket
+gets its own sandbox container; the LLM never has direct network
+access to the outside world.
 
 ---
 
-## Key design decisions
+## Example invocation
 
-Short list — the [architecture doc](ARCHITECTURE.md) has the full story.
+```bash
+$ d3bs solve PROJ-123 --repo team/app
+  using repo: gitlab.example.com:team/app (auto-detected from origin)
+  ✓ MR opened: https://gitlab.example.com/team/app/-/merge_requests/142
+```
 
-- **LLM decides, orchestrator acts.** Agents return structured
-  Pydantic-validated data via recorder tools (`record_ticket_analysis`,
-  `record_context`, `record_mr_metadata`, `record_comment_decision`,
-  `record_escalation_decision`). Deterministic code performs every
-  network write: commit, push, MR creation, Jira comments.
-- **Docker sandbox with 1:1 path mapping.** Host
-  `/tmp/d3bs-run-<uuid>/workspace` is bind-mounted to the identical
-  path inside the container, so native `Read`/`Write`/`Edit` tools
-  work without hook rewriting.
-- **PAT never enters the sandbox.** Clone embeds the token in the URL
-  and scrubs it immediately; `git fetch` / `git push` use
-  `http.extraHeader` from the host. The in-container `.git/config` is
-  always credential-free.
-- **`scrub_secrets` PostToolUse hook.** Every native + MCP tool output
-  is filtered against known provider tokens and pattern-based detectors
-  (GitLab PATs, GitHub PATs, JWTs, etc.) before it re-enters the LLM's
-  context.
-- **Content-addressed cache invalidation.** Profiles invalidated by
-  manifest SHA-256, clone cache refreshed via `git fetch` on every
-  access. No TTLs, no "why didn't my change take effect?" surprises.
-- **Scope split, not all-or-nothing escalation.** The context gatherer
-  splits a ticket into `in_scope` (automated this run) and
-  `out_of_scope` (flagged for a human). The MR body surfaces both; a
-  follow-up comment cc's the suggested owner. `requires_human=true` is
-  reserved for tickets that are **entirely** inexecutable.
+With `D3BS_LOG_FORMAT=json` (recommended for daemon mode), each stage
+emits a structured log line:
+
+```
+event=stage.complete   stage=implementer  duration_ms=18420  token_input=12100  token_output=380   status=ok
+event=solve.cache      tier=context       status=hit         ticket_id=PROJ-42  repo=team/app
+event=solve.complete   ticket_id=PROJ-42  repo=team/app      status=ok          duration_ms=24180
+```
+
+Ship those to your log aggregator for cost + latency dashboards. See
+[`docs/soak-methodology.md`](docs/soak-methodology.md) for the
+fixture-based regression suite that turns these into trend lines.
 
 ---
 
-## Contributing
+## CLI commands at a glance
 
-Currently a solo project. If you have repo access, the usual
-workflow:
+| Command | Purpose |
+|---|---|
+| `d3bs init` | One-shot bootstrap: prereq checks, auth login, sandbox build, smoke test. |
+| `d3bs solve <ticket>` | Run the full 6-stage pipeline; open an MR. |
+| `d3bs comments <mr>` | Process unresolved review comments on an MR. |
+| `d3bs run <preset> <target>` | Named mini-pipeline: `analyze`, `explore`, or `enrich-mr`. |
+| `d3bs agent run <agent>` | Invoke one built-in agent in isolation. |
+| `d3bs agents` | List built-in agents. |
+| `d3bs pipelines` | List built-in pipelines + their stages. |
+| `d3bs auth login` | Store Jira / GitLab / Anthropic credentials in OS keyring. |
+| `d3bs auth status` | Show which providers are configured. |
+| `d3bs auth logout` | Remove stored credentials. |
+| `d3bs cache status` | Show cache size + entry counts per tier (clones/profiles/contexts). |
+| `d3bs cache clean` | Reclaim disk; supports `--older-than 30d`, `--dry-run`, `--tiers`. |
+| `d3bs daemon start` | Run as a webhook server (FastAPI + asyncio queue + worker pool). |
+| `d3bs daemon status` | Query a running daemon's `/status` endpoint. |
+| `d3bs config-check` | Validate configuration without running anything. |
+
+All commands accept `--repo <ns/name>` to override auto-detection from
+`git remote get-url origin`, `--config <path>` to point at a YAML, and
+`-v/--verbose` for DEBUG logs. Use `d3bs <cmd> --help` for the full
+flag set.
+
+---
+
+## Configuration
+
+Three config tiers, evaluated in this order:
+
+1. **`--config <path>`** — explicit YAML file. Highest priority.
+2. **Environment variables** — zero-YAML startup, suitable for CI / Docker.
+3. **OS keyring** — populated by `d3bs auth login`, the developer-laptop default.
+
+### Minimum required
+
+For `d3bs solve` to work, exactly one of these must be true:
+
+- You ran `d3bs auth login` (Jira + GitLab + Anthropic credentials in keyring), **or**
+- These env vars are set: `JIRA_URL`, `JIRA_TOKEN`, `JIRA_EMAIL` (Cloud), `GITLAB_URL`, `GITLAB_TOKEN`, plus `ANTHROPIC_API_KEY`.
+
+### Environment variables
+
+**Required (env-vars path):**
+
+| Var | Purpose |
+|---|---|
+| `ANTHROPIC_API_KEY` | LLM API key. `D3BS_API_KEY` accepted as alias. |
+| `JIRA_URL` | Jira base URL, e.g. `https://you.atlassian.net`. |
+| `JIRA_EMAIL` | Jira email (Cloud, basic auth). Omit for Server/DC bearer auth. |
+| `JIRA_TOKEN` | Jira API token. |
+| `GITLAB_URL` | GitLab base URL. |
+| `GITLAB_TOKEN` | GitLab PAT with `api`, `read_repository`, `write_repository`. |
+
+**Optional:**
+
+| Var | Default | Purpose |
+|---|---|---|
+| `D3BS_DEFAULT_REPO` | — | Default `--repo` argument when not auto-detected. |
+| `D3BS_LLM_MODEL` | `claude-sonnet-4-5` | Model for agents without their own override. |
+| `D3BS_LLM_PROVIDER` | `anthropic` | LLM backend. |
+| `D3BS_LLM_BASE_URL` | — | Base-URL override (Azure, proxies). |
+| `D3BS_LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR`. |
+| `D3BS_LOG_FORMAT` | `text` | `text` or `json`. JSON recommended for daemon. |
+| `D3BS_SANDBOX_IMAGE` | `python:3.12-slim` | Sandbox Docker image. Set to `d3bs-sandbox:latest` after `d3bs init`. |
+| `D3BS_SANDBOX_IMAGE_DIGEST` | — | Pin sandbox image to a `sha256:…` digest (supply-chain). |
+| `D3BS_SANDBOX_NETWORK` | `bridge` | `none` to block container network access (hardened). |
+| `D3BS_CACHE_ROOT` | `~/.cache/d3bs` | Override cache directory. |
+| `D3BS_DAEMON_PORT` | `8080` | Daemon TCP port. |
+| `D3BS_DAEMON_WORKERS` | `3` | Daemon worker count. |
+| `D3BS_DAEMON_API_TOKEN` | — | Bearer token gating the daemon's `/status` endpoint. |
+
+Webhook secrets (used in daemon mode) are configured per-provider in
+the YAML config under `providers.<jira|gitlab>.webhook_secret`. They
+support `${VAR}` env expansion — see
+[`docs/deployment.md`](docs/deployment.md) for the full daemon
+configuration.
+
+---
+
+## Sandbox image
+
+Each pipeline run executes inside a Docker sandbox. The bundled
+`Dockerfile.sandbox` produces a polyglot image with Python, Node, and
+git pre-installed.
+
+```bash
+# Build manually:
+docker build -f Dockerfile.sandbox -t d3bs-sandbox:latest .
+
+# Or let `d3bs init` do it for you (extracts the bundled Dockerfile,
+# runs the build, smoke-tests the result):
+d3bs init
+```
+
+In production, pin the image digest:
+
+```bash
+export D3BS_SANDBOX_IMAGE="d3bs-sandbox:latest"
+export D3BS_SANDBOX_IMAGE_DIGEST="sha256:<digest from `docker image inspect`>"
+export D3BS_SANDBOX_NETWORK="none"   # if your repos don't fetch deps at test time
+```
+
+---
+
+## Architecture
+
+```
+            ┌────────────────────────────────────────────────────┐
+            │                   d3bs orchestrator                │
+            │           (deterministic Python; no LLM calls)     │
+            └────────────────────────────────────────────────────┘
+                              │                    │
+                              ▼                    ▼
+   Jira ticket ─►  ┌───────────────┐    ┌───────────────────┐  ─► GitLab MR
+                   │  6-stage      │    │  Docker sandbox    │
+                   │  agent        │    │  (per-run, --rm,   │
+                   │  pipeline     │    │   no host network) │
+                   └───────────────┘    └───────────────────┘
+                          │
+       ┌──────────────────┼──────────────────┬──────────────┐
+       ▼                  ▼                  ▼              ▼
+ ticket_reader   context_gatherer    implementer        validator
+       │                  │                  │              │
+       └──► diff_capture ──► mr_author ──► push + open MR ──┘
+```
+
+The full design (security boundary, three-tier cache, recorder-tool
+contracts, scope-split escalation) is in
+[`ARCHITECTURE.md`](ARCHITECTURE.md).
+
+---
+
+## Documentation
+
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — full system design, threat model, cache invariants.
+- [`docs/deployment.md`](docs/deployment.md) — running `d3bs daemon` in production: TLS, systemd, nginx, security checklist.
+- [`docs/soak-methodology.md`](docs/soak-methodology.md) — five-tier methodology for measuring quality, cost, and latency on real work.
+- [`CHANGELOG.md`](CHANGELOG.md) — release notes.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — dev setup, tests, conventions.
+
+---
+
+## Development
 
 ```bash
 git clone git@github.com:lzinik/d3bs.git
@@ -186,45 +222,19 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 
-# Run the test suite + linter before pushing:
-pytest tests/unit -q
+# Lint + tests
 ruff check src tests
+pytest tests/unit -q
 
-# Run the full suite including e2e (needs Docker + real Jira/GitLab creds):
+# Full suite (needs Docker + real Jira/GitLab creds for E2E)
 pytest tests/ -q
 ```
 
-Tests must stay green on every commit. The repo convention:
-
-- Every non-trivial edit gets a rationale comment (L6 in
-  [`tasks/lessons.md`](tasks/lessons.md)).
-- Every prompt change must render cleanly against the `SandboxedEnvironment`
-  with `StrictUndefined` — use `|default(false)` / `|default({})` on any
-  optional reference (L8).
-- New user-visible behaviours update `ARCHITECTURE.md` in the same
-  commit.
-
----
-
-## Roadmap
-
-- **Phase 3 — daemon mode.** FastAPI webhook ingress + async queue +
-  N worker tasks. Drops the "human invokes `d3bs solve` per ticket"
-  ceremony.
-- **Caching tier 3 — per-ticket context cache.** Skips the whole
-  `context_gatherer` stage on retries / daemon re-events.
-- **GitHub provider.** `RepoProvider` ABC exists; `GitHubClient` is
-  the missing concrete implementation.
-- **Hosted web-app + tiered SaaS** (Free / Pro / Max). A UI for
-  triggering runs, browsing history, managing credentials, and
-  billing. Also the public documentation site that mirrors
-  `ARCHITECTURE.md` + per-command reference.
-
-Details on each in [`ARCHITECTURE.md` §11](ARCHITECTURE.md) and
-[`tasks/lessons.md`](tasks/lessons.md).
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full guide (commit
+conventions, pre-commit, PR checklist).
 
 ---
 
 ## License
 
-All rights reserved. See [LICENSE](LICENSE).
+Proprietary. All rights reserved. See [`LICENSE`](LICENSE).
