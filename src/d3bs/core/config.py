@@ -539,6 +539,10 @@ def config_from_env(
             f"Missing required environment variables: {', '.join(missing)}. "
             "Set them, or provide a config.yaml via load_config()."
         )
+    # Narrow Optional[str] -> str for mypy. The `missing` check above already
+    # guarantees these are non-None, but mypy can't see through the list-build.
+    assert jira_url is not None and jira_token is not None
+    assert gitlab_url is not None and gitlab_token is not None
 
     jira_auth: AuthConfig
     if jira_email:

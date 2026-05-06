@@ -21,7 +21,7 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
-from typing import Any
+from typing import Any, Literal, cast
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -204,22 +204,33 @@ class DefaultStageRunner:
         )
 
         # Merge PreCompact and Stop hooks into the handler-registry-provided hooks.
-        precompact_matcher = HookMatcher(hooks=[_make_precompact_hook(stage.id)])
-        stop_matcher = HookMatcher(hooks=[_stop_hook])
+        # cast: SDK requires a strict callback Literal-union signature for hooks,
+        # but our internal helpers use plain `dict` inputs validated upstream.
+        precompact_matcher = HookMatcher(
+            hooks=[cast(Any, _make_precompact_hook(stage.id))]
+        )
+        stop_matcher = HookMatcher(hooks=[cast(Any, _stop_hook)])
         all_hooks: dict[str, list[HookMatcher]] = {
             **hooks,
             "PreCompact": [*hooks.get("PreCompact", []), precompact_matcher],
             "Stop": [*hooks.get("Stop", []), stop_matcher],
         }
 
+        # cast: SDK requires Literal but we validate the value upstream in SandboxConfig
+        permission_mode = cast(
+            Literal["default", "acceptEdits", "plan", "bypassPermissions"],
+            self._permission_mode,
+        )
         options = ClaudeAgentOptions(
             system_prompt=rendered_spec.prompt,
             allowed_tools=list(rendered_spec.tools),
             mcp_servers=mcp_servers,
             model=rendered_spec.model or self._default_model,
-            permission_mode=self._permission_mode,
+            permission_mode=permission_mode,
             max_turns=rendered_spec.max_iterations,
-            hooks=all_hooks,
+            # cast: SDK uses TypedDict with Literal keys, but we build the dict
+            # dynamically from agent specs validated at load time.
+            hooks=cast(Any, all_hooks),
             cwd=sandbox.workspace_path() if sandbox else None,
         )
 

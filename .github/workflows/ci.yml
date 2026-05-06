@@ -65,16 +65,15 @@ jobs:
           ignore: DL3008,DL3013,DL3018
 
   # ─────────────────────────────────────────────────────────────────────────
-  #  Type checking — advisory until we get to clean mypy
+  #  Type checking — blocking; src/d3bs/ is fully clean under mypy
   # ─────────────────────────────────────────────────────────────────────────
 
   typecheck:
-    name: typecheck (mypy, advisory)
+    name: typecheck (mypy)
     runs-on: ubuntu-latest
-    # Non-blocking. The codebase has ~20 known SDK-typing gaps that we'll
-    # close incrementally; this job surfaces drift but doesn't gate merges.
-    # Flip this to false once we've reached zero mypy errors.
-    continue-on-error: true
+    # Blocking. src/d3bs/ is clean under mypy (zero errors); regressions
+    # should fail CI rather than silently accumulate.
+    continue-on-error: false
     steps:
       - uses: actions/checkout@v4
 

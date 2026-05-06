@@ -37,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -175,7 +176,7 @@ def build_sandbox_image(
     *,
     tag: str = "d3bs-sandbox:latest",
     docker_bin: str = "docker",
-    on_progress: callable | None = None,  # type: ignore[type-arg]
+    on_progress: Callable[[str], None] | None = None,
 ) -> StepResult:
     """``docker build`` from the bundled Dockerfile, into a temp build context.
 

@@ -343,14 +343,16 @@ async def solve_ticket(
         # that even the re-detect path couldn't recover), we log and fall
         # back to the pre-cache behaviour rather than failing the run.
         try:
-            profile, cache_status = await _load_or_detect_profile(
+            # Distinct variable from the clone-cache `cache_status` above:
+            # the profile cache uses its own Literal enum (hit/miss/stale/...).
+            profile, profile_cache_status = await _load_or_detect_profile(
                 repo,
                 Path(sandbox.workspace_path()),
                 cache_root_override=config.sandbox.cache_root,
             )
             log.info(
                 "profile cache: %s (test=%r, lint=%r, langs=%s)",
-                cache_status,
+                profile_cache_status,
                 profile.test_command,
                 profile.lint_command or "(skipped)",
                 ",".join(profile.languages) or "(none)",
