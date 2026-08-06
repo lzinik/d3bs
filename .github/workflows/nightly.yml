@@ -3,9 +3,8 @@ name: nightly
 # Slow / expensive checks that don't fit in PR feedback loops.
 # Runs once a day; can be triggered manually from the Actions tab.
 on:
-  schedule:
-    # 03:00 UTC daily — late enough that the previous day's PRs have all merged.
-    - cron: "0 3 * * *"
+  # schedule:
+  #   - cron: "0 3 * * *"
   workflow_dispatch:
 
 permissions:
