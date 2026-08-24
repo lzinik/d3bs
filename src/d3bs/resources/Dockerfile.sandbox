@@ -63,7 +63,7 @@ RUN apt-get update -qq \
 # ---------- Node.js toolchain (LTS) + common test runners
 # We install npm packages globally so `npm test` / `eslint` / `jest` resolve
 # without a per-run network fetch. Matches what most teams expect locally.
-ARG NODE_MAJOR=20
+ARG NODE_MAJOR=24
 # DL4006: pipefail so the curl|gpg pipeline fails loudly if curl 404s the
 # nodesource key (otherwise apt-get later in this RUN would fail with a
 # confusing signature error instead of pointing at the real cause).
@@ -78,11 +78,15 @@ RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
     # Refresh npm itself so the bundled node-tar picks up CVE patches
     # (the Debian-packaged npm trails several months behind upstream).
     && npm install -g npm@latest \
+    # typescript pinned to the 5.x (pure-JS) line: typescript >=7 bundles a
+    # Go-compiled tsc whose embedded Go stdlib accumulates CVEs we cannot
+    # patch (only Microsoft rebuilding typescript can). Repos that need TS7
+    # bring their own via their package.json; the global tsc is a fallback.
     && npm install -g --omit=dev \
         eslint \
         prettier \
         jest \
-        typescript \
+        "typescript@^5" \
     && npm cache clean --force
 
 # Workspace mount point — d3bs bind-mounts /tmp/d3bs-run-<uuid>/workspace at

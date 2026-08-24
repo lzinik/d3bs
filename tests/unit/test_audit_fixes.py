@@ -33,15 +33,20 @@ from d3bs.core.tool_server import (
 async def _server_tool_names(mcp_servers: dict) -> list[str]:
     """Enumerate the actual tool names registered on the SDK MCP server.
 
-    Invokes the server's `list_tools` request handler directly — this is the
-    same call Claude would make over MCP.
+    Invokes the server's `tools/list` request handler directly — the same
+    call Claude makes over MCP. Supports both mcp 1.x (handlers keyed by
+    request type, called with a request object) and mcp 2.x (handlers keyed
+    by method string, called with (params, ctx)).
     """
-    from mcp.types import ListToolsRequest
-
     inst = mcp_servers["d3bs"]["instance"]
-    handler = inst.request_handlers[ListToolsRequest]
-    req = ListToolsRequest(method="tools/list", params=None)
-    result = await handler(req)
+    if hasattr(inst, "get_request_handler"):  # mcp >= 2.0
+        entry = inst.get_request_handler("tools/list")
+        result = await entry.handler(None, None)
+    else:  # mcp 1.x
+        from mcp.types import ListToolsRequest
+
+        handler = inst.request_handlers[ListToolsRequest]
+        result = await handler(ListToolsRequest(method="tools/list", params=None))
     tools = result.root.tools if hasattr(result, "root") else result.tools
     return [t.name for t in tools]
 

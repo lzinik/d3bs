@@ -6,7 +6,25 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-_Nothing yet._
+### Changed
+
+- **`claude-agent-sdk` floor raised to `>=0.2.0`** (from `>=0.1.0`;
+  validated against 0.2.144). All SDK symbols and `ClaudeAgentOptions`
+  fields d3bs uses are unchanged in 0.2.x.
+- **Default agent model updated to `claude-sonnet-5`** (was
+  `claude-sonnet-4-5`) in `LLMConfig`, env-fallback resolution, and
+  `DefaultStageRunner`. The Tier-1 soak harness stays pinned to
+  `claude-sonnet-4-5` deliberately — its recorded baseline
+  (token/latency trend line) is model-matched; re-baselining on the new
+  default is a separate, explicit step.
+- New product direction documented in `docs/platform-roadmap.md`
+  (graph workflow platform, vendor-neutral drivers, export); the June
+  cloud-SaaS roadmap is superseded and kept with a banner.
+
+### Removed
+
+- **Dead `docker` Python dependency.** The sandbox shells out to the
+  `docker` CLI via `asyncio.subprocess`; nothing imported the SDK.
 
 ## [0.1.0] — 2026-05-06
 

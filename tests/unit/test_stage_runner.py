@@ -272,7 +272,7 @@ async def test_options_pass_through_agent_spec_fields(monkeypatch) -> None:
 
     runner = DefaultStageRunner(
         sdk_query=fake_query,
-        default_model="claude-sonnet-4-5",  # NOT used because spec has a model
+        default_model="claude-sonnet-5",  # NOT used because spec has a model
     )
     await runner(_stage_spec(), spec, inputs={}, sandbox=None)
 
