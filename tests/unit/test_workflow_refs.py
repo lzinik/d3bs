@@ -1,0 +1,78 @@
+"""`$`-ref resolution: context walks, security rule, nested structures."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from d3bs.core.workflow.refs import WorkflowRefError, resolve_ref, resolve_structure
+
+
+def _ctx() -> dict[str, Any]:
+    return {
+        "trigger": {"mr_id": "42", "repo": {"host": "github.com"}},
+        "nodes": {
+            "check": {"status": "ok", "outputs": {"ci_status": "failed", "n": 3}, "error": None},
+            "nap": {"status": "pending", "outputs": {}, "error": None},
+        },
+        "run": {"id": "r-1", "workflow": "ci_babysitter", "started_at": "2026-08-24T00:00:00Z"},
+    }
+
+
+def test_trigger_and_nested_walk() -> None:
+    assert resolve_ref("$trigger.mr_id", _ctx()) == "42"
+    assert resolve_ref("$trigger.repo.host", _ctx()) == "github.com"
+
+
+def test_nodes_walk() -> None:
+    assert resolve_ref("$nodes.check.status", _ctx()) == "ok"
+    assert resolve_ref("$nodes.check.outputs.ci_status", _ctx()) == "failed"
+    assert resolve_ref("$nodes.nap.outputs", _ctx()) == {}
+
+
+def test_run_walk() -> None:
+    assert resolve_ref("$run.id", _ctx()) == "r-1"
+    assert resolve_ref("$run.workflow", _ctx()) == "ci_babysitter"
+
+
+def test_non_dollar_strings_pass_through() -> None:
+    assert resolve_ref("plain literal", _ctx()) == "plain literal"
+    assert resolve_ref("", _ctx()) == ""
+
+
+def test_underscore_parts_rejected_security() -> None:
+    with pytest.raises(WorkflowRefError):
+        resolve_ref("$trigger.__class__", _ctx())
+    with pytest.raises(WorkflowRefError):
+        resolve_ref("$nodes.check._private", _ctx())
+
+
+def test_unresolvable_path_raises_friendly_error() -> None:
+    with pytest.raises(WorkflowRefError, match="ghost"):
+        resolve_ref("$nodes.check.outputs.ghost", _ctx())
+
+
+def test_resolve_structure_nested() -> None:
+    value = {
+        "mr": "$trigger.mr_id",
+        "detail": {"status": "$nodes.check.outputs.ci_status", "keep": 7},
+        "items": ["$run.id", "literal", {"deep": "$nodes.check.outputs.n"}],
+    }
+    out = resolve_structure(value, _ctx())
+    assert out == {
+        "mr": "42",
+        "detail": {"status": "failed", "keep": 7},
+        "items": ["r-1", "literal", {"deep": 3}],
+    }
+
+
+def test_resolve_structure_keys_never_resolved() -> None:
+    out = resolve_structure({"$trigger.mr_id": "value"}, _ctx())
+    assert out == {"$trigger.mr_id": "value"}
+
+
+def test_resolve_structure_scalars_untouched() -> None:
+    assert resolve_structure(5, _ctx()) == 5
+    assert resolve_structure(None, _ctx()) is None
+    assert resolve_structure(True, _ctx()) is True

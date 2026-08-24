@@ -1,0 +1,349 @@
+"""Workflow document schema v0.
+
+A workflow document is a graph: nodes (``agent`` / ``action`` / ``timer``),
+edges with optional native conditions, and a mandatory ``limits`` block.
+Cycles are allowed and always bounded (``limits.max_node_executions`` plus
+per-edge ``max_fires``). Edge targets may be the terminal sentinels
+``done`` / ``failed`` / ``escalated``.
+
+Documents are authored as YAML files or Python dicts (builtins live in
+``d3bs.workflows.BUILTIN_WORKFLOWS``, mirroring ``BUILTIN_PIPELINES``).
+Because ``with`` / ``from`` / ``if`` are Python keywords, the models use
+field aliases — dict docs use the YAML-shaped keys.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from ..config import ConfigError, _read_yaml_bounded, _walk_and_expand
+from .conditions import ConditionError, compile_condition
+
+_log = logging.getLogger(__name__)
+
+# Sentinel edge targets: reaching one terminates the run with that status.
+TERMINAL_SENTINELS = frozenset({"done", "failed", "escalated"})
+
+# Ids a node may not use: sentinels plus the condition/ref context roots.
+RESERVED_IDS = TERMINAL_SENTINELS | {"trigger", "nodes", "run", "inputs"}
+
+_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_DURATION_RE = re.compile(r"^(\d+)(s|m|h|d)$")
+_DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+#: TriggerSpec.inputs value marking a run input the caller must supply.
+REQUIRED_INPUT = "!required"
+
+
+class WorkflowValidationError(ConfigError):
+    """A workflow document failed schema or graph validation."""
+
+
+def parse_duration(text: str) -> float:
+    """``"30s" | "5m" | "2h" | "14d"`` -> seconds. Raises ValueError."""
+    m = _DURATION_RE.match(text)
+    if not m:
+        raise ValueError(
+            f"invalid duration {text!r} (expected <int><s|m|h|d>, e.g. '5m')"
+        )
+    return float(int(m.group(1)) * _DURATION_UNITS[m.group(2)])
+
+
+class NodeRetry(BaseModel):
+    """Per-node retry policy.
+
+    ``max=2`` means 3 total attempts (the pipeline convention).
+    ``backoff_seconds`` is a REAL sleep between attempts, via the engine's
+    injectable clock — unlike the legacy pipeline's declared-but-dead
+    ``backoff`` field.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max: int = Field(default=0, ge=0)
+    backoff_seconds: float = Field(default=0.0, ge=0.0)
+
+
+NodeType = Literal["agent", "action", "timer"]
+EdgeMode = Literal["all", "first"]
+
+
+class NodeSpec(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    id: str
+    type: NodeType
+    # agent nodes: exactly one of `agent` (LLM via the injected StageRunner)
+    # or `runner` (non-LLM StageRunner, e.g. "builtin:validator") — the same
+    # shape as StageSpec, so make_runner_dispatcher routes verbatim.
+    agent: str | None = None
+    runner: str | None = None
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    # action nodes
+    action: str | None = None
+    with_: dict[str, Any] = Field(default_factory=dict, alias="with")
+    # timer nodes: literal duration — validated at load, tunable via overlay.
+    duration: str | None = None
+    # informational, pipeline convention: missing declared outputs only warn.
+    outputs: list[str] = Field(default_factory=list)
+    retry: NodeRetry = Field(default_factory=NodeRetry)
+    timeout_seconds: float | None = Field(default=None, gt=0)
+    needs_workspace: bool = False
+    # "all": every true edge fires (concurrent fan-out).
+    # "first": switch semantics — first true edge in doc order wins.
+    edge_mode: EdgeMode = "all"
+
+    @model_validator(mode="after")
+    def _check_type_fields(self) -> NodeSpec:
+        if not _ID_RE.match(self.id):
+            raise ValueError(f"node id {self.id!r} must match {_ID_RE.pattern}")
+        if self.id in RESERVED_IDS:
+            raise ValueError(f"node id {self.id!r} is reserved")
+        if self.type == "agent":
+            if bool(self.agent) == bool(self.runner):
+                raise ValueError(
+                    f"agent node {self.id!r} needs exactly one of agent:/runner:"
+                )
+            if self.action or self.duration:
+                raise ValueError(
+                    f"agent node {self.id!r} may not set action:/duration:"
+                )
+        elif self.type == "action":
+            if not self.action:
+                raise ValueError(f"action node {self.id!r} needs action:")
+            if self.agent or self.runner or self.duration:
+                raise ValueError(
+                    f"action node {self.id!r} may not set agent:/runner:/duration:"
+                )
+        else:  # timer
+            if not self.duration:
+                raise ValueError(f"timer node {self.id!r} needs duration:")
+            try:
+                parse_duration(self.duration)
+            except ValueError as e:
+                raise ValueError(f"timer node {self.id!r}: {e}") from e
+            if self.agent or self.runner or self.action or self.inputs or self.with_:
+                raise ValueError(
+                    f"timer node {self.id!r} may only set duration:"
+                )
+        return self
+
+
+class EdgeSpec(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    from_: str = Field(alias="from")
+    to: str
+    # Native expression over trigger/nodes/run ($-sugar allowed).
+    # None = unconditional.
+    if_: str | None = Field(default=None, alias="if")
+    # Durable per-run fire cap — the feedback-loop iteration bound.
+    # An exhausted edge evaluates false.
+    max_fires: int | None = Field(default=None, ge=1)
+
+
+class TriggerSpec(BaseModel):
+    """Metadata block, not a node.
+
+    Phase 1 only wires ``manual``; the ``type`` field reserves the shape for
+    webhook/cron binding (Phase 1.5). ``inputs`` maps run-input names to
+    default values; the sentinel value ``"!required"`` marks an input the
+    caller must supply.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: str = "manual"
+    inputs: dict[str, Any] = Field(default_factory=dict)
+
+    def required_inputs(self) -> list[str]:
+        return [k for k, v in self.inputs.items() if v == REQUIRED_INPUT]
+
+    def defaults(self) -> dict[str, Any]:
+        return {k: v for k, v in self.inputs.items() if v != REQUIRED_INPUT}
+
+
+class LimitsSpec(BaseModel):
+    """Mandatory budget block — no defaults, by design.
+
+    Every workflow must state its own bounds; the engine enforces them and
+    terminates the run ``escalated`` (reason ``limit_breached:<which>``) on
+    breach.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_node_executions: int = Field(gt=0)
+    max_duration: str
+    # Counted per agent-backed ATTEMPT (retries are real calls).
+    # runner:-backed nodes are not LLM calls and don't count.
+    max_llm_calls: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _check_duration(self) -> LimitsSpec:
+        try:
+            parse_duration(self.max_duration)
+        except ValueError as e:
+            raise ValueError(f"limits.max_duration: {e}") from e
+        return self
+
+
+class WorkflowDoc(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    workflow: str
+    version: Literal[0] = 0
+    description: str = ""
+    trigger: TriggerSpec = Field(default_factory=TriggerSpec)
+    # Entry node; defaults to the first node in `nodes`.
+    start: str | None = None
+    nodes: list[NodeSpec] = Field(min_length=1)
+    edges: list[EdgeSpec]
+    limits: LimitsSpec
+
+    # ------------------------------------------------------------------
+    #  Graph validation
+    # ------------------------------------------------------------------
+
+    @model_validator(mode="after")
+    def _validate_graph(self) -> WorkflowDoc:
+        ids = [n.id for n in self.nodes]
+        dupes = {i for i in ids if ids.count(i) > 1}
+        if dupes:
+            raise ValueError(f"duplicate node ids: {sorted(dupes)}")
+        id_set = set(ids)
+
+        start: str = self.start if self.start is not None else ids[0]
+        if start not in id_set:
+            raise ValueError(f"start node {start!r} does not exist")
+        object.__setattr__(self, "start", start)
+
+        has_terminal_edge = False
+        for i, edge in enumerate(self.edges):
+            if edge.from_ not in id_set:
+                raise ValueError(
+                    f"edge[{i}] from {edge.from_!r}: not a node id "
+                    "(sentinels cannot be edge sources)"
+                )
+            if edge.to not in id_set and edge.to not in TERMINAL_SENTINELS:
+                raise ValueError(
+                    f"edge[{i}] to {edge.to!r}: not a node id or terminal sentinel"
+                )
+            if edge.to in TERMINAL_SENTINELS:
+                has_terminal_edge = True
+            if edge.if_ is not None:
+                try:
+                    compile_condition(edge.if_)
+                except ConditionError as e:
+                    raise ValueError(f"edge[{i}] ({edge.from_}->{edge.to}): {e}") from e
+
+        if not has_terminal_edge:
+            # An un-terminable doc is a bug: limits are the backstop, not
+            # the plan.
+            raise ValueError(
+                "no edge targets a terminal sentinel (done/failed/escalated)"
+            )
+
+        # Reachability from start over ALL edges (conditions ignored).
+        adj: dict[str, list[str]] = {}
+        for edge in self.edges:
+            adj.setdefault(edge.from_, []).append(edge.to)
+        seen: set[str] = set()
+        frontier: list[str] = [start]
+        while frontier:
+            cur = frontier.pop()
+            if cur in seen or cur in TERMINAL_SENTINELS:
+                continue
+            seen.add(cur)
+            frontier.extend(adj.get(cur, []))
+        unreachable = id_set - seen
+        if unreachable:
+            raise ValueError(f"unreachable nodes: {sorted(unreachable)}")
+
+        # A workspace cannot be checkpointed: parking (timers) loses it.
+        # Legal, but worth a loud warning at load time.
+        has_timer = any(n.type == "timer" for n in self.nodes)
+        touches_workspace = any(
+            n.needs_workspace
+            or (n.type == "action" and (n.action or "").startswith("workspace."))
+            for n in self.nodes
+        )
+        if has_timer and touches_workspace:
+            _log.warning(
+                "workflow %r mixes timer nodes with workspace use: a parked "
+                "run's workspace is destroyed and does not survive resume",
+                self.workflow,
+            )
+        return self
+
+    def node(self, node_id: str) -> NodeSpec:
+        for n in self.nodes:
+            if n.id == node_id:
+                return n
+        raise KeyError(node_id)
+
+    def edges_from(self, node_id: str) -> list[tuple[int, EdgeSpec]]:
+        """Outgoing edges in doc order, with their doc index (edge identity)."""
+        return [(i, e) for i, e in enumerate(self.edges) if e.from_ == node_id]
+
+
+# ----------------------------------------------------------------------
+#  Loaders
+# ----------------------------------------------------------------------
+
+
+def load_workflow_doc(raw: dict[str, Any]) -> WorkflowDoc:
+    """Validate a dict-shaped document (builtin or already-parsed YAML)."""
+    try:
+        return WorkflowDoc.model_validate(raw)
+    except ValidationError as e:
+        raise WorkflowValidationError(f"invalid workflow document: {e}") from e
+
+
+def load_workflow_yaml(path: Path, *, env: dict[str, str] | None = None) -> WorkflowDoc:
+    """Load a user YAML document, with ``${VAR}`` env expansion."""
+    effective_env = dict(os.environ) if env is None else env
+    raw = yaml.safe_load(_read_yaml_bounded(path))
+    if not isinstance(raw, dict):
+        raise WorkflowValidationError(f"{path}: workflow YAML must be a mapping")
+    return load_workflow_doc(_walk_and_expand(raw, effective_env))
+
+
+def load_workflow(
+    name: str,
+    *,
+    env: dict[str, str] | None = None,
+    override_yaml: Path | None = None,
+) -> WorkflowDoc:
+    """Load a builtin workflow by name, with optional YAML overlay.
+
+    Overlay semantics mirror ``load_pipeline``: top-level-key replacement
+    (an override that sets ``nodes`` replaces the whole list); a missing
+    override file is logged at INFO and ignored.
+    """
+    from ...workflows import BUILTIN_WORKFLOWS  # lazy: avoids import cycles
+
+    if name not in BUILTIN_WORKFLOWS:
+        raise WorkflowValidationError(
+            f"unknown workflow {name!r}; available: {sorted(BUILTIN_WORKFLOWS)}"
+        )
+    base = dict(BUILTIN_WORKFLOWS[name])
+    if override_yaml is not None:
+        if override_yaml.exists():
+            effective_env = dict(os.environ) if env is None else env
+            raw = yaml.safe_load(_read_yaml_bounded(override_yaml)) or {}
+            if not isinstance(raw, dict):
+                raise WorkflowValidationError(
+                    f"{override_yaml}: workflow overlay must be a mapping"
+                )
+            base = {**base, **_walk_and_expand(raw, effective_env)}
+        else:
+            _log.info("workflow overlay %s not found; using builtin", override_yaml)
+    return load_workflow_doc(base)
