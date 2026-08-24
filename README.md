@@ -129,7 +129,7 @@ For `d3bs solve` to work, exactly one of these must be true:
 | Var | Default | Purpose |
 |---|---|---|
 | `D3BS_DEFAULT_REPO` | — | Default `--repo` argument when not auto-detected. |
-| `D3BS_LLM_MODEL` | `claude-sonnet-4-5` | Model for agents without their own override. |
+| `D3BS_LLM_MODEL` | `claude-sonnet-5` | Model for agents without their own override. |
 | `D3BS_LLM_PROVIDER` | `anthropic` | LLM backend. |
 | `D3BS_LLM_BASE_URL` | — | Base-URL override (Azure, proxies). |
 | `D3BS_LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR`. |

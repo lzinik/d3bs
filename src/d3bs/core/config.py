@@ -379,7 +379,7 @@ class LLMConfig(BaseModel):
     """
 
     provider: str = "anthropic"
-    model: str = "claude-sonnet-4-5"
+    model: str = "claude-sonnet-5"
     api_key: str | None = None
     base_url: str | None = None
 
@@ -562,7 +562,7 @@ def config_from_env(
     llm_model = (
         e.get("D3BS_LLM_MODEL")
         or e.get("D3BS_DEFAULT_MODEL")
-        or "claude-sonnet-4-5"
+        or "claude-sonnet-5"
     )
     # D3BS_API_KEY is the generic name; ANTHROPIC_API_KEY is accepted as a
     # backward-compat / convenience alias for the anthropic provider.

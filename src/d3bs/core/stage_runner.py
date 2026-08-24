@@ -131,7 +131,7 @@ class DefaultStageRunner:
     def __init__(
         self,
         *,
-        default_model: str = "claude-sonnet-4-5",
+        default_model: str = "claude-sonnet-5",
         permission_mode: str = "bypassPermissions",
         sdk_query: SdkQueryFn = sdk_query_default,
         include_assistant_text: bool = False,

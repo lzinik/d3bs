@@ -136,7 +136,7 @@ class FakeSandbox(Sandbox):
 
 def _config() -> DevflowConfig:
     return DevflowConfig(
-        default_model="claude-sonnet-4-5",
+        default_model="claude-sonnet-5",
         log_level="INFO",
         sandbox=SandboxConfig(),
         providers={

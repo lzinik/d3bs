@@ -31,7 +31,7 @@ def test_load_inline_prompt(tmp_path: Path) -> None:
         """
         name: implementer
         description: "writes code"
-        model: claude-sonnet-4-5
+        model: claude-sonnet-5
         prompt: |
           Fix ticket {{ ticket.id }}: {{ ticket.title }}
         tools:
@@ -50,7 +50,7 @@ def test_load_inline_prompt(tmp_path: Path) -> None:
     )
     assert isinstance(spec, AgentSpec)
     assert spec.name == "implementer"
-    assert spec.model == "claude-sonnet-4-5"
+    assert spec.model == "claude-sonnet-5"
     assert "Fix ticket PROJ-1: Fix login" in spec.prompt
     assert spec.tools == ["Read", "Edit", "Bash"]
     assert spec.max_iterations == 10
@@ -79,7 +79,7 @@ def test_env_interpolation_in_non_prompt_fields(tmp_path: Path) -> None:
         """
         name: impl
         description: "${AGENT_DESC}"
-        model: ${AGENT_MODEL:-claude-sonnet-4-5}
+        model: ${AGENT_MODEL:-claude-sonnet-5}
         prompt: "hi"
         """,
     )
@@ -90,7 +90,7 @@ def test_env_interpolation_in_non_prompt_fields(tmp_path: Path) -> None:
     )
     assert spec.description == "from env"
     # Default applied when unset.
-    assert spec.model == "claude-sonnet-4-5"
+    assert spec.model == "claude-sonnet-5"
 
 
 def test_hooks_loaded_as_refs(tmp_path: Path) -> None:

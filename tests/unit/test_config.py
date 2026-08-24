@@ -51,11 +51,11 @@ def test_load_minimal(tmp_path: Path) -> None:
     cfg_file = _write(
         tmp_path / "config.yaml",
         """
-        default_model: claude-sonnet-4-5
+        default_model: claude-sonnet-5
         """,
     )
     cfg = load_config(cfg_file, env={})
-    assert cfg.default_model == "claude-sonnet-4-5"
+    assert cfg.default_model == "claude-sonnet-5"
     assert cfg.log_level == "INFO"
     assert cfg.sandbox.image == "python:3.12-slim"
 

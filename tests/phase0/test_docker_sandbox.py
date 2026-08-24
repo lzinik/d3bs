@@ -93,20 +93,32 @@ async def test_destroy_cleans_up_container() -> None:
     cid = await sb.start()
     await sb.destroy()
 
-    # `docker ps -aq --filter id=<cid>` should return nothing.
+    # Cleanup relies on `--rm` auto-removal, which the daemon performs
+    # *asynchronously* after `docker stop` returns (visible on Docker >= 28).
+    # Poll `docker ps -aq --filter id=<cid>` until it returns nothing, with a
+    # bounded window — the contract is "the container does not leak", not
+    # "removal is synchronous".
     import asyncio
 
-    proc = await asyncio.create_subprocess_exec(
-        "docker",
-        "ps",
-        "-aq",
-        "--filter",
-        f"id={cid}",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, _ = await proc.communicate()
-    assert stdout.decode().strip() == ""
+    async def _still_listed() -> str:
+        proc = await asyncio.create_subprocess_exec(
+            "docker",
+            "ps",
+            "-aq",
+            "--filter",
+            f"id={cid}",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await proc.communicate()
+        return stdout.decode().strip()
+
+    remaining = await _still_listed()
+    deadline = asyncio.get_event_loop().time() + 10.0
+    while remaining and asyncio.get_event_loop().time() < deadline:
+        await asyncio.sleep(0.5)
+        remaining = await _still_listed()
+    assert remaining == ""
 
 
 async def test_workspace_dir_permissions_are_private(sandbox: DockerSandbox) -> None:
