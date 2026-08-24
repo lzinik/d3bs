@@ -95,6 +95,7 @@ def test_all_builtins_registered(registry: ActionRegistry) -> None:
         "gitlab.post_mr_comment",
         "gitlab.push_branch",
         "jira.fetch_ticket",
+        "jira.link_mr",
         "jira.post_comment",
         "repo.check_mr",
         "repo.post_mr_comment",

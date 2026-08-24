@@ -204,8 +204,17 @@ def default_tier1_canned() -> dict[str, CannedStage]:
                 ),
                 "repo_map_excerpt": "README.md, pyproject.toml, src/foo/, tests/",
                 "proposed_approach": "Replace 'Instalation' with 'Installation' in README.md.",
-                "in_scope": ["README.md"],
-                "out_of_scope": ["src/", "tests/"],
+                # ScopeItem-shaped, matching the real record_context
+                # schema (the engine-side parity test renders mr_author's
+                # template against these — plain strings would crash it).
+                "in_scope": [
+                    {
+                        "task": "Replace 'Instalation' with 'Installation' in README.md",
+                        "reason": "",
+                        "suggested_owner": "",
+                    }
+                ],
+                "out_of_scope": [],
                 "requires_human": False,
                 "requires_human_reason": "",
             },

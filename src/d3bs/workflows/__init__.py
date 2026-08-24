@@ -109,8 +109,194 @@ _CI_BABYSITTER: dict[str, Any] = {
 }
 
 
+_TICKET_TO_MR: dict[str, Any] = {
+    "workflow": "ticket_to_mr",
+    "description": (
+        "The legacy solve_ticket pipeline as a graph: fetch ticket, set up a "
+        "workspace, read/contextualize/implement, capture the diff, validate "
+        "with a REAL feedback edge back to the implementer (max 2 re-entries), "
+        "author and open the MR, link the ticket. Every failure routes to a "
+        "needs-human escalation instead of dying silently."
+    ),
+    "trigger": {
+        "type": "manual",
+        "inputs": {
+            "ticket_id": "!required",
+            "repo_host": "!required",
+            "repo_path": "!required",
+            "default_branch": "main",
+            "skip_tests": False,
+            "use_cache": True,
+            "refresh_cache": False,
+        },
+    },
+    "start": "fetch_ticket",
+    "nodes": [
+        {"id": "fetch_ticket", "type": "action", "action": "jira.fetch_ticket",
+         "edge_mode": "first",
+         "with": {"ticket_id": "$trigger.ticket_id"}},
+        {"id": "setup", "type": "action", "action": "workspace.setup",
+         "edge_mode": "first",
+         "with": {
+             "repo_host": "$trigger.repo_host",
+             "repo_path": "$trigger.repo_path",
+             "default_branch": "$trigger.default_branch",
+             "use_cache": "$trigger.use_cache",
+             "refresh_cache": "$trigger.refresh_cache",
+         }},
+        # Agent-node `inputs` replicate the legacy pipeline stage inputs
+        # exactly — the runner re-renders each prompt from these alone.
+        {"id": "ticket_reader", "type": "agent", "agent": "ticket_reader",
+         "edge_mode": "first",
+         "inputs": {"ticket": "$nodes.fetch_ticket.outputs.ticket"},
+         "outputs": ["summary", "acceptance_criteria", "entities",
+                     "requires_human", "requires_human_reason"],
+         "retry": {"max": 2}},
+        {"id": "context_gatherer", "type": "agent", "agent": "context_gatherer",
+         "edge_mode": "first", "needs_workspace": True,
+         "inputs": {
+             "ticket_summary": "$nodes.ticket_reader.outputs",
+             "workspace": "$nodes.setup.outputs.workspace",
+         },
+         "outputs": ["task_type", "relevant_files", "proposed_approach",
+                     "requires_human", "requires_human_reason"],
+         "retry": {"max": 1}},
+        {"id": "implementer", "type": "agent", "agent": "implementer",
+         "edge_mode": "first", "needs_workspace": True,
+         "inputs": {
+             "ticket": "$nodes.fetch_ticket.outputs.ticket",
+             "context": "$nodes.context_gatherer.outputs",
+             # acceptance_criteria live on ticket_reader's outputs, not the
+             # context — the legacy template read the wrong var (latent bug
+             # caught by the parity harness) and is now tolerant + sourced
+             # from here.
+             "acceptance_criteria": "$nodes.ticket_reader.outputs.acceptance_criteria",
+             "workspace": "$nodes.setup.outputs.workspace",
+             "skip_tests": "$trigger.skip_tests",
+             # {} on the first pass; the validator's failure report on
+             # feedback re-entry — the legacy retry.feedback_to contract.
+             "feedback": "$nodes.validator.outputs",
+         }},
+        {"id": "diff_capture", "type": "agent", "runner": "builtin:diff_capture",
+         "edge_mode": "first", "needs_workspace": True,
+         "inputs": {"workspace": "$nodes.setup.outputs.workspace"},
+         "outputs": ["diff", "files_changed"]},
+        {"id": "validator", "type": "agent", "runner": "builtin:validator",
+         "edge_mode": "first", "needs_workspace": True,
+         "inputs": {
+             "diff": "$nodes.diff_capture.outputs.diff",
+             "workspace": "$nodes.setup.outputs.workspace",
+         },
+         "outputs": ["lint_report", "security_report", "test_report", "passed"]},
+        {"id": "mr_author", "type": "agent", "agent": "mr_author",
+         "edge_mode": "first",
+         "inputs": {
+             "ticket": "$nodes.fetch_ticket.outputs.ticket",
+             "diff": "$nodes.diff_capture.outputs.diff",
+             "validation": "$nodes.validator.outputs",
+             "context": "$nodes.context_gatherer.outputs",
+             "skip_tests": "$trigger.skip_tests",
+         },
+         "outputs": ["title", "body", "branch_name", "commit_message",
+                     "labels", "draft", "follow_up_comment"],
+         "retry": {"max": 2}},
+        {"id": "create_branch", "type": "action", "action": "git.create_branch",
+         "edge_mode": "first",
+         "with": {"branch": "$nodes.mr_author.outputs.branch_name"}},
+        {"id": "commit", "type": "action", "action": "git.commit_all",
+         "edge_mode": "first",
+         "with": {"message": "$nodes.mr_author.outputs.commit_message",
+                  "run_id": "$run.id"}},
+        {"id": "push", "type": "action", "action": "gitlab.push_branch",
+         "edge_mode": "first",
+         "with": {"repo_host": "$trigger.repo_host",
+                  "repo_path": "$trigger.repo_path",
+                  "default_branch": "$trigger.default_branch",
+                  "branch": "$nodes.mr_author.outputs.branch_name"}},
+        {"id": "open_mr", "type": "action", "action": "gitlab.create_mr",
+         "edge_mode": "first",
+         "with": {"repo_host": "$trigger.repo_host",
+                  "repo_path": "$trigger.repo_path",
+                  "default_branch": "$trigger.default_branch",
+                  "source_branch": "$nodes.mr_author.outputs.branch_name",
+                  "target_branch": "$trigger.default_branch",
+                  "title": "$nodes.mr_author.outputs.title",
+                  "body": "$nodes.mr_author.outputs.body",
+                  "draft": "$nodes.mr_author.outputs.draft",
+                  "labels": "$nodes.mr_author.outputs.labels"}},
+        {"id": "comment_followup", "type": "action", "action": "gitlab.post_mr_comment",
+         "with": {"repo_host": "$trigger.repo_host",
+                  "repo_path": "$trigger.repo_path",
+                  "mr_id": "$nodes.open_mr.outputs.mr_id",
+                  "body": "$nodes.mr_author.outputs.follow_up_comment"}},
+        {"id": "link_ticket", "type": "action", "action": "jira.link_mr",
+         "with": {"ticket_id": "$trigger.ticket_id",
+                  "mr_url": "$nodes.open_mr.outputs.mr_url",
+                  "draft": "$nodes.mr_author.outputs.draft"}},
+        {"id": "teardown", "type": "action", "action": "workspace.teardown",
+         "with": {}},
+        {"id": "needs_human", "type": "action", "action": "escalate.post_needs_human",
+         "with": {"ticket_id": "$trigger.ticket_id",
+                  "run_id": "$run.id",
+                  "reason": "automated ticket_to_mr run could not complete; "
+                            "see the workflow run log for the failing node"}},
+    ],
+    "edges": [
+        {"from": "fetch_ticket", "to": "needs_human",
+         "if": "$nodes.fetch_ticket.status != 'ok'"},
+        {"from": "fetch_ticket", "to": "setup"},
+        {"from": "setup", "to": "needs_human", "if": "$nodes.setup.status != 'ok'"},
+        {"from": "setup", "to": "ticket_reader"},
+        {"from": "ticket_reader", "to": "needs_human",
+         "if": ("$nodes.ticket_reader.status != 'ok' or "
+                "$nodes.ticket_reader.outputs.requires_human | default(false)")},
+        {"from": "ticket_reader", "to": "context_gatherer"},
+        {"from": "context_gatherer", "to": "needs_human",
+         "if": ("$nodes.context_gatherer.status != 'ok' or "
+                "$nodes.context_gatherer.outputs.requires_human | default(false)")},
+        {"from": "context_gatherer", "to": "implementer"},
+        {"from": "implementer", "to": "needs_human",
+         "if": "$nodes.implementer.status != 'ok'"},
+        {"from": "implementer", "to": "diff_capture"},
+        {"from": "diff_capture", "to": "needs_human",
+         "if": "$nodes.diff_capture.status != 'ok'"},
+        # --skip-tests bypasses the validator, matching the legacy skip_if.
+        {"from": "diff_capture", "to": "mr_author", "if": "$trigger.skip_tests"},
+        {"from": "diff_capture", "to": "validator"},
+        # THE feedback loop, finally a real edge (legacy retry.feedback_to
+        # was schema-only). Bounded by max_fires, then falls through.
+        {"from": "validator", "to": "implementer", "max_fires": 2,
+         "if": "$nodes.validator.status == 'failed'"},
+        {"from": "validator", "to": "needs_human",
+         "if": "$nodes.validator.status != 'ok'"},
+        {"from": "validator", "to": "mr_author"},
+        {"from": "mr_author", "to": "needs_human",
+         "if": "$nodes.mr_author.status != 'ok'"},
+        {"from": "mr_author", "to": "create_branch"},
+        {"from": "create_branch", "to": "needs_human",
+         "if": "$nodes.create_branch.status != 'ok'"},
+        {"from": "create_branch", "to": "commit"},
+        {"from": "commit", "to": "needs_human", "if": "$nodes.commit.status != 'ok'"},
+        {"from": "commit", "to": "push"},
+        {"from": "push", "to": "needs_human", "if": "$nodes.push.status != 'ok'"},
+        {"from": "push", "to": "open_mr"},
+        {"from": "open_mr", "to": "needs_human", "if": "$nodes.open_mr.status != 'ok'"},
+        {"from": "open_mr", "to": "comment_followup",
+         "if": "$nodes.mr_author.outputs.follow_up_comment | default('')"},
+        {"from": "open_mr", "to": "link_ticket"},
+        {"from": "comment_followup", "to": "link_ticket"},
+        {"from": "link_ticket", "to": "teardown"},
+        {"from": "teardown", "to": "done"},
+        # Engine finally-teardown destroys any live workspace on terminal.
+        {"from": "needs_human", "to": "escalated"},
+    ],
+    "limits": {"max_node_executions": 40, "max_duration": "2h", "max_llm_calls": 25},
+}
+
+
 BUILTIN_WORKFLOWS: dict[str, dict[str, Any]] = {
     "ci_babysitter": _CI_BABYSITTER,
+    "ticket_to_mr": _TICKET_TO_MR,
 }
 
 __all__ = ["BUILTIN_WORKFLOWS"]

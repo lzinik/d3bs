@@ -167,6 +167,20 @@ async def jira_post_comment(ctx: ActionContext, args: dict[str, Any]) -> dict[st
     return {"posted": True}
 
 
+async def jira_link_mr(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+    """Legacy _finalize_mr's ticket link-back, text preserved verbatim."""
+    ticket_id, mr_url = args.get("ticket_id"), args.get("mr_url")
+    if not ticket_id or not mr_url:
+        raise ActionError("ticket_id and mr_url are required")
+    draft = bool(args.get("draft", False))
+    body = (
+        f"d3bs opened MR: {mr_url}\n\n"
+        f"{'(draft — tests did not pass)' if draft else ''}"
+    ).strip()
+    await ctx.provider("jira").post_comment(str(ticket_id), body)
+    return {"posted": True}
+
+
 # ---------------------------------------------------------------------------
 #  gitlab.*  (explicit-provider actions used by ticket_to_mr)
 # ---------------------------------------------------------------------------
@@ -312,6 +326,8 @@ def register_builtin_actions(registry: ActionRegistry) -> None:
         description="fetch a ticket as JSON")
     reg("jira.post_comment", jira_post_comment, idempotent=False,
         description="post a ticket comment")
+    reg("jira.link_mr", jira_link_mr, idempotent=False,
+        description="post the opened-MR link-back comment on the ticket")
     reg("gitlab.push_branch", gitlab_push_branch, idempotent=True,
         description="host-side git push (PAT never enters the sandbox)")
     reg("gitlab.create_mr", gitlab_create_mr, idempotent=False,
