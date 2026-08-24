@@ -3,9 +3,14 @@
 > **Audience:** engineers joining the project who have never read the code.
 > **Goal:** after 15 minutes of reading this, you can open any file in
 > `src/d3bs/` and know why it exists.
-> **Direction:** this doc describes the *current* (v0.1) engine. Where the
-> project is heading — graph workflow platform, vendor-neutral drivers,
-> export — lives in [`docs/platform-roadmap.md`](docs/platform-roadmap.md).
+> **Direction:** this doc describes the *legacy* (v0.1) pipeline engine.
+> Where the project is heading — graph workflow platform, vendor-neutral
+> drivers, export — lives in [`docs/platform-roadmap.md`](docs/platform-roadmap.md).
+> Phase 1 of that roadmap has landed: the graph engine in
+> `src/d3bs/core/workflow/` (see its module docstrings) now runs
+> `ticket_to_mr` and `ci_babysitter` as workflow documents via
+> `d3bs workflow`; the pipeline documented here remains the `d3bs solve`
+> path until parity soaks longer.
 
 ---
 
