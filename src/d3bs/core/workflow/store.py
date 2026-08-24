@@ -264,9 +264,12 @@ class WorkflowStore:
         workflow_name: str,
         doc_json: str,
         trigger: dict[str, Any],
+        created_at: datetime | None = None,
     ) -> None:
         def _do() -> None:
-            now = _now()
+            # The engine passes its (injectable) clock's time so semantic
+            # timestamps (max_duration deadlines) share one time source.
+            now = created_at.isoformat() if created_at else _now()
             self._ensure_conn().execute(
                 "INSERT INTO workflow_runs "
                 "(run_id, workflow_name, doc_json, trigger_json, status,"
@@ -295,10 +298,13 @@ class WorkflowStore:
         reason: str | None = None,
     ) -> None:
         def _do() -> None:
+            # Invariant: wake_at is only meaningful while parked.
             self._ensure_conn().execute(
                 "UPDATE workflow_runs SET status = ?, status_reason = ?,"
-                " updated_at = ? WHERE run_id = ?",
-                (status, reason, _now(), run_id),
+                " updated_at = ?,"
+                " wake_at = CASE WHEN ? = 'parked' THEN wake_at ELSE NULL END"
+                " WHERE run_id = ?",
+                (status, reason, _now(), status, run_id),
             )
 
         await self._run_locked(_do)
