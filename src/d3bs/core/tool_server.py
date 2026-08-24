@@ -35,12 +35,14 @@ from pydantic import BaseModel, ValidationError
 
 from .sandbox import Sandbox
 from .tools import (
+    CI_DIAGNOSIS_TOOL_NAME,
     COMMENT_DECISION_TOOL_NAME,
     CONTEXT_TOOL_NAME,
     ESCALATION_TOOL_NAME,
     MR_METADATA_TOOL_NAME,
     RUN_TESTS_TOOL_NAME,
     TICKET_ANALYSIS_TOOL_NAME,
+    CIDiagnosisArgs,
     CommentDecisionArgs,
     ContextArgs,
     EscalationArgs,
@@ -319,6 +321,30 @@ def _is_allowed_test_command(cmd: str) -> bool:
     )
 
 
+def _make_ci_diagnosis_tool(capture: ToolCallCapture):
+    @tool(
+        "record_ci_diagnosis",
+        (
+            "Record the CI-failure diagnosis. Call exactly once and stop. "
+            "`summary` is posted verbatim as the MR/PR comment."
+        ),
+        {
+            "summary": str,
+            "likely_cause": str,
+            "suggested_commands": list,
+            "confidence": str,
+        },
+    )
+    async def impl(args: dict[str, Any]) -> dict[str, Any]:
+        result = _validate(CIDiagnosisArgs, args)
+        if isinstance(result, dict):
+            return result
+        capture.record("record_ci_diagnosis", result)
+        return _ok("Diagnosis recorded.")
+
+    return impl
+
+
 def _make_run_tests_tool(
     sandbox: Sandbox | None,
     *,
@@ -442,6 +468,7 @@ _TOOL_FACTORIES: dict[str, Callable[..., Any]] = {
     COMMENT_DECISION_TOOL_NAME: lambda cap, _sb: _make_comment_decision_tool(cap),
     ESCALATION_TOOL_NAME: lambda cap, _sb: _make_escalation_tool(cap),
     RUN_TESTS_TOOL_NAME: lambda _cap, sb: _make_run_tests_tool(sb),
+    CI_DIAGNOSIS_TOOL_NAME: lambda cap, _sb: _make_ci_diagnosis_tool(cap),
 }
 
 # Sanity check at import time: constants and factories must agree.
@@ -452,6 +479,7 @@ for _expected_suffix, _name in (
     ("record_comment_decision", COMMENT_DECISION_TOOL_NAME),
     ("record_escalation_decision", ESCALATION_TOOL_NAME),
     ("run_tests", RUN_TESTS_TOOL_NAME),
+    ("record_ci_diagnosis", CI_DIAGNOSIS_TOOL_NAME),
 ):
     assert _name.endswith(_expected_suffix), (
         f"Tool name constant {_name!r} does not end with expected suffix "

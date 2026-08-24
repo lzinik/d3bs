@@ -33,6 +33,7 @@ MR_METADATA_TOOL_NAME = _PREFIX + "record_mr_metadata"
 COMMENT_DECISION_TOOL_NAME = _PREFIX + "record_comment_decision"
 ESCALATION_TOOL_NAME = _PREFIX + "record_escalation_decision"
 RUN_TESTS_TOOL_NAME = _PREFIX + "run_tests"
+CI_DIAGNOSIS_TOOL_NAME = _PREFIX + "record_ci_diagnosis"
 
 
 # ----------------------------------------------------------------------------
@@ -339,6 +340,20 @@ class EscalationArgs(BaseModel):
     severity: EscalationSeverity = Field(default="medium")
 
 
+class CIDiagnosisArgs(BaseModel):
+    """Structured output of the `ci_failure_analyst` watcher agent.
+
+    `summary` is what lands verbatim as the MR/PR comment — it must stand
+    alone (a reviewer sees only this). The other fields are structured
+    context for the workflow run record.
+    """
+
+    summary: str = Field(min_length=30, description="Human-facing diagnosis comment")
+    likely_cause: str = ""
+    suggested_commands: list[str] = Field(default_factory=list)
+    confidence: Literal["low", "medium", "high"] = "medium"
+
+
 class RunTestsArgs(BaseModel):
     """Arguments to `run_tests`."""
 
@@ -359,6 +374,7 @@ __all__ = [
     "COMMENT_DECISION_TOOL_NAME",
     "ESCALATION_TOOL_NAME",
     "RUN_TESTS_TOOL_NAME",
+    "CI_DIAGNOSIS_TOOL_NAME",
     "TicketAnalysisArgs",
     "ContextArgs",
     "MRMetadataArgs",

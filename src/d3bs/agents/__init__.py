@@ -26,6 +26,7 @@ from importlib.resources import files
 from typing import Any
 
 from ..core.tools import (
+    CI_DIAGNOSIS_TOOL_NAME,
     COMMENT_DECISION_TOOL_NAME,
     CONTEXT_TOOL_NAME,
     ESCALATION_TOOL_NAME,
@@ -58,6 +59,23 @@ def _prompt(name: str) -> str:
 # Each entry is the dict-shaped equivalent of an agent YAML file.
 # The `load_agent()` function overlays any user YAML on top of this dict.
 BUILTIN_AGENTS: dict[str, dict[str, Any]] = {
+    # ------------------------------------------------------------ ci analyst
+    # ci_failure_analyst — watcher-workflow diagnostician. Reads the
+    # aggregate check payload (statuses only in v0 — no log access yet) and
+    # writes a reviewer-facing diagnosis via one recorder. No file/shell
+    # tools: it must work with zero workspace, because watcher workflows
+    # park across restarts and never hold a sandbox.
+    "ci_failure_analyst": {
+        "name": "ci_failure_analyst",
+        "description": "Diagnose a failing MR/PR pipeline and draft the comment.",
+        "model": None,  # inherit project default
+        "prompt": _prompt("ci_failure_analyst"),
+        "tools": [CI_DIAGNOSIS_TOOL_NAME],
+        "max_iterations": 8,
+        "timeout_seconds": 180,
+        "parameters": ["repo_path", "mr_id", "check"],
+        "hooks": {},
+    },
     # --------------------------------------------------------------- reader
     # ticket_reader — pure read-only analysis stage. No file access, no
     # shell access, no hooks required. Tool whitelist is a single recorder
