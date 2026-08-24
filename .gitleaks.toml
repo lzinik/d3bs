@@ -1,0 +1,19 @@
+# Gitleaks configuration — picked up automatically by gitleaks and
+# gitleaks-action when present at the repo root.
+#
+# The only allowlisted path is the secret-scrubber test suite: it contains
+# SYNTHETIC tokens (fake GitLab PATs, a dummy OpenSSH key block) that
+# deliberately match real secret formats because they exercise
+# `core/secret_scrubber.SecretRedactor`. Nothing in that file is a live
+# credential. Full-history scans (schedule/dispatch) flag them; PR scans
+# don't reach the old commits, which is why weekly runs failed while PR
+# runs stayed green.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic secrets used as fixtures by the secret-scrubber tests"
+paths = [
+  '''tests/unit/test_round3_high\.py''',
+]

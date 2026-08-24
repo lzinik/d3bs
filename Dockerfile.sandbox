@@ -63,7 +63,7 @@ RUN apt-get update -qq \
 # ---------- Node.js toolchain (LTS) + common test runners
 # We install npm packages globally so `npm test` / `eslint` / `jest` resolve
 # without a per-run network fetch. Matches what most teams expect locally.
-ARG NODE_MAJOR=20
+ARG NODE_MAJOR=24
 # DL4006: pipefail so the curl|gpg pipeline fails loudly if curl 404s the
 # nodesource key (otherwise apt-get later in this RUN would fail with a
 # confusing signature error instead of pointing at the real cause).
