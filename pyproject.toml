@@ -1,6 +1,6 @@
 [project]
 name = "d3bs"
-version = "0.0.1"
+version = "0.1.0"
 description = "Multi-agent developer workflow automation (ticket → MR, YAML-configured agents)"
 requires-python = ">=3.12"
 dependencies = [

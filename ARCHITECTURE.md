@@ -3,6 +3,9 @@
 > **Audience:** engineers joining the project who have never read the code.
 > **Goal:** after 15 minutes of reading this, you can open any file in
 > `src/d3bs/` and know why it exists.
+> **Direction:** this doc describes the *current* (v0.1) engine. Where the
+> project is heading — graph workflow platform, vendor-neutral drivers,
+> export — lives in [`docs/platform-roadmap.md`](docs/platform-roadmap.md).
 
 ---
 
@@ -802,15 +805,15 @@ reference it in a pipeline with `runner: builtin:security_scanner`.
 
 ## 11. What's planned, not shipped
 
-See `/home/dev/.claude/plans/twinkly-growing-sifakis.md` for the full
-plan document. Summary of what is **approved but not implemented** at
-the time of this document:
+> **Status reconcile (2026-08-24):** most of what this section once listed
+> as planned has shipped — all three cache tiers, daemon mode, structured
+> logging, and the `scrub_secrets` hook (see `CHANGELOG.md` 0.1.0). The
+> entries below are updated to reflect reality; only the warm container
+> pool and the "other deferred items" remain open.
 
 ### Caching — three tiers
 
-Two of three tiers have shipped. See the full plan at
-`/home/dev/.claude/plans/twinkly-growing-sifakis.md` and
-§12 below for the live design.
+All three tiers have shipped. See §12 below for the live design.
 
 1. **Warm-clone cache** (`~/.cache/d3bs/clones/<host>/<ns>/<name>/`) —
    **shipped (M4)**. Copy-on-read from a cached clone kept fresh via
@@ -825,7 +828,7 @@ Two of three tiers have shipped. See the full plan at
    test/lint commands, top-level layout) persisted per-repo, keyed on
    SHA-256s of the top-level manifest files. See §12.
 3. **Per-ticket context cache** (`~/.cache/d3bs/contexts/<host>/<ns>/<name>/<ticket>.json`) —
-   **planned (M6)**. Cache the whole `ContextArgs` dump per (repo,
+   **shipped (M6)**. Cache the whole `ContextArgs` dump per (repo,
    ticket), keyed on `ticket.updated_at` + SHAs of the
    `relevant_files`. Skips the entire `context_gatherer` stage on a
    hit.
@@ -839,8 +842,9 @@ Tiers 1+2 are opt-outable via `--no-cache` on `d3bs solve` today
 Long-running `d3bs daemon start` that accepts webhooks from Jira and
 GitLab, queues events, and runs pipelines on a worker pool. Includes
 session resume (SQLite session store), idempotency tracking, and
-branch reconciliation. **Status:** planned; today only the CLI one-shot
-path works.
+branch reconciliation. **Status:** SHIPPED (2026-04-27) — see
+`src/d3bs/daemon.py`, `core/webhooks/`, `core/worker.py`, and
+[`docs/deployment.md`](docs/deployment.md) for running it in production.
 
 ### Phase 4 — warm container pool
 
@@ -860,7 +864,7 @@ idle containers per repo and claim one on task start. Fixes the
 
 ---
 
-## 12. Caching (Tier 2 shipped, Tiers 1 & 3 planned)
+## 12. Caching (all three tiers shipped)
 
 ### Motivation
 
@@ -1033,7 +1037,7 @@ through to the cold-clone path (`await gitlab.clone(...)`). The
 solve completes, just slower. Regression-locked by
 `test_orchestrator.py::test_cache_failure_falls_back_to_cold_clone`.
 
-### Tier 3 — per-ticket context (PLANNED — M6)
+### Tier 3 — per-ticket context (SHIPPED — M6)
 
 `<cache_root>/contexts/<host>/<namespace>/<name>/<ticket_id>.json`.
 Shape: the full `ContextArgs` dump + invalidation keys
@@ -1043,12 +1047,13 @@ hit, the orchestrator synthesises a `StageResult` for the
 the implementer still receives the full context via the normal
 `$stages.context_gatherer.outputs` ref.
 
-### CLI knobs (planned)
+### CLI knobs (shipped)
 
-`--no-cache`, `--refresh-cache`, and `--cache-root <path>` will be
-added to `solve`, `agent run`, and `run <preset>` in M4. Today the
-profile cache honours `DevflowConfig.sandbox.cache_root` via config
-YAML.
+`--no-cache` and `--refresh-cache` are wired on `d3bs solve`;
+`--cache-root` on the `cache` subcommands (also honoured via
+`D3BS_CACHE_ROOT` / `DevflowConfig.sandbox.cache_root`). Extending
+`--no-cache` to `run <preset>` and `comments` remains a small
+follow-up.
 
 ---
 
