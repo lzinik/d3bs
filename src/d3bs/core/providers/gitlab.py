@@ -436,7 +436,12 @@ class GitLabClient(RepoProvider):
         # entirely (GitLab defaults to no labels).
         if labels:
             seen: set[str] = set()
-            clean = [name for name in labels if not (name in seen or seen.add(name))]
+            clean: list[str] = []
+            for name in labels:
+                if name in seen:
+                    continue
+                seen.add(name)
+                clean.append(name)
             payload["labels"] = ",".join(clean)
         resp = await request_with_retry(
             lambda: client.post(path, json=payload),
@@ -486,8 +491,12 @@ class GitLabClient(RepoProvider):
             # current iteration's value, not the loop-variable's binding.
             # Without this, B023 fires and a future refactor that defers the
             # lambda's evaluation would silently fetch the wrong page.
+            # Annotate the default arg explicitly so mypy can infer the
+            # lambda's return type (httpx.Response) without ambiguity.
+            def _send(c: str = current) -> Any:
+                return client.get(c)
             resp = await request_with_retry(
-                lambda c=current: client.get(c),
+                _send,
                 label=f"gitlab discussions {mr_id}",
             )
             resp.raise_for_status()
@@ -556,6 +565,130 @@ class GitLabClient(RepoProvider):
             label=f"gitlab mr_comment {mr_id}",
         )
         resp.raise_for_status()
+
+    # ------------------------------------------------------------------
+    # MR followup endpoints (consumed by d3bs.core.followup tasks)
+    # ------------------------------------------------------------------
+    #
+    # The followup subsystem (CIWatcher / RebaseWatcher / MergeReadiness)
+    # polls these methods on intervals to babysit open MRs through to
+    # merge / close. The methods are deliberately tight in scope — each
+    # returns only the fields the corresponding watcher needs.
+
+    async def latest_pipeline_status(
+        self,
+        repo: RepoRef,
+        *,
+        mr_id: str,
+    ) -> str | None:
+        """Return the latest pipeline status for the MR, or None if absent.
+
+        Possible return values: ``"success"``, ``"failed"``, ``"running"``,
+        ``"pending"``, ``"created"``, ``"canceled"``, ``"skipped"``,
+        ``"manual"``, ``"preparing"``, ``"waiting_for_resource"``.
+
+        Returns ``None`` when the MR has no pipeline yet (common right
+        after MR creation, before push triggers the first build).
+        """
+        client = self._get_client()
+        path = (
+            f"/api/v4/projects/{_project_path(repo)}/merge_requests/"
+            f"{mr_id}/pipelines"
+        )
+
+        def _get() -> Any:
+            return client.get(path, params={"per_page": 1})
+
+        resp = await request_with_retry(_get, label=f"gitlab mr_pipelines {mr_id}")
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, list) or not data:
+            return None
+        latest = data[0]
+        return latest.get("status") if isinstance(latest, dict) else None
+
+    async def commits_behind_target(
+        self,
+        repo: RepoRef,
+        *,
+        mr_id: str,
+    ) -> int:
+        """Return the count of commits the MR's target branch has that the
+        source branch doesn't (i.e. how far the source has drifted behind).
+
+        Implemented via the GitLab compare endpoint, comparing
+        ``source_branch...target_branch`` and counting the returned commits
+        (these are commits in target NOT in source).
+        """
+        client = self._get_client()
+        # Fetch the MR to learn source/target branch names.
+        mr_path = (
+            f"/api/v4/projects/{_project_path(repo)}/merge_requests/{mr_id}"
+        )
+
+        def _get_mr() -> Any:
+            return client.get(mr_path)
+
+        mr_resp = await request_with_retry(_get_mr, label=f"gitlab mr {mr_id}")
+        mr_resp.raise_for_status()
+        mr = mr_resp.json()
+        source = mr.get("source_branch")
+        target = mr.get("target_branch", "main")
+        if not source:
+            return 0
+
+        compare_path = f"/api/v4/projects/{_project_path(repo)}/repository/compare"
+
+        def _get_compare() -> Any:
+            return client.get(
+                compare_path, params={"from": source, "to": target}
+            )
+
+        cmp_resp = await request_with_retry(
+            _get_compare, label=f"gitlab compare {source}...{target}"
+        )
+        cmp_resp.raise_for_status()
+        compare = cmp_resp.json()
+        commits = compare.get("commits") or []
+        return len(commits)
+
+    async def fetch_mr_state(
+        self,
+        repo: RepoRef,
+        *,
+        mr_id: str,
+    ) -> dict[str, Any]:
+        """Return a small dict summarising the MR's mergeability state.
+
+        Keys returned:
+
+          - ``state``: "opened" | "merged" | "closed" | "locked"
+          - ``has_conflicts``: bool
+          - ``merge_status``: "can_be_merged" | "cannot_be_merged" |
+            "checking" | "unchecked"
+          - ``approved``: bool (only meaningful on GitLab Premium+)
+
+        The followup MergeReadiness task uses this to decide between
+        terminate / noop / auto-merge.
+        """
+        client = self._get_client()
+        path = (
+            f"/api/v4/projects/{_project_path(repo)}/merge_requests/{mr_id}"
+        )
+
+        def _get() -> Any:
+            return client.get(path)
+
+        resp = await request_with_retry(_get, label=f"gitlab mr_state {mr_id}")
+        resp.raise_for_status()
+        data = resp.json()
+        return {
+            "state": data.get("state", "opened"),
+            "has_conflicts": bool(data.get("has_conflicts", False)),
+            "merge_status": data.get("detailed_merge_status")
+            or data.get("merge_status"),
+            "approved": bool(data.get("approved", False)),
+        }
 
 
 def _mr_from_json(data: dict[str, Any]) -> MR:

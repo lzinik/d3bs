@@ -1,0 +1,23 @@
+{
+  "branch_name": "d3bs/tier1-1-fix-typo-readme",
+  "commit_message": "docs: fix typo in README installation heading",
+  "error": null,
+  "files_modified": [
+    "README.md"
+  ],
+  "fixture": "tier1_typo",
+  "mr_url": "https://gitlab.example.com/team/foo/app/-/merge_requests/1",
+  "stages_run": [
+    "ticket_reader",
+    "context_gatherer",
+    "implementer",
+    "diff_capture",
+    "mr_author"
+  ],
+  "stages_skipped": [
+    "validator"
+  ],
+  "status": "merged-ready",
+  "total_token_input": 3100,
+  "total_token_output": 600
+}

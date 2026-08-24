@@ -677,6 +677,7 @@ def agent_run(
     # --repo is fine. If given, parse; if not, try auto-detect but
     # tolerate failure silently — agent_runner decides whether the repo
     # is actually required for this agent.
+    repo_ref: RepoRef | None
     if repo:
         repo_ref = _parse_repo(repo)
     else:
@@ -918,6 +919,7 @@ def run_preset(
     # Same rule as `agent run`: explicit --repo wins, otherwise attempt
     # auto-detect but silently accept None (not every preset needs a repo
     # — `analyze` is ticket-only).
+    repo_ref: RepoRef | None
     if repo:
         repo_ref = _parse_repo(repo)
     else:
@@ -1298,21 +1300,20 @@ def init(
                 # Defer to the existing auth_login command. Calling the
                 # decorated function directly works even though Typer wraps
                 # it — Typer uses the underlying function as the body.
-                from .cli import login as _login  # type: ignore[no-redef]
+                from .cli import login as _login
 
                 _login(  # noqa: F841 — invoking for side effect
                     jira_only=False,
                     gitlab_only=False,
                     anthropic_only=False,
                     jira_url=None,
+                    jira_email=None,
+                    jira_auth=None,
                     jira_token=None,
                     gitlab_url=None,
                     gitlab_token=None,
                     anthropic_key=None,
-                    skip_verify=False,
-                    force=False,
-                    verbose=False,
-                    log_format="text",
+                    show_input=False,
                 )
             except Exception as e:  # noqa: BLE001
                 typer.secho(

@@ -18,8 +18,13 @@ on:
 
 permissions:
   contents: read
-  # CodeQL needs this to upload SARIF results.
+  # CodeQL + trivy need this to upload SARIF results.
   security-events: write
+  # gitleaks-action lists PR commits via the GitHub API.
+  pull-requests: read
+  # CodeQL telemetry calls /actions/runs/<id>; without this it warns
+  # but doesn't fail. Including it for cleanliness.
+  actions: read
 
 jobs:
   pip-audit:
@@ -42,12 +47,25 @@ jobs:
         # Build the wheel + dev deps into a venv so we audit the EXACT
         # closure d3bs runs with, not whatever ambient env happens to be
         # on the runner.
+        #
+        # We run pip-audit in two passes:
+        #   1. Against pyproject.toml directly (`-r pyproject.toml`-style
+        #      via the venv's freeze, but FILTERED to drop the editable
+        #      `-e` line for d3bs itself — which would otherwise make
+        #      pip-audit re-resolve the project via `git clone https://...`
+        #      against this private repo, and fail without auth).
+        #   2. We also run against the venv directly via `-S` (system
+        #      deps mode) which doesn't re-resolve.
         run: |
           python -m venv .audit-venv
           .audit-venv/bin/pip install -e ".[dev]"
           .audit-venv/bin/pip install fastapi httpx
-          pip-audit --strict --progress-spinner off \
-            -r <(.audit-venv/bin/pip freeze)
+          # Drop the editable d3bs line — pip-audit shouldn't re-resolve
+          # the project from a private git URL.
+          .audit-venv/bin/pip freeze \
+            | grep -v -e '^-e ' -e '^d3bs ' -e '^d3bs==' \
+            > /tmp/audit-reqs.txt
+          pip-audit --strict --progress-spinner off -r /tmp/audit-reqs.txt
 
   trivy-sandbox-image:
     name: trivy (sandbox image vulnerabilities)
@@ -64,21 +82,29 @@ jobs:
           load: true
 
       - name: Run Trivy scan
-        uses: aquasecurity/trivy-action@0.28.0
+        # Pin to a real, released tag. Releases use the `v` prefix
+        # (`v0.36.0`, not `0.36.0`); the bare form is unpublished.
+        # Dependabot covers routine refresh.
+        #
+        # SARIF upload would land in the GitHub "Security" tab, but that
+        # feature is part of GitHub Advanced Security — paid on private
+        # repos. We use `format: table` so findings show up in the
+        # workflow log instead, and `exit-code: 1` still fails CI on
+        # actionable HIGH/CRITICAL findings. When GHAS is enabled on
+        # this repo, swap back to `format: sarif` + the SARIF upload step.
+        #
+        # `ignore-unfixed: true` is the standard ergonomic — a CVE
+        # without a published fix isn't actionable from our side
+        # (Debian bookworm-slim accumulates these faster than the
+        # security team backports). Trivy starts flagging them again
+        # once a fix lands, so we still catch them on the next rebuild.
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: d3bs-sandbox:trivy
-          format: sarif
-          output: trivy-results.sarif
-          # Fail the workflow only on HIGH/CRITICAL findings — MEDIUMs
-          # would be too noisy for weekly cadence.
+          format: table
           severity: HIGH,CRITICAL
+          ignore-unfixed: true
           exit-code: "1"
-
-      - name: Upload SARIF
-        if: always()
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: trivy-results.sarif
 
   gitleaks:
     name: gitleaks (committed secrets)
@@ -92,23 +118,38 @@ jobs:
 
       - uses: gitleaks/gitleaks-action@v2
         env:
+          # gitleaks-action v2+ requires GITHUB_TOKEN to scan PR diffs
+          # (it queries the PR's commit list via the GitHub API). The
+          # automatically-injected token has read access to the repo;
+          # that's enough.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # gitleaks opensource-action license. Free for public repos; for
           # private repos you'd add a GITLEAKS_LICENSE secret.
           GITLEAKS_NOTIFY_USER_LIST: ""
 
-  codeql:
-    name: CodeQL (Python static analysis)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: github/codeql-action/init@v3
-        with:
-          languages: python
-          # Default queries plus security-and-quality (broader than the
-          # default suite — catches more, with a bit more noise).
-          queries: security-and-quality
-
-      - uses: github/codeql-action/analyze@v3
-        with:
-          category: /language:python
+  # ---------------------------------------------------------------------------
+  # CodeQL: requires GitHub Advanced Security (free on public repos, paid
+  # on private). The init+analyze actions auto-upload to the Security tab
+  # and hard-fail when Code Scanning isn't enabled — no offline mode.
+  #
+  # Disabled for now since this repo is private without GHAS. To re-enable:
+  #   1. Repo Settings → Security → Code security and analysis →
+  #      Enable "Code scanning" (requires GHAS subscription on private repos)
+  #   2. Uncomment the job below.
+  # ---------------------------------------------------------------------------
+  # codeql:
+  #   name: CodeQL (Python static analysis)
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #
+  #     - uses: github/codeql-action/init@v3
+  #       with:
+  #         languages: python
+  #         # Default queries plus security-and-quality (broader than the
+  #         # default suite — catches more, with a bit more noise).
+  #         queries: security-and-quality
+  #
+  #     - uses: github/codeql-action/analyze@v3
+  #       with:
+  #         category: /language:python

@@ -240,7 +240,10 @@ Every stage emits `stage.complete` with `token_input`, `token_output`,
 `token_cache_read`, `token_cache_write`. Multiply by published rates:
 
 ```python
-# Sonnet 4.5 (April 2026 pricing — verify before quoting)
+# Sonnet 4.5 (per-MTok USD; verify against the current Anthropic
+# pricing page before quoting these in finance/customer-facing material —
+# Anthropic's published rates evolve, especially around new model
+# releases). TODO(maintainer): refresh on each Sonnet revision.
 INPUT_PER_MTOK         = 3.00
 OUTPUT_PER_MTOK        = 15.00
 CACHE_READ_PER_MTOK    = 0.30      # 90% off input

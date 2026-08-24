@@ -1,0 +1,8 @@
+{
+  "id": "TIER1-1",
+  "title": "Fix typo in README.md",
+  "body": "The README has a small typo. Under the section heading currently spelled 'Instalation' the word should be 'Installation' (double 'l'). Please fix it. No code changes are needed.",
+  "labels": ["docs", "good-first-issue"],
+  "status": "Open",
+  "url": "https://jira.example.com/TIER1-1"
+}

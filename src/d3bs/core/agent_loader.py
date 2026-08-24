@@ -382,12 +382,13 @@ def load_agent(
     elif "prompt" in override:
         template_text = override["prompt"]
     else:
-        template_text = base.get("prompt")
-        if template_text is None:
+        base_prompt = base.get("prompt")
+        if base_prompt is None:
             raise ConfigError(
                 f"Agent {name!r} has no prompt after overlay — this is a bug "
                 "in the built-in defaults."
             )
+        template_text = base_prompt
 
     merged = _overlay(base, override)
     merged.pop("prompt_file", None)  # only `prompt` lives in the final AgentSpec

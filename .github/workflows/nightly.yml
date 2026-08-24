@@ -83,3 +83,31 @@ jobs:
             .coverage
             coverage.xml
           retention-days: 14
+
+  soak-tier1:
+    name: soak Tier 1 (mock providers)
+    runs-on: ubuntu-latest
+    # Tier 1 fixture-based soak: drives the full `solve_ticket` orchestrator
+    # against a tarred-up sample repo with mock Jira/GitLab and a
+    # FakeStageRunner that bypasses the LLM SDK. Cheap, deterministic,
+    # purely a regression signal on pipeline plumbing.
+    #
+    # Not wired into the PR-CI `ci-success` aggregate yet — soak is nightly
+    # only until Tier 2 lands. Promote later by adding it to ci.yml's
+    # required-checks list.
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package and dev deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run Tier-1 soak fixtures
+        run: pytest tests/soak/ -q --tb=short

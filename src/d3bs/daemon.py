@@ -84,8 +84,10 @@ async def run_daemon(
     )
     server = uvicorn.Server(uv_config)
 
-    # Suppress uvicorn's own signal handling — we manage shutdown ourselves
-    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+    # Suppress uvicorn's own signal handling — we manage shutdown ourselves.
+    # install_signal_handlers exists at runtime on uvicorn.Server but is
+    # missing from uvicorn's stubs in some versions.
+    server.install_signal_handlers = lambda: None  # type: ignore[attr-defined]
 
     loop = asyncio.get_running_loop()
     shutdown_event = asyncio.Event()
