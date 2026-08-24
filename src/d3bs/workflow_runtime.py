@@ -1,0 +1,191 @@
+"""Workflow engine wiring — the ONLY module that marries the SDK-free
+engine core to the Claude-SDK stage runner and the concrete providers.
+
+``core/workflow/`` must stay vendor-clean; everything that touches
+``claude_agent_sdk`` (via ``DefaultStageRunner``) enters here, injected.
+CLI commands call :func:`build_runtime`; tests inject their own pieces.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .core.agent_loader import AgentSpec, load_agent
+from .core.config import (
+    AuthConfig,
+    ConfigError,
+    DevflowConfig,
+    ProviderConfig,
+    resolve_config,
+)
+from .core.pipeline import StageRunner, make_runner_dispatcher
+from .core.runners.diff_capture import make_diff_capture_runner
+from .core.runners.validator import make_validator_runner
+from .core.sandbox import Sandbox
+from .core.workflow.actions import ActionRegistry
+from .core.workflow.builtin_actions import register_builtin_actions
+from .core.workflow.engine import Clock, WorkflowEngine
+from .core.workflow.store import WorkflowStore, default_db_path
+
+
+def resolve_config_lenient(*, config_path: Path | None = None) -> DevflowConfig:
+    """Config resolution for `d3bs workflow` commands.
+
+    Watcher workflows may legitimately run with only a GitHub token — no
+    Jira, no GitLab (`solve`'s strict resolution stays untouched). Try
+    the normal cascade first; on failure, build a config from whichever
+    provider env vars exist. An action needing a missing provider fails
+    at bind time with a clear message.
+    """
+    try:
+        return resolve_config(config_path=config_path)
+    except ConfigError:
+        env = dict(os.environ)
+        providers: dict[str, ProviderConfig] = {}
+        if env.get("JIRA_URL") and env.get("JIRA_TOKEN"):
+            email = env.get("JIRA_EMAIL")
+            auth = (
+                AuthConfig(type="basic", username=email, password=env["JIRA_TOKEN"])
+                if email
+                else AuthConfig(type="bearer", token=env["JIRA_TOKEN"])
+            )
+            providers["jira"] = ProviderConfig(url=env["JIRA_URL"], auth=auth)
+        if env.get("GITLAB_URL") and env.get("GITLAB_TOKEN"):
+            providers["gitlab"] = ProviderConfig(
+                url=env["GITLAB_URL"],
+                auth=AuthConfig(type="token", token=env["GITLAB_TOKEN"]),
+            )
+        if env.get("GITHUB_TOKEN"):
+            providers["github"] = ProviderConfig(
+                url=env.get("GITHUB_URL") or "https://api.github.com",
+                auth=AuthConfig(type="bearer", token=env["GITHUB_TOKEN"]),
+            )
+        return DevflowConfig(providers=providers)
+
+
+def build_providers(config: DevflowConfig) -> dict[str, Any]:
+    """Instantiate a client for every configured provider (lenient)."""
+    providers: dict[str, Any] = {}
+    if "jira" in config.providers:
+        from .core.providers.jira import JiraClient
+
+        providers["jira"] = JiraClient(config.providers["jira"])
+    if "gitlab" in config.providers:
+        from .core.providers.gitlab import GitLabClient
+
+        providers["gitlab"] = GitLabClient(config.providers["gitlab"])
+    if "github" in config.providers:
+        from .core.providers.github import GitHubClient
+
+        providers["github"] = GitHubClient(config.providers["github"])
+    return providers
+
+
+def build_stage_runner(config: DevflowConfig) -> StageRunner:
+    """The Claude-SDK driver + the non-LLM builtin runners, dispatched
+    exactly as the legacy orchestrator wires them."""
+    from .core.stage_runner import DefaultStageRunner
+
+    known_secrets = [
+        secret
+        for p in config.providers.values()
+        if (secret := (p.auth.token or p.auth.password))
+    ]
+    llm_runner = DefaultStageRunner(
+        default_model=config.default_model,
+        known_secrets=known_secrets,
+        preferred_test_command="",
+    )
+    return make_runner_dispatcher(
+        llm_runner,
+        non_llm_runners={
+            "builtin:validator": make_validator_runner(),
+            "builtin:diff_capture": make_diff_capture_runner(),
+        },
+    )
+
+
+def build_agent_resolver(
+    overrides_dir: Path | None = None,
+) -> Callable[[str, dict[str, Any]], AgentSpec]:
+    def _overlay(name: str) -> Path | None:
+        if overrides_dir is None:
+            return None
+        candidate = overrides_dir / "agents" / f"{name}.yaml"
+        return candidate if candidate.exists() else None
+
+    def resolve(name: str, params: dict[str, Any]) -> AgentSpec:
+        return load_agent(name, parameters=params, override_yaml=_overlay(name))
+
+    return resolve
+
+
+def build_sandbox_factory(config: DevflowConfig) -> Callable[[], Sandbox]:
+    def factory() -> Sandbox:
+        from .core.sandbox.docker import DockerSandbox
+
+        sc = config.sandbox
+        return DockerSandbox(
+            image=sc.image,
+            image_digest=sc.image_digest,
+            run_root=sc.run_root,
+            memory_limit=sc.memory_limit,
+            cpu_limit=sc.cpu_limit,
+            pids_limit=sc.pids_limit,
+            network_mode=sc.network_mode,
+        )
+
+    return factory
+
+
+@dataclass
+class WorkflowRuntime:
+    engine: WorkflowEngine
+    store: WorkflowStore
+    registry: ActionRegistry
+    providers: dict[str, Any]
+    config: DevflowConfig
+
+    async def aclose(self) -> None:
+        for client in self.providers.values():
+            aclose = getattr(client, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        await self.store.close()
+
+
+def build_runtime(
+    config: DevflowConfig,
+    *,
+    db_path: str | Path | None = None,
+    overrides_dir: Path | None = None,
+    providers: dict[str, Any] | None = None,
+    stage_runner: StageRunner | None = None,
+    sandbox_factory: Callable[[], Sandbox] | None = None,
+    registry: ActionRegistry | None = None,
+    clock: Clock | None = None,
+) -> WorkflowRuntime:
+    """Assemble a ready WorkflowEngine. Every piece is injectable."""
+    store = WorkflowStore(db_path if db_path is not None else default_db_path())
+    if registry is None:
+        registry = ActionRegistry()
+        register_builtin_actions(registry)
+    if providers is None:
+        providers = build_providers(config)
+    engine = WorkflowEngine(
+        store=store,
+        registry=registry,
+        stage_runner=stage_runner if stage_runner is not None else build_stage_runner(config),
+        agent_resolver=build_agent_resolver(overrides_dir),
+        sandbox_factory=sandbox_factory if sandbox_factory is not None else build_sandbox_factory(config),
+        providers=providers,
+        config=config,
+        clock=clock,
+    )
+    return WorkflowRuntime(
+        engine=engine, store=store, registry=registry, providers=providers, config=config
+    )

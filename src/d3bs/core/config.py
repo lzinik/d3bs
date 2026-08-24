@@ -558,6 +558,16 @@ def config_from_env(
         ),
     }
 
+    # Optional GitHub provider (watcher workflows / CI babysitter). Jira +
+    # GitLab stay required on this path — `d3bs workflow` commands have
+    # their own lenient builder for github-only setups.
+    github_token = e.get("GITHUB_TOKEN")
+    if github_token:
+        providers["github"] = ProviderConfig(
+            url=e.get("GITHUB_URL") or "https://api.github.com",
+            auth=AuthConfig(type="bearer", token=github_token),
+        )
+
     # LLM config — D3BS_LLM_MODEL takes precedence over the old D3BS_DEFAULT_MODEL alias.
     llm_model = (
         e.get("D3BS_LLM_MODEL")

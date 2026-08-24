@@ -28,6 +28,7 @@ def test_builtin_registry_has_expected_agents() -> None:
         "implementer",
         "mr_author",
         "comment_handler",
+        "ci_failure_analyst",
     }
 
 

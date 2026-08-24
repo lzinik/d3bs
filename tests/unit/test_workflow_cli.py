@@ -1,0 +1,173 @@
+"""`d3bs workflow` CLI: list/run/resume/status/watch, exit codes, --input."""
+
+from __future__ import annotations
+
+import textwrap
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+import typer
+from typer.testing import CliRunner
+
+import d3bs.cli as cli_mod
+from d3bs.cli import _parse_inputs, app
+from d3bs.core.config import DevflowConfig
+from d3bs.core.workflow.actions import ActionContext, ActionRegistry
+from d3bs.workflow_runtime import build_runtime
+
+from .test_workflow_engine import ScriptedRunner
+
+runner = CliRunner()
+
+
+def _fake_runtime_builder(tmp_path: Path, registry: ActionRegistry):
+    def _builder(config_path: Any, db: Any, overrides_dir: Any):
+        return build_runtime(
+            DevflowConfig(),
+            db_path=db if db is not None else tmp_path / "wf.db",
+            providers={},
+            stage_runner=ScriptedRunner(),  # type: ignore[arg-type]
+            sandbox_factory=lambda: MagicMock(),
+            registry=registry,
+        )
+
+    return _builder
+
+
+@pytest.fixture
+def fake_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ActionRegistry:
+    registry = ActionRegistry()
+
+    async def ping(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        return {"pong": args.get("value", 0)}
+
+    registry.register("test.ping", ping, idempotent=True)
+    monkeypatch.setattr(cli_mod, "_build_workflow_runtime", _fake_runtime_builder(tmp_path, registry))
+    return registry
+
+
+def _write_doc(tmp_path: Path, *, timer: bool = False) -> Path:
+    if timer:
+        body = """
+        workflow: cli_test
+        trigger: {type: manual, inputs: {value: "!required"}}
+        nodes:
+          - {id: a, type: action, action: test.ping, with: {value: "$trigger.value"}}
+          - {id: nap, type: timer, duration: 5m}
+        edges:
+          - {from: a, to: nap}
+          - {from: nap, to: done}
+        limits: {max_node_executions: 10, max_duration: 1h, max_llm_calls: 0}
+        """
+    else:
+        body = """
+        workflow: cli_test
+        trigger: {type: manual, inputs: {value: "!required"}}
+        nodes:
+          - {id: a, type: action, action: test.ping, with: {value: "$trigger.value"}}
+        edges:
+          - {from: a, to: done}
+        limits: {max_node_executions: 10, max_duration: 1h, max_llm_calls: 0}
+        """
+    p = tmp_path / "wf.yaml"
+    p.write_text(textwrap.dedent(body))
+    return p
+
+
+# ---------------------------------------------------------------------------
+
+
+def test_parse_inputs_json_coercion() -> None:
+    out = _parse_inputs(["mr_id=5", "skip=true", "name=plain text", "n=1.5"])
+    assert out == {"mr_id": 5, "skip": True, "name": "plain text", "n": 1.5}
+    with pytest.raises(typer.BadParameter):
+        _parse_inputs(["novalue"])
+
+
+def test_workflow_list_shows_builtins() -> None:
+    result = runner.invoke(app, ["workflow", "list"])
+    assert result.exit_code == 0
+    assert "ci_babysitter" in result.output
+    assert "ticket_to_mr" in result.output
+
+
+def test_run_yaml_doc_to_done(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    doc = _write_doc(tmp_path)
+    result = runner.invoke(
+        app, ["workflow", "run", str(doc), "--input", "value=42", "--db", str(tmp_path / "wf.db")]
+    )
+    assert result.exit_code == 0, result.output
+    assert "status: done" in result.output
+
+
+def test_run_missing_required_input_exits_2(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    doc = _write_doc(tmp_path)
+    result = runner.invoke(app, ["workflow", "run", str(doc)])
+    assert result.exit_code == 2
+    assert "value" in result.output
+
+
+def test_run_unknown_builtin_exits_2(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    result = runner.invoke(app, ["workflow", "run", "no_such_workflow"])
+    assert result.exit_code == 2
+    assert "unknown workflow" in result.output
+
+
+def test_run_parks_then_watch_once_resumes(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    doc = _write_doc(tmp_path, timer=True)
+    db = tmp_path / "wf.db"
+    result = runner.invoke(
+        app, ["workflow", "run", str(doc), "--input", "value=1", "--db", str(db)]
+    )
+    assert result.exit_code == 0, result.output
+    assert "status: parked" in result.output
+    assert "workflow watch" in result.output
+
+    # not due yet: tick resumes nothing
+    result = runner.invoke(app, ["workflow", "watch", "--once", "--db", str(db)])
+    assert result.exit_code == 0
+    assert "resumed 0" in result.output
+
+    # force-resume via the resume command instead
+    status = runner.invoke(app, ["workflow", "status", "--db", str(db)])
+    run_id = status.output.split()[0]
+    result = runner.invoke(
+        app, ["workflow", "resume", run_id, "--force", "--db", str(db)]
+    )
+    assert result.exit_code == 0, result.output
+    assert "status: done" in result.output
+
+
+def test_status_listing_and_detail(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    db = tmp_path / "wf.db"
+    empty = runner.invoke(app, ["workflow", "status", "--db", str(db)])
+    assert empty.exit_code == 0
+    assert "no workflow runs" in empty.output
+
+    doc = _write_doc(tmp_path)
+    runner.invoke(app, ["workflow", "run", str(doc), "--input", "value=1", "--db", str(db)])
+    listing = runner.invoke(app, ["workflow", "status", "--db", str(db)])
+    assert listing.exit_code == 0
+    assert "cli_test" in listing.output
+
+    run_id = listing.output.split()[0]
+    detail = runner.invoke(app, ["workflow", "status", run_id, "--db", str(db)])
+    assert detail.exit_code == 0
+    assert "done" in detail.output
+    assert "#  1 a" in detail.output
+
+    missing = runner.invoke(app, ["workflow", "status", "ghost", "--db", str(db)])
+    assert missing.exit_code == 1
+
+
+def test_resume_unknown_run_exits_1(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    result = runner.invoke(app, ["workflow", "resume", "nope", "--db", str(tmp_path / "wf.db")])
+    assert result.exit_code == 1
+    assert "unknown run" in result.output
+
+
+def test_watch_bad_interval_exits_2(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    result = runner.invoke(app, ["workflow", "watch", "--interval", "soon", "--db", str(tmp_path / "wf.db")])
+    assert result.exit_code == 2

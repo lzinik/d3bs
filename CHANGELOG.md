@@ -6,6 +6,44 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Graph workflow engine** (`core/workflow/`, platform Phase 1): durable
+  graph execution — conditional edges evaluated natively (fixes the
+  legacy skip_if string-truthiness class of bug), cycles bounded by
+  per-edge `max_fires` + mandatory per-doc limits, OR-join with
+  coalescing, concurrent fan-out, timer nodes that PARK the run
+  (checkpointed SQLite state; SIGKILL-resume verified by test with
+  exactly-once action journaling). Engine core is vendor-clean — no
+  `claude_agent_sdk` import, enforced by an AST + subprocess test; the
+  Claude driver is injected via `workflow_runtime.py`.
+- **Builtin workflows**: `ci_babysitter` (watch an MR/PR to merge/close;
+  LLM wakes at most once to diagnose a red pipeline; survives API
+  outages and runs keyless while green) and `ticket_to_mr` (the
+  solve_ticket pipeline as a graph, with the validator→implementer
+  feedback loop as a REAL bounded edge; every failure routes to a
+  needs-human escalation). Parity with the legacy orchestrator is
+  asserted by `tests/soak/test_tier1_workflow_parity.py`.
+- **`d3bs workflow` CLI**: `list` / `run` / `resume` / `status` /
+  `watch` (foreground wake scheduler). Lenient config resolution: a
+  GitHub-only watcher setup needs nothing but `GITHUB_TOKEN`.
+- **Minimal GitHub provider** (`providers/github.py`): check-runs →
+  GitLab status vocabulary, PR state, PR comments — the babysitter
+  surface, so watcher workflows can babysit GitHub PRs.
+- **`ci_failure_analyst` builtin agent** + `record_ci_diagnosis`
+  recorder tool.
+
+### Fixed
+
+- **Latent implementer-prompt crash**: `implementer.md` iterated
+  `context.acceptance_criteria`, a field `record_context` never emits —
+  masked at load time by placeholder params but fatal on any real
+  run's re-render. Template is now tolerant and the workflow doc
+  threads acceptance criteria from `ticket_reader` (their real source).
+  Caught by the workflow/legacy parity harness.
+- Soak fixture `in_scope` data made schema-faithful (ScopeItem dicts,
+  not strings).
+
 ### Changed
 
 - **`claude-agent-sdk` floor raised to `>=0.2.0`** (from `>=0.1.0`;

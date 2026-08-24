@@ -1432,3 +1432,240 @@ def init(
 
 if __name__ == "__main__":
     app()
+
+
+# ----------------------------------------------------------------------------
+#  `d3bs workflow` — graph workflow engine (platform Phase 1)
+# ----------------------------------------------------------------------------
+
+workflow_app = typer.Typer(help="Run and manage graph workflows (durable, resumable).")
+app.add_typer(workflow_app, name="workflow")
+
+
+def _workflow_exit_code(status: str) -> int:
+    # Same convention as `solve`: 0 ok, 10 escalated, 1 failed. A parked
+    # run is healthy (it is waiting on a timer), so it exits 0 too.
+    if status in ("done", "parked"):
+        return 0
+    if status == "escalated":
+        return 10
+    return 1
+
+
+def _parse_inputs(pairs: list[str]) -> dict:
+    import json as _json
+
+    out: dict = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not key:
+            raise typer.BadParameter(
+                f"--input expects key=value, got {pair!r}"
+            )
+        try:
+            out[key] = _json.loads(value)
+        except ValueError:
+            out[key] = value
+    return out
+
+
+def _build_workflow_runtime(config_path: Path | None, db: Path | None, overrides_dir: Path | None):
+    from .workflow_runtime import build_runtime, resolve_config_lenient
+
+    config = resolve_config_lenient(config_path=config_path)
+    return build_runtime(config, db_path=db, overrides_dir=overrides_dir)
+
+
+@workflow_app.command("list")
+def workflow_list() -> None:
+    """List built-in workflow documents."""
+    from .core.workflow.schema import load_workflow
+    from .workflows import BUILTIN_WORKFLOWS
+
+    for name in sorted(BUILTIN_WORKFLOWS):
+        doc = load_workflow(name)
+        typer.echo(f"  {name:20} — {doc.description.strip().splitlines()[0] if doc.description else ''}")
+        typer.echo(
+            f"  {'':20}   {len(doc.nodes)} nodes, {len(doc.edges)} edges, "
+            f"limits: {doc.limits.max_node_executions} execs / "
+            f"{doc.limits.max_duration} / {doc.limits.max_llm_calls} LLM calls"
+        )
+
+
+@workflow_app.command("run")
+def workflow_run(
+    name_or_path: str = typer.Argument(..., help="Builtin workflow name or a YAML file path."),
+    inputs: list[str] = typer.Option(
+        [], "--input", "-i", help="Trigger input as key=value (repeatable; value parsed as JSON when possible)."
+    ),
+    db: Path | None = typer.Option(None, "--db", help="Workflow state DB path (default: ~/.local/state/d3bs/workflows.db)."),
+    config_path: Path | None = typer.Option(None, "--config", help="Explicit YAML config path."),
+    overrides_dir: Path | None = typer.Option(None, "--overrides", help="Directory with agents/*.yaml overlays."),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+    log_format: str = typer.Option("text", "--log-format", envvar="D3BS_LOG_FORMAT"),
+) -> None:
+    """Start a workflow run and drive it until it finishes or parks."""
+    _setup_logging(verbose, log_format)
+    from .core.config import ConfigError
+
+    async def run() -> int:
+        from .core.workflow.schema import WorkflowValidationError, load_workflow, load_workflow_yaml
+
+        try:
+            runtime = _build_workflow_runtime(config_path, db, overrides_dir)
+        except ConfigError as e:
+            typer.secho(f"config error: {e}", fg=typer.colors.RED, err=True)
+            return 2
+        try:
+            candidate = Path(name_or_path)
+            if candidate.suffix in (".yaml", ".yml") or candidate.exists():
+                doc = load_workflow_yaml(candidate)
+            else:
+                doc = load_workflow(name_or_path)
+        except WorkflowValidationError as e:
+            typer.secho(f"workflow error: {e}", fg=typer.colors.RED, err=True)
+            await runtime.aclose()
+            return 2
+        try:
+            from .core.workflow.engine import WorkflowEngineError
+
+            try:
+                run_id = await runtime.engine.start_run(doc, _parse_inputs(inputs))
+            except WorkflowEngineError as e:
+                typer.secho(str(e), fg=typer.colors.RED, err=True)
+                return 2
+            typer.echo(f"run: {run_id}")
+            handle = await runtime.engine.execute(run_id)
+            typer.echo(f"status: {handle.status}" + (f" ({handle.reason})" if handle.reason else ""))
+            if handle.status == "parked":
+                wake = handle.wake_at.isoformat() if handle.wake_at else "?"
+                typer.echo(f"parked until {wake} — `d3bs workflow watch` will resume it")
+            return _workflow_exit_code(handle.status)
+        finally:
+            await runtime.aclose()
+
+    sys.exit(asyncio.run(run()))
+
+
+@workflow_app.command("resume")
+def workflow_resume(
+    run_id: str = typer.Argument(...),
+    force: bool = typer.Option(False, "--force", help="Fire pending timers immediately."),
+    db: Path | None = typer.Option(None, "--db"),
+    config_path: Path | None = typer.Option(None, "--config"),
+    overrides_dir: Path | None = typer.Option(None, "--overrides"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+    log_format: str = typer.Option("text", "--log-format", envvar="D3BS_LOG_FORMAT"),
+) -> None:
+    """Resume a parked or crashed run from its durable state."""
+    _setup_logging(verbose, log_format)
+    from .core.config import ConfigError
+
+    async def run() -> int:
+        try:
+            runtime = _build_workflow_runtime(config_path, db, overrides_dir)
+        except ConfigError as e:
+            typer.secho(f"config error: {e}", fg=typer.colors.RED, err=True)
+            return 2
+        try:
+            from .core.workflow.engine import WorkflowEngineError
+
+            try:
+                handle = await runtime.engine.resume(run_id, force=force)
+            except WorkflowEngineError as e:
+                typer.secho(str(e), fg=typer.colors.RED, err=True)
+                return 1
+            typer.echo(f"status: {handle.status}" + (f" ({handle.reason})" if handle.reason else ""))
+            return _workflow_exit_code(handle.status)
+        finally:
+            await runtime.aclose()
+
+    sys.exit(asyncio.run(run()))
+
+
+@workflow_app.command("status")
+def workflow_status(
+    run_id: str = typer.Argument(None),
+    db: Path | None = typer.Option(None, "--db"),
+    limit: int = typer.Option(20, "--limit"),
+) -> None:
+    """Show recent runs, or one run's node executions."""
+
+    async def run() -> int:
+        from .core.workflow.store import WorkflowStore, default_db_path
+
+        store = WorkflowStore(db if db is not None else default_db_path())
+        try:
+            if run_id is None:
+                runs = await store.list_runs(limit=limit)
+                if not runs:
+                    typer.echo("no workflow runs recorded")
+                    return 0
+                for r in runs:
+                    wake = f"  wake {r.wake_at.isoformat()}" if r.wake_at else ""
+                    typer.echo(
+                        f"  {r.run_id}  {r.workflow_name:16} {r.status:10}"
+                        f" updated {r.updated_at.isoformat()}{wake}"
+                    )
+                return 0
+            row = await store.get_run(run_id)
+            if row is None:
+                typer.secho(f"unknown run {run_id}", fg=typer.colors.RED, err=True)
+                return 1
+            reason = f" ({row.status_reason})" if row.status_reason else ""
+            typer.echo(f"{row.workflow_name} — {row.status}{reason}")
+            for e in await store.list_executions(run_id):
+                err = f"  err: {e.error}" if e.error else ""
+                typer.echo(f"  #{e.seq:3} {e.node_id:20} {e.status:9} attempt {e.attempt}{err}")
+            return 0
+        finally:
+            await store.close()
+
+    sys.exit(asyncio.run(run()))
+
+
+@workflow_app.command("watch")
+def workflow_watch(
+    interval: str = typer.Option("30s", "--interval", help="Poll interval (e.g. 30s, 2m)."),
+    once: bool = typer.Option(False, "--once", help="Run a single tick and exit."),
+    db: Path | None = typer.Option(None, "--db"),
+    config_path: Path | None = typer.Option(None, "--config"),
+    overrides_dir: Path | None = typer.Option(None, "--overrides"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+    log_format: str = typer.Option("text", "--log-format", envvar="D3BS_LOG_FORMAT"),
+) -> None:
+    """Foreground scheduler: wake due parked runs until interrupted."""
+    _setup_logging(verbose, log_format)
+    from .core.config import ConfigError
+
+    async def run() -> int:
+        from .core.workflow.scheduler import WakeScheduler
+        from .core.workflow.schema import parse_duration
+
+        try:
+            seconds = parse_duration(interval)
+        except ValueError as e:
+            typer.secho(str(e), fg=typer.colors.RED, err=True)
+            return 2
+        try:
+            runtime = _build_workflow_runtime(config_path, db, overrides_dir)
+        except ConfigError as e:
+            typer.secho(f"config error: {e}", fg=typer.colors.RED, err=True)
+            return 2
+        scheduler = WakeScheduler(
+            store=runtime.store, engine=runtime.engine, interval_seconds=seconds
+        )
+        try:
+            if once:
+                resumed = await scheduler.tick()
+                typer.echo(f"tick: resumed {resumed} run(s)")
+                return 0
+            typer.echo(f"watching for due runs every {interval} (Ctrl-C to stop)")
+            await scheduler.run_forever()
+            return 0
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            await runtime.aclose()
+
+    sys.exit(asyncio.run(run()))

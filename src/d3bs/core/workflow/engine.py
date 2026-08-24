@@ -1,0 +1,691 @@
+"""The workflow engine: ready-set graph execution with durable checkpoints.
+
+Semantics (see the Phase 1 plan and docs/platform-roadmap.md §3-4):
+
+- **OR-join with coalescing** — a node runs whenever an incoming edge
+  fires; a fire targeting a node that is already queued-or-running is
+  dropped (``node.skip reason=coalesced``). Sequential re-entry (cycles)
+  is unaffected.
+- **Fan-out** — with ``edge_mode="all"`` every true edge fires and the
+  branches run concurrently under a semaphore; ``"first"`` gives switch
+  semantics (first true edge in doc order wins).
+- **Failed/escalated nodes still get their edges evaluated** — that is
+  what makes ``validate --failed--> implement`` a real feedback edge. An
+  unrouted terminal-status node, once nothing else is runnable and no
+  timers are open, ends the run with that status; an unrouted ``ok`` node
+  in the same position fails the run loudly (``stalled``).
+- **Timers park the run** — no in-process sleeping. The timer's
+  ``started`` row keeps its ``wake_at``; when no runnable work remains but
+  open timers exist the run parks and ``execute()`` returns. ``resume()``
+  (or the WakeScheduler) completes due timers and continues.
+- **Limits are hard** — max_node_executions / max_duration /
+  max_llm_calls (agent-backed attempts only); breach terminates the run
+  ``escalated`` with reason ``limit_breached:<which>``.
+- **Workspace never survives park or crash** — the live ``Sandbox``
+  handle exists only in run-local memory; the engine's ``finally``
+  destroys any live workspace at park or terminal.
+
+Vendor cleanliness: agent nodes execute through the injected
+``StageRunner`` callable (``core.pipeline`` type). This module must not
+import ``claude_agent_sdk`` — see ``tests/unit/test_workflow_import_clean.py``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from ..config import DevflowConfig
+from ..log import log_event
+from ..pipeline import StageResult, StageRunner, StageSpec
+from ..sandbox import Sandbox
+from .actions import ActionContext, ActionError, ActionEscalation, ActionRegistry, ProviderRouter
+from .conditions import ConditionError, evaluate_condition
+from .refs import WorkflowRefError, resolve_structure
+from .schema import (
+    TERMINAL_SENTINELS,
+    NodeSpec,
+    WorkflowDoc,
+    parse_duration,
+)
+from .store import ExecRow, NodeKind, RunRow, WorkflowStore
+
+_log = logging.getLogger(__name__)
+
+
+class WorkflowEngineError(RuntimeError):
+    """Engine-level failure (bad run id, terminal run, invalid stored doc)."""
+
+
+class Clock:
+    """Injectable time source — tests swap in a fake."""
+
+    def now(self) -> datetime:
+        return datetime.now(UTC)
+
+    async def sleep(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+
+
+# (agent_name, resolved_params) -> AgentSpec-like object accepted by the
+# injected StageRunner. Typed as Any to keep this module free of any
+# import path that leads to the SDK.
+AgentResolver = Callable[[str, dict[str, Any]], Any]
+
+
+@dataclass
+class RunHandle:
+    run_id: str
+    status: str  # done | failed | escalated | parked
+    reason: str | None = None
+    wake_at: datetime | None = None
+
+
+@dataclass
+class _RunState:
+    """Everything mutable about one execute()/resume() drive."""
+
+    run: RunRow
+    doc: WorkflowDoc
+    trigger: dict[str, Any]
+    channels: dict[str, dict[str, Any]]
+    edge_fires: dict[str, int]
+    exec_count: int
+    llm_calls: int
+    resumed: bool = False
+    shared_state: dict[str, Any] = field(default_factory=dict)
+    active: set[str] = field(default_factory=set)  # queued-or-running node ids
+    tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    open_timers: int = 0
+    terminal: tuple[str, str | None] | None = None  # (status, reason)
+    # last unrouted failed/escalated node: (node_id, status, error)
+    unrouted_failure: tuple[str, str, str | None] | None = None
+    stalled_node: str | None = None
+
+    def set_terminal(self, status: str, reason: str | None) -> None:
+        """First terminal wins — later signals never overwrite it."""
+        if self.terminal is None:
+            self.terminal = (status, reason)
+
+    @property
+    def deadline(self) -> datetime:
+        return self.run.created_at + timedelta(
+            seconds=parse_duration(self.doc.limits.max_duration)
+        )
+
+    def ctx(self) -> dict[str, Any]:
+        return {
+            "trigger": self.trigger,
+            "nodes": self.channels,
+            "run": {
+                "id": self.run.run_id,
+                "workflow": self.doc.workflow,
+                "started_at": self.run.created_at.isoformat(),
+            },
+        }
+
+
+def _node_kind(node: NodeSpec) -> NodeKind:
+    if node.type == "agent":
+        return "agent" if node.agent else "runner"
+    return node.type  # action | timer
+
+
+class WorkflowEngine:
+    def __init__(
+        self,
+        *,
+        store: WorkflowStore,
+        registry: ActionRegistry,
+        stage_runner: StageRunner,
+        agent_resolver: AgentResolver,
+        sandbox_factory: Callable[[], Sandbox],
+        providers: dict[str, Any] | None = None,
+        config: DevflowConfig | None = None,
+        clock: Clock | None = None,
+        max_concurrency: int = 4,
+    ) -> None:
+        self._store = store
+        self._registry = registry
+        self._stage_runner = stage_runner
+        self._agent_resolver = agent_resolver
+        self._sandbox_factory = sandbox_factory
+        self._providers = providers or {}
+        self._config = config or DevflowConfig()
+        self._clock = clock or Clock()
+        self._router = ProviderRouter(self._providers, self._config)
+        self._semaphore = asyncio.Semaphore(max_concurrency)
+
+    # ------------------------------------------------------------------
+    #  Public API
+    # ------------------------------------------------------------------
+
+    async def start_run(self, doc: WorkflowDoc, trigger: dict[str, Any]) -> str:
+        missing = [k for k in doc.trigger.required_inputs() if k not in trigger]
+        if missing:
+            raise WorkflowEngineError(
+                f"missing required trigger inputs: {missing} "
+                f"(workflow {doc.workflow!r})"
+            )
+        payload = {**doc.trigger.defaults(), **trigger}
+        run_id = uuid.uuid4().hex
+        await self._store.create_run(
+            run_id=run_id,
+            workflow_name=doc.workflow,
+            doc_json=doc.model_dump_json(by_alias=True),
+            trigger=payload,
+            created_at=self._clock.now(),
+        )
+        return run_id
+
+    async def execute(self, run_id: str) -> RunHandle:
+        """Drive a fresh run until terminal or parked."""
+        rs = await self._load(run_id)
+        log_event(
+            _log, logging.INFO, "workflow.start",
+            run_id=run_id, workflow=rs.doc.workflow,
+        )
+        assert rs.doc.start is not None
+        self._schedule(rs, rs.doc.start)
+        return await self._drive(rs)
+
+    async def resume(self, run_id: str, *, force: bool = False) -> RunHandle:
+        """Resume a running/parked run from its durable state."""
+        rs = await self._load(run_id)
+        rs.resumed = True
+        if rs.run.status not in ("running", "parked"):
+            raise WorkflowEngineError(
+                f"run {run_id} is terminal ({rs.run.status}); nothing to resume"
+            )
+        if self._clock.now() > rs.deadline:
+            return await self._finalize(
+                rs, "escalated", "limit_breached:max_duration"
+            )
+        await self._store.set_run_status(run_id, "running")
+        log_event(_log, logging.INFO, "run.resumed", run_id=run_id, force=force)
+
+        frontier = await self._store.frontier(run_id)
+        scheduled_any = False
+        for row in frontier:
+            scheduled_any |= await self._resume_frontier_row(rs, row, force=force)
+        if not scheduled_any and rs.open_timers == 0 and rs.terminal is None:
+            # Crash window: a node completed but its successors were never
+            # scheduled. Replay unfired edges with a seq guard.
+            await self._replay_unfired_edges(rs)
+        return await self._drive(rs)
+
+    # ------------------------------------------------------------------
+    #  Loading
+    # ------------------------------------------------------------------
+
+    async def _load(self, run_id: str) -> _RunState:
+        run = await self._store.get_run(run_id)
+        if run is None:
+            raise WorkflowEngineError(f"unknown run {run_id!r}")
+        try:
+            doc = WorkflowDoc.model_validate(json.loads(run.doc_json))
+        except Exception as e:
+            await self._store.set_run_status(
+                run_id, "failed", reason=f"doc invalid on resume: {e}"
+            )
+            raise WorkflowEngineError(
+                f"run {run_id}: stored document no longer validates: {e}"
+            ) from e
+        channels: dict[str, dict[str, Any]] = {
+            n.id: {"status": "pending", "outputs": {}, "error": None} for n in doc.nodes
+        }
+        stored = await self._store.channels(run_id)
+        for node_id, row in stored.items():
+            channels[node_id] = {
+                "status": row.status,
+                "outputs": row.outputs,
+                "error": row.error,
+            }
+        counts = await self._store.counts(run_id)
+        rs = _RunState(
+            run=run,
+            doc=doc,
+            trigger=run.trigger,
+            channels=channels,
+            edge_fires=dict(run.edge_fires),
+            exec_count=counts["node_executions"],
+            llm_calls=counts["llm_calls"],
+        )
+        return rs
+
+    # ------------------------------------------------------------------
+    #  Drive loop
+    # ------------------------------------------------------------------
+
+    async def _drive(self, rs: _RunState) -> RunHandle:
+        try:
+            while rs.tasks and rs.terminal is None:
+                done, _ = await asyncio.wait(
+                    rs.tasks, return_when=asyncio.FIRST_COMPLETED
+                )
+                rs.tasks -= done
+                for t in done:
+                    exc = t.exception()
+                    if exc is not None and not isinstance(exc, asyncio.CancelledError):
+                        # _run_node catches everything it expects; this is a
+                        # genuine engine bug — fail the run loudly.
+                        rs.set_terminal("failed", f"engine error: {exc!r}")
+            if rs.terminal is not None:
+                status, reason = rs.terminal
+                return await self._finalize(rs, status, reason)
+            if rs.open_timers > 0:
+                return await self._park(rs)
+            if rs.unrouted_failure is not None:
+                node_id, status, error = rs.unrouted_failure
+                return await self._finalize(
+                    rs, status, f"node {node_id} {status}: {error or 'no error'}"
+                )
+            if rs.stalled_node is not None:
+                return await self._finalize(
+                    rs, "failed", f"stalled: no edge fired from {rs.stalled_node}"
+                )
+            return await self._finalize(rs, "failed", "stalled: nothing to run")
+        finally:
+            await self._teardown_workspace(rs)
+
+    async def _finalize(self, rs: _RunState, status: str, reason: str | None) -> RunHandle:
+        for t in rs.tasks:
+            t.cancel()
+        if rs.tasks:
+            await asyncio.gather(*rs.tasks, return_exceptions=True)
+            rs.tasks.clear()
+        await self._teardown_workspace(rs)
+        await self._store.set_edge_fires(rs.run.run_id, rs.edge_fires)
+        await self._store.set_run_status(rs.run.run_id, status, reason=reason)  # type: ignore[arg-type]
+        log_event(
+            _log, logging.INFO, "workflow.complete",
+            run_id=rs.run.run_id, status=status, reason=reason or "",
+        )
+        return RunHandle(run_id=rs.run.run_id, status=status, reason=reason)
+
+    async def _park(self, rs: _RunState) -> RunHandle:
+        await self._teardown_workspace(rs)
+        await self._store.set_edge_fires(rs.run.run_id, rs.edge_fires)
+        wake = await self._store.refresh_run_wake(rs.run.run_id)
+        await self._store.set_run_status(rs.run.run_id, "parked")
+        log_event(
+            _log, logging.INFO, "run.parked",
+            run_id=rs.run.run_id, wake_at=wake.isoformat() if wake else "",
+        )
+        return RunHandle(run_id=rs.run.run_id, status="parked", wake_at=wake)
+
+    async def _teardown_workspace(self, rs: _RunState) -> None:
+        sandbox = rs.shared_state.pop("workspace_handle", None)
+        if sandbox is not None:
+            _log.warning(
+                "destroying live workspace of run %s (workspaces do not "
+                "survive park or terminal)", rs.run.run_id,
+            )
+            with contextlib.suppress(Exception):
+                await sandbox.destroy()
+
+    # ------------------------------------------------------------------
+    #  Scheduling
+    # ------------------------------------------------------------------
+
+    def _schedule(self, rs: _RunState, node_id: str, *, seq: int | None = None,
+                  start_attempt: int = 1) -> bool:
+        """Queue a node for execution. Returns False if coalesced/terminal."""
+        if rs.terminal is not None:
+            return False
+        if node_id in rs.active:
+            log_event(
+                _log, logging.INFO, "node.skip",
+                run_id=rs.run.run_id, node=node_id, reason="coalesced",
+            )
+            return False
+        node = rs.doc.node(node_id)
+        breach = self._limit_breach(rs, node, new_execution=seq is None)
+        if breach is not None:
+            log_event(
+                _log, logging.WARNING, "run.limit_breached",
+                run_id=rs.run.run_id, node=node_id, limit=breach,
+            )
+            rs.set_terminal("escalated", f"limit_breached:{breach}")
+            return False
+        rs.active.add(node_id)
+        task = asyncio.create_task(
+            self._run_node(rs, node, seq=seq, start_attempt=start_attempt),
+            name=f"wf-{rs.run.run_id[:8]}-{node_id}",
+        )
+        rs.tasks.add(task)
+        return True
+
+    def _limit_breach(
+        self, rs: _RunState, node: NodeSpec, *, new_execution: bool = True
+    ) -> str | None:
+        # A resumed frontier row reuses its seq: it is already counted.
+        if rs.exec_count + (1 if new_execution else 0) > rs.doc.limits.max_node_executions:
+            return "max_node_executions"
+        if self._clock.now() > rs.deadline:
+            return "max_duration"
+        if node.type == "agent" and node.agent and (
+            rs.llm_calls + 1 > rs.doc.limits.max_llm_calls
+        ):
+            return "max_llm_calls"
+        return None
+
+    # ------------------------------------------------------------------
+    #  Node execution
+    # ------------------------------------------------------------------
+
+    async def _run_node(
+        self, rs: _RunState, node: NodeSpec, *, seq: int | None, start_attempt: int
+    ) -> None:
+        run_id = rs.run.run_id
+        kind = _node_kind(node)
+        try:
+            async with self._semaphore:
+                if seq is None:
+                    rs.exec_count += 1
+                    wake_at = (
+                        self._clock.now() + timedelta(seconds=parse_duration(node.duration))
+                        if node.type == "timer" and node.duration
+                        else None
+                    )
+                    seq = await self._store.begin_execution(
+                        run_id=run_id, node_id=node.id, node_kind=kind,
+                        attempt=start_attempt, wake_at=wake_at,
+                    )
+                log_event(
+                    _log, logging.INFO, "node.start",
+                    run_id=run_id, node=node.id, kind=kind, seq=seq,
+                )
+                if node.type == "timer":
+                    # The row stays `started` with its wake_at; the branch
+                    # goes dormant and the run parks when nothing else runs.
+                    rs.open_timers += 1
+                    rs.active.discard(node.id)
+                    return
+
+                status, outputs, error, usage = await self._execute_with_retry(
+                    rs, node, seq=seq, start_attempt=start_attempt
+                )
+                await self._store.complete_execution(
+                    run_id, seq,
+                    status=status,  # type: ignore[arg-type]
+                    outputs=outputs, error=error, token_usage=usage,
+                )
+                await self._complete_node(rs, node, seq, status, outputs, error)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            rs.active.discard(node.id)
+
+    async def _execute_with_retry(
+        self, rs: _RunState, node: NodeSpec, *, seq: int, start_attempt: int
+    ) -> tuple[str, dict[str, Any], str | None, dict[str, Any] | None]:
+        attempt = start_attempt
+        while True:
+            if attempt > start_attempt:
+                await self._store.update_execution_attempt(rs.run.run_id, seq, attempt)
+            if node.type == "agent" and node.agent:
+                rs.llm_calls += 1
+                if rs.llm_calls > rs.doc.limits.max_llm_calls:
+                    rs.set_terminal("escalated", "limit_breached:max_llm_calls")
+                    log_event(
+                        _log, logging.WARNING, "run.limit_breached",
+                        run_id=rs.run.run_id, node=node.id, limit="max_llm_calls",
+                    )
+                    return "failed", {}, "llm call budget exhausted", None
+
+            status, outputs, error, usage = await self._execute_once(rs, node, seq)
+
+            if status == "ok" or attempt > node.retry.max:
+                return status, outputs, error, usage
+            log_event(
+                _log, logging.INFO, "node.retry",
+                run_id=rs.run.run_id, node=node.id, attempt=attempt, error=error or "",
+            )
+            if node.retry.backoff_seconds > 0:
+                await self._clock.sleep(node.retry.backoff_seconds)
+            attempt += 1
+
+    async def _execute_once(
+        self, rs: _RunState, node: NodeSpec, seq: int
+    ) -> tuple[str, dict[str, Any], str | None, dict[str, Any] | None]:
+        try:
+            body = (
+                self._execute_agent(rs, node)
+                if node.type == "agent"
+                else self._execute_action(rs, node, seq)
+            )
+            if node.timeout_seconds is not None:
+                return await asyncio.wait_for(body, timeout=node.timeout_seconds)
+            return await body
+        except TimeoutError:
+            return (
+                "failed", {},
+                f"node {node.id!r} exceeded timeout_seconds={node.timeout_seconds}",
+                None,
+            )
+
+    async def _execute_agent(
+        self, rs: _RunState, node: NodeSpec
+    ) -> tuple[str, dict[str, Any], str | None, dict[str, Any] | None]:
+        workspace = rs.shared_state.get("workspace_handle")
+        if node.needs_workspace and workspace is None:
+            if rs.resumed:
+                return (
+                    "escalated", {},
+                    "workspace lost across restart (workspaces do not survive "
+                    "park or crash); start a fresh run", None,
+                )
+            return "failed", {}, "no live workspace: run workspace.setup first", None
+        try:
+            params = resolve_structure(node.inputs, rs.ctx())
+        except WorkflowRefError as e:
+            return "failed", {}, f"input resolution failed: {e}", None
+        try:
+            spec = self._agent_resolver(node.agent, params) if node.agent else None
+        except Exception as e:
+            return "failed", {}, f"agent spec load failed: {e}", None
+        stage = StageSpec(
+            id=node.id, agent=node.agent, runner=node.runner, outputs=list(node.outputs)
+        )
+        try:
+            result: StageResult = await self._stage_runner(stage, spec, params, workspace)
+        except Exception as e:
+            return "failed", {}, f"runner raised: {e}", None
+        status = result.status if result.status in ("ok", "failed", "escalated") else "failed"
+        return status, result.outputs, result.error, result.token_usage
+
+    async def _execute_action(
+        self, rs: _RunState, node: NodeSpec, seq: int
+    ) -> tuple[str, dict[str, Any], str | None, dict[str, Any] | None]:
+        assert node.action is not None
+        try:
+            args = resolve_structure(node.with_, rs.ctx())
+        except WorkflowRefError as e:
+            return "failed", {}, f"input resolution failed: {e}", None
+        idem_key = f"{node.id}:{seq}"
+        ctx = ActionContext(
+            run_id=rs.run.run_id,
+            node_id=node.id,
+            config=self._config,
+            providers=self._providers,
+            router=self._router,
+            workspace=rs.shared_state.get("workspace_handle"),
+            sandbox_factory=self._sandbox_factory,
+            state=rs.shared_state,
+            log=_log,
+        )
+        await self._store.journal_begin(
+            run_id=rs.run.run_id, idem_key=idem_key, exec_seq=seq, action=node.action
+        )
+        try:
+            result = await self._registry.execute(node.action, ctx, args)
+        except ActionEscalation as e:
+            await self._store.journal_complete(
+                run_id=rs.run.run_id, idem_key=idem_key, status="failed"
+            )
+            return "escalated", {}, str(e), None
+        except ActionError as e:
+            await self._store.journal_complete(
+                run_id=rs.run.run_id, idem_key=idem_key, status="failed"
+            )
+            return "failed", {}, str(e), None
+        except Exception as e:
+            await self._store.journal_complete(
+                run_id=rs.run.run_id, idem_key=idem_key, status="failed"
+            )
+            return "failed", {}, f"action raised: {e}", None
+        await self._store.journal_complete(
+            run_id=rs.run.run_id, idem_key=idem_key, status="done", result=result
+        )
+        return "ok", result, None, None
+
+    # ------------------------------------------------------------------
+    #  Completion + edge firing
+    # ------------------------------------------------------------------
+
+    async def _complete_node(
+        self,
+        rs: _RunState,
+        node: NodeSpec,
+        seq: int,
+        status: str,
+        outputs: dict[str, Any],
+        error: str | None,
+    ) -> None:
+        rs.channels[node.id] = {"status": status, "outputs": outputs, "error": error}
+        log_event(
+            _log, logging.INFO, "node.complete",
+            run_id=rs.run.run_id, node=node.id, seq=seq, status=status,
+        )
+        if rs.terminal is not None:
+            return  # a terminal signal already stands; no further routing
+        fired = self._fire_edges(rs, node)
+        if not fired:
+            if status in ("failed", "escalated"):
+                rs.unrouted_failure = (node.id, status, error)
+            else:
+                rs.stalled_node = node.id
+
+    def _fire_edges(
+        self, rs: _RunState, node: NodeSpec, *, skip_targets: set[str] | None = None
+    ) -> bool:
+        """Evaluate outgoing edges in doc order; returns True if any fired."""
+        fired_any = False
+        for idx, edge in rs.doc.edges_from(node.id):
+            if skip_targets and edge.to in skip_targets:
+                continue
+            key = f"{edge.from_}->{edge.to}[{idx}]"
+            if edge.max_fires is not None and rs.edge_fires.get(key, 0) >= edge.max_fires:
+                continue
+            if edge.if_ is not None:
+                try:
+                    ctx = rs.ctx()
+                    if not evaluate_condition(
+                        edge.if_, trigger=ctx["trigger"], nodes=ctx["nodes"], run=ctx["run"]
+                    ):
+                        continue
+                except ConditionError as e:
+                    rs.set_terminal("failed", f"edge condition error on {key}: {e}")
+                    return True
+            rs.edge_fires[key] = rs.edge_fires.get(key, 0) + 1
+            fired_any = True
+            if edge.to in TERMINAL_SENTINELS:
+                rs.set_terminal(edge.to, None)
+                return True
+            self._schedule(rs, edge.to)
+            if node.edge_mode == "first":
+                break
+        return fired_any
+
+    # ------------------------------------------------------------------
+    #  Resume machinery
+    # ------------------------------------------------------------------
+
+    async def _resume_frontier_row(
+        self, rs: _RunState, row: ExecRow, *, force: bool
+    ) -> bool:
+        """Handle one in-flight row. Returns True if work was scheduled."""
+        node = rs.doc.node(row.node_id)
+        if row.node_kind == "timer":
+            due = row.wake_at is not None and (
+                force or row.wake_at <= self._clock.now()
+            )
+            if not due:
+                rs.open_timers += 1
+                return False
+            await self._store.complete_execution(
+                rs.run.run_id, row.seq, status="ok",
+                outputs={"fired_at": self._clock.now().isoformat()},
+            )
+            await self._complete_node(
+                rs, node, row.seq, "ok",
+                {"fired_at": self._clock.now().isoformat()}, None,
+            )
+            return True
+        if row.node_kind == "action":
+            journal = await self._store.journal_get(
+                rs.run.run_id, f"{row.node_id}:{row.seq}"
+            )
+            if journal is not None and journal.status == "done":
+                # The action completed before the crash: adopt its result.
+                result = journal.result or {}
+                await self._store.complete_execution(
+                    rs.run.run_id, row.seq, status="ok", outputs=result
+                )
+                await self._complete_node(rs, node, row.seq, "ok", result, None)
+                return True
+            if journal is not None and journal.status == "pending":
+                registered = (
+                    self._registry.get(node.action)
+                    if node.action is not None and node.action in self._registry
+                    else None
+                )
+                if registered is None or not registered.idempotent:
+                    rs.set_terminal(
+                        "escalated",
+                        f"non-idempotent action {node.action!r} in unknown state "
+                        f"after crash (node {node.id}); verify manually",
+                    )
+                    return False
+            # no journal row (crashed pre-invoke), failed journal, or
+            # idempotent pending: safe to re-execute, reusing the seq.
+        return self._schedule(rs, row.node_id, seq=row.seq, start_attempt=row.attempt)
+
+    async def _replay_unfired_edges(self, rs: _RunState) -> None:
+        """Crash window: a node completed but its successors were never
+        scheduled (crash between complete_execution and begin_execution).
+
+        For each node's latest completed row, re-evaluate its edges,
+        skipping any target that already has an execution row AFTER the
+        source row — that fire clearly happened. A `first`-mode node whose
+        firing demonstrably happened (any non-sentinel target ran after
+        it) is skipped wholesale, since only one of its edges may fire.
+        """
+        stored = await self._store.channels(rs.run.run_id)
+        all_rows = await self._store.list_executions(rs.run.run_id)
+        latest_seq_per_node: dict[str, int] = {}
+        for row in all_rows:
+            latest_seq_per_node[row.node_id] = max(
+                latest_seq_per_node.get(row.node_id, 0), row.seq
+            )
+        for node_id, row in stored.items():
+            node = rs.doc.node(node_id)
+            ran_after = {
+                edge.to
+                for _idx, edge in rs.doc.edges_from(node_id)
+                if edge.to not in TERMINAL_SENTINELS
+                and latest_seq_per_node.get(edge.to, 0) > row.seq
+            }
+            if node.edge_mode == "first" and ran_after:
+                continue  # its single fire already happened
+            self._fire_edges(rs, node, skip_targets=ran_after)
+            if rs.terminal is not None:
+                return

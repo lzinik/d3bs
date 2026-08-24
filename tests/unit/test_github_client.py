@@ -1,0 +1,188 @@
+"""GitHubClient: check-runs aggregation, PR state mapping, comments, retry."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx
+import pytest
+
+from d3bs.core.config import AuthConfig, ProviderConfig, config_from_env
+from d3bs.core.providers import RepoRef
+from d3bs.core.providers.github import GitHubClient
+
+REPO = RepoRef(host="github.com", namespace="lzinik", name="d3bs")
+
+
+def _make_client(handler: Any) -> GitHubClient:
+    cfg = ProviderConfig(
+        url="https://api.github.com",
+        auth=AuthConfig(type="bearer", token="ghp_test"),
+    )
+    gc = GitHubClient(cfg)
+    gc._client = httpx.AsyncClient(
+        base_url=cfg.url,
+        transport=httpx.MockTransport(handler),
+        headers={
+            "Authorization": "Bearer ghp_test",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    return gc
+
+
+def _pull_json(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "state": "open",
+        "merged_at": None,
+        "mergeable": True,
+        "mergeable_state": "clean",
+        "head": {"sha": "abc123def456"},
+    }
+    base.update(overrides)
+    return base
+
+
+def _handler_with(pull: dict[str, Any], check_runs: list[dict[str, Any]]):
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.path
+        if path == "/repos/lzinik/d3bs/pulls/5":
+            return httpx.Response(200, json=pull)
+        if path.startswith("/repos/lzinik/d3bs/commits/") and path.endswith("/check-runs"):
+            return httpx.Response(200, json={"check_runs": check_runs})
+        if path == "/repos/lzinik/d3bs/issues/5/comments":
+            return httpx.Response(201, json={"id": 1})
+        return httpx.Response(404, json={"message": "not found"})
+
+    handler.seen = seen  # type: ignore[attr-defined]
+    return handler
+
+
+def _run(status: str = "completed", conclusion: str | None = "success") -> dict[str, Any]:
+    return {"status": status, "conclusion": conclusion}
+
+
+# ---------------------------------------------------------------------------
+#  latest_pipeline_status aggregation matrix
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("runs", "expected"),
+    [
+        ([], None),
+        ([_run()], "success"),
+        ([_run(), _run(conclusion="neutral"), _run(conclusion="skipped")], "success"),
+        ([_run(status="in_progress", conclusion=None), _run()], "running"),
+        ([_run(status="queued", conclusion=None)], "running"),
+        ([_run(), _run(conclusion="failure")], "failed"),
+        ([_run(conclusion="timed_out")], "failed"),
+        ([_run(conclusion="action_required")], "failed"),
+        ([_run(), _run(conclusion="cancelled")], "canceled"),
+    ],
+)
+async def test_check_runs_aggregation(runs: list[dict[str, Any]], expected: str | None) -> None:
+    gc = _make_client(_handler_with(_pull_json(), runs))
+    assert await gc.latest_pipeline_status(REPO, mr_id="5") == expected
+
+
+async def test_no_head_sha_means_no_pipeline() -> None:
+    gc = _make_client(_handler_with(_pull_json(head={}), [_run()]))
+    assert await gc.latest_pipeline_status(REPO, mr_id="5") is None
+
+
+# ---------------------------------------------------------------------------
+#  fetch_mr_state mapping
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("pull", "state", "conflicts"),
+    [
+        (_pull_json(), "opened", False),
+        (_pull_json(merged_at="2026-08-24T00:00:00Z", state="closed"), "merged", False),
+        (_pull_json(state="closed"), "closed", False),
+        (_pull_json(mergeable=False, mergeable_state="dirty"), "opened", True),
+        (_pull_json(mergeable=None), "opened", False),  # tri-state: computing != conflict
+    ],
+)
+async def test_fetch_mr_state_mapping(pull: dict[str, Any], state: str, conflicts: bool) -> None:
+    gc = _make_client(_handler_with(pull, []))
+    out = await gc.fetch_mr_state(REPO, mr_id="5")
+    assert out["state"] == state
+    assert out["has_conflicts"] is conflicts
+    assert out["approved"] is None
+
+
+# ---------------------------------------------------------------------------
+#  Comments + transport details
+# ---------------------------------------------------------------------------
+
+
+async def test_post_mr_comment_body_and_path() -> None:
+    handler = _handler_with(_pull_json(), [])
+    gc = _make_client(handler)
+    await gc.post_mr_comment(REPO, "5", "hello from d3bs")
+    req = handler.seen[-1]  # type: ignore[attr-defined]
+    assert req.method == "POST"
+    assert req.url.path == "/repos/lzinik/d3bs/issues/5/comments"
+    assert json.loads(req.read()) == {"body": "hello from d3bs"}
+
+
+async def test_retries_on_500_then_succeeds() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(500, json={"message": "flake"})
+        return httpx.Response(200, json=_pull_json())
+
+    gc = _make_client(handler)
+    out = await gc.fetch_mr_state(REPO, mr_id="5")
+    assert out["state"] == "opened"
+    assert calls["n"] == 2
+
+
+async def test_error_status_raises() -> None:
+    gc = _make_client(lambda request: httpx.Response(404, json={"message": "nope"}))
+    with pytest.raises(httpx.HTTPStatusError):
+        await gc.fetch_mr_state(REPO, mr_id="5")
+
+
+def test_token_required() -> None:
+    with pytest.raises(ValueError, match="requires a token"):
+        GitHubClient(ProviderConfig(url="https://api.github.com", auth=AuthConfig(type="bearer")))
+
+
+# ---------------------------------------------------------------------------
+#  config_from_env: optional github
+# ---------------------------------------------------------------------------
+
+
+def _base_env() -> dict[str, str]:
+    return {
+        "JIRA_URL": "https://j.example.com",
+        "JIRA_TOKEN": "jt",
+        "GITLAB_URL": "https://gl.example.com",
+        "GITLAB_TOKEN": "glt",
+    }
+
+
+def test_config_from_env_github_optional() -> None:
+    cfg = config_from_env(env=_base_env())
+    assert "github" not in cfg.providers
+
+    cfg = config_from_env(env={**_base_env(), "GITHUB_TOKEN": "ghp_x"})
+    gh = cfg.providers["github"]
+    assert gh.url == "https://api.github.com"
+    assert gh.auth.type == "bearer" and gh.auth.token == "ghp_x"
+
+    cfg = config_from_env(
+        env={**_base_env(), "GITHUB_TOKEN": "ghp_x", "GITHUB_URL": "https://ghe.corp/api/v3"}
+    )
+    assert cfg.providers["github"].url == "https://ghe.corp/api/v3"

@@ -127,7 +127,7 @@ missing, the sandbox image lacks the runtime — bail the same way
 {{ ticket.body or "(empty)" }}
 
 - **Acceptance criteria**:
-{% for c in context.acceptance_criteria %}  - {{ c }}
+{% for c in acceptance_criteria | default(context.acceptance_criteria | default([]), true) %}  - {{ c }}
 {% endfor %}
 - **Proposed approach** (from context_gatherer):
 
