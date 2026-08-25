@@ -72,10 +72,16 @@ class RunEventHandler(logging.Handler):
     app runs in. A logging handler must never raise.
     """
 
-    def __init__(self, bus: EventBus, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(
+        self,
+        bus: EventBus,
+        loop: asyncio.AbstractEventLoop,
+        redactor: Any | None = None,
+    ) -> None:
         super().__init__()
         self._bus = bus
         self._loop = loop
+        self._redactor = redactor
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -91,6 +97,10 @@ class RunEventHandler(logging.Handler):
             }
             for key, val in record.__dict__.items():
                 if key not in _STDLIB_ATTRS and not key.startswith("_"):
+                    # Engine error strings can carry provider/HTTP text;
+                    # scrub every string before it reaches a subscriber.
+                    if self._redactor is not None and isinstance(val, str):
+                        val = self._redactor.scrub(val).text
                     payload[key] = val
             payload["run_id"] = str(run_id)
             self._loop.call_soon_threadsafe(self._bus.publish, str(run_id), payload)
@@ -98,7 +108,11 @@ class RunEventHandler(logging.Handler):
             pass
 
 
-def install_handler(bus: EventBus, loop: asyncio.AbstractEventLoop) -> RunEventHandler:
+def install_handler(
+    bus: EventBus,
+    loop: asyncio.AbstractEventLoop,
+    redactor: Any | None = None,
+) -> RunEventHandler:
     """Attach the capture handler; ensure INFO events actually reach it.
 
     Without ``setup_logging`` (tests, embedded use) the root level is
@@ -109,7 +123,7 @@ def install_handler(bus: EventBus, loop: asyncio.AbstractEventLoop) -> RunEventH
     logger = logging.getLogger(CAPTURE_LOGGER)
     if logger.getEffectiveLevel() > logging.INFO:
         logger.setLevel(logging.INFO)
-    handler = RunEventHandler(bus, loop)
+    handler = RunEventHandler(bus, loop, redactor)
     logger.addHandler(handler)
     return handler
 

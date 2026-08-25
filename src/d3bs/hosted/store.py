@@ -285,6 +285,32 @@ class PostgresWorkflowStore:
         rows = await pool.fetch("SELECT * FROM workflow_runs WHERE status = 'parked'")
         return [_run_from_record(r) for r in rows]
 
+    # -- hosted-only helpers (not on the Protocol) ---------------------
+
+    async def make_claimable(self, run_id: str) -> None:
+        """Fresh run → immediately claimable by any worker: parked with
+        wake_at = now (the claim-due loop's normal path)."""
+        pool = await self._pool()
+        await pool.execute(
+            "UPDATE workflow_runs SET status = 'parked', wake_at = now(),"
+            " updated_at = now() WHERE run_id = $1",
+            run_id,
+        )
+
+    async def request_resume(self, run_id: str, *, force: bool) -> None:
+        """Record resume intent; a worker claims it and clears the flag.
+
+        Replaces run.resume queue events: the run row itself carries the
+        request, so resume shares the claim-due machinery."""
+        pool = await self._pool()
+        await pool.execute(
+            "UPDATE workflow_runs SET resume_requested_at = now(),"
+            " resume_force = $2, wake_at = COALESCE(wake_at, now()),"
+            " updated_at = now() WHERE run_id = $1 AND status = 'parked'",
+            run_id,
+            force,
+        )
+
     # -- node executions ----------------------------------------------
 
     async def begin_execution(

@@ -252,3 +252,33 @@ async def test_contextvar_rescues_events_without_run_id(tmp_path: Path) -> None:
         assert payload["run_id"] == "rescue-run"
         assert payload["stage"] == "a"
         assert app.state.run_tasks == {}  # drive wrapper cleaned up
+
+
+async def test_emit_scrubs_known_secrets(tmp_path: Path) -> None:
+    """Engine error strings can carry provider/HTTP text; the handler
+    must scrub string fields before any subscriber sees them."""
+    from d3bs.api.events import EventBus, RunEventHandler
+    from d3bs.core.secret_scrubber import SecretRedactor
+
+    bus = EventBus()
+    queue = bus.subscribe("r-scrub")
+    handler = RunEventHandler(
+        bus, asyncio.get_running_loop(), SecretRedactor(["fake-known-secret-0123456789"])
+    )
+    logger = logging.getLogger("d3bs.test.scrub")
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        log_event(
+            logger,
+            logging.INFO,
+            "node.retry",
+            run_id="r-scrub",
+            node="check",
+            error="401 from https://x with token fake-known-secret-0123456789 rejected",
+        )
+    finally:
+        logger.removeHandler(handler)
+    payload = await asyncio.wait_for(queue.get(), 2)
+    assert "fake-known-secret-0123456789" not in payload["error"]
+    assert "401" in payload["error"]  # the rest of the message survives

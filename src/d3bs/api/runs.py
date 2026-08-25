@@ -21,8 +21,18 @@ TERMINAL_STATUSES = ("done", "failed", "escalated")
 HEARTBEAT_SECONDS = 15.0
 
 
-def _store(request: Request) -> WorkflowStore:
+def store_for(request: Request) -> WorkflowStore:
+    """The request's store: web = the runtime's single-tenant store;
+    serve = the base store scoped to the authenticated tenant (foreign
+    run probes return None → the existing 404 paths become tenant
+    authz with no endpoint changes)."""
+    if request.app.state.mode == "serve":
+        principal = request.state.principal
+        return request.app.state.base_store.scoped(principal.tenant_id)
     return request.app.state.runtime.store
+
+
+_store = store_for
 
 
 def _is_live(request: Request, run_id: str) -> bool:
@@ -68,14 +78,21 @@ async def get_run(request: Request, run_id: str) -> RunDetail:
 async def list_executions(request: Request, run_id: str) -> dict[str, list[Execution]]:
     await _get_run_or_404(request, run_id)
     rows = await _store(request).list_executions(run_id)
-    return {"executions": [Execution.from_row(r) for r in rows]}
+    redactor = request.app.state.redactor
+    return {"executions": [Execution.from_row(r, redactor=redactor) for r in rows]}
 
 
 @router.get("/runs/{run_id}/channels")
 async def get_channels(request: Request, run_id: str) -> dict[str, dict[str, Execution]]:
     await _get_run_or_404(request, run_id)
     channels = await _store(request).channels(run_id)
-    return {"channels": {node: Execution.from_row(r) for node, r in channels.items()}}
+    redactor = request.app.state.redactor
+    return {
+        "channels": {
+            node: Execution.from_row(r, redactor=redactor)
+            for node, r in channels.items()
+        }
+    }
 
 
 @router.post("/runs/{run_id}/resume", status_code=202)
@@ -87,10 +104,15 @@ async def resume_run(
         raise HTTPException(
             status_code=409, detail=f"run is terminal ({run.status}); cannot resume"
         )
+    force = body.force if body is not None else False
+    if request.app.state.mode == "serve":
+        # Record resume intent on the row; a worker claims it. (Lease-
+        # based liveness/409 arrives with the worker in PR5.)
+        await request.app.state.base_store.request_resume(run_id, force=force)
+        return {"run_id": run_id, "status": "resume_requested"}
     if _is_live(request, run_id):
         raise HTTPException(status_code=409, detail="run is already being driven")
     engine = request.app.state.runtime.engine
-    force = body.force if body is not None else False
     spawn_run_task(request.app, run_id, engine.resume(run_id, force=force))
     return {"run_id": run_id, "status": "resuming"}
 
@@ -122,7 +144,10 @@ async def stream_events(request: Request, run_id: str) -> StreamingResponse:
                     run, live=_is_live(request, run_id)
                 ).model_dump(mode="json"),
                 "executions": [
-                    Execution.from_row(r).model_dump(mode="json") for r in executions
+                    Execution.from_row(
+                        r, redactor=request.app.state.redactor
+                    ).model_dump(mode="json")
+                    for r in executions
                 ],
             }
             yield _frame("snapshot", snapshot)
