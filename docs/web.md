@@ -1,0 +1,90 @@
+# d3bs web v0 — self-hosted control plane
+
+Phase 4 of the platform roadmap (§9): the browser surface over the
+workflow engine. Two processes, one machine:
+
+```bash
+d3bs web                       # FastAPI backend + engine + scheduler (:8787)
+```
+
+```bash
+pnpm dev                       # the d3bs-web Next.js app (:3000)
+```
+
+Open http://localhost:3000/app, paste the API token that `d3bs web`
+printed (also in `~/.local/state/d3bs/web_token`), and you have:
+dashboard + runs list, a live run monitor, workflow CRUD with a YAML
+editor and a React Flow visual editor, connector setup, and one-click
+export packs.
+
+## Architecture notes
+
+- **Single writer.** `d3bs web` runs the engine and the wake scheduler
+  in-process and holds a `web.lock` flock — a second instance refuses
+  to start. Don't run `d3bs workflow watch` alongside it. The plain
+  CLI (`d3bs workflow status`, `run` from another terminal) is not
+  blocked but not recommended while the server is up; the store's
+  `busy_timeout` makes casual reads safe.
+- **Auth (v0).** One bearer token, generated on first start, stored
+  0600 next to the workflow DB (`D3BS_STATE_DIR` relocates both). The
+  UI keeps it in localStorage and sends `Authorization: Bearer`.
+  Delete the token file to rotate. Phase 5 replaces this wholesale
+  with multi-tenant auth.
+- **Same-origin proxy.** The Next app rewrites `/api/*` to
+  `D3BS_API_ORIGIN` (default `http://127.0.0.1:8787`) — no CORS, and
+  the SSE stream works with a plain header. The backend also accepts a
+  direct-origin setup: set `D3BS_WEB_ALLOW_ORIGIN` to enable CORS.
+- **Live events.** Engine events are captured by a logging handler
+  (zero engine changes) and fanned out per run over SSE: a `snapshot`
+  frame first, then `log` frames, `done` on terminal. `parked` keeps
+  the stream open — the in-process scheduler's later resume feeds the
+  same subscribers. SSE responses carry `Cache-Control: no-transform`;
+  proxies that gzip the stream buffer small frames into silence.
+- **Stored workflows.** User documents live as YAML text in the
+  `workflows` table (schema v2), with the visual editor's node
+  positions in a `layout_json` sidecar — never on the document
+  (`NodeSpec` is `extra="forbid"`, and export packs stay unchanged).
+  Builtin names are read-only; saving one forks it under a new name;
+  a stored name shadows a builtin at read/trigger time.
+- **Env expansion.** `/validate` is lenient: unset `${VAR}` references
+  are warnings. Trigger and export expand strictly against the server
+  environment (CLI semantics) and fail with the ConfigError message.
+- **Connectors.** Status endpoints return booleans and metadata only —
+  secret values never travel back over HTTP. Writes go to the OS
+  keyring and answer `restart_required: true`: provider clients are
+  built once per process.
+
+## Exit criterion, as verified (2026-08-25)
+
+All in the browser against real GitHub PRs, on this repo's own pull
+requests (the dogfood tradition):
+
+1. **Create** — forked `ci_babysitter` in the workflows UI; edited it
+   in the YAML tab (a broken graph surfaced the engine's exact
+   validation error live; fixing it flipped the panel to valid) and in
+   the visual editor.
+2. **Trigger** — started runs from the TriggerDialog; `start_run`
+   validates inputs synchronously (422 on missing), execution drives
+   in the background (202 + run id).
+3. **Watch** — the run monitor streamed `node.start`/`node.complete`
+   frames live, showed a park with its wake time, then showed the
+   in-process scheduler wake the run and continue on the *same* open
+   stream; after the PR merged, a browser-clicked resume ran the check
+   and the stream closed on `workflow.complete`.
+4. **Visual edit honored** — rewrote the `check → done` edge condition
+   in the React Flow editor to a never-true expression, saved
+   (condition + layout persisted), retriggered against a *merged* PR:
+   the run routed `check → nap → parked` instead of `done`. Reverting
+   the condition restored the old behavior.
+
+## Pointers
+
+- API surface: `src/d3bs/api/` (auth, runs + SSE, workflows CRUD/
+  validate/export, connectors). Tests: `tests/unit/test_api_*.py`.
+- Web app: the `d3bs-web` repo — `app/app/*` routes, `lib/sse.ts`
+  (pure SSE parser), `hooks/useRunEvents.ts`, `components/editor/*`
+  (fromDoc/toDoc mapping + canvas).
+- Known v0 gaps, deliberately deferred: no run cancel/stop endpoint
+  (kill `d3bs web` or mark the row; runs stay resumable), trigger
+  inputs are free-form key/value (not yet schema-aware from the
+  trigger spec), no hot connector reload, single-user auth.
