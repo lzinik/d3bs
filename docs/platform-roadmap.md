@@ -321,7 +321,7 @@ criteria are the contract.
 | **3** | Export v1 (neutral pack) | `d3bs-runtime` package (MCP server: actions, `validate_output`, `checkpoint`); exporter: workflow doc → runbook + agent cards + MCP config | Exported ticket→MR completes inside **two different vendors' harnesses** with no d3bs engine running — that pair is the neutrality proof |
 | **4** | Web v0 | Auth + backend; dashboard/run monitor; workflow CRUD; **then** React Flow visual editor | Create, trigger, and watch a run entirely from the browser; edit a graph visually and see the engine honor it |
 | **5** ✅ | Hosted multi-tenant | Postgres, SQS/Redis via the `EventQueue` Protocol, per-tenant Secrets Manager creds + webhook routing (imported from the June doc §7); hosted-sandbox decision (Fargate task-per-run) *made here, not before* | Two isolated tenants run concurrently, no cross-tenant leakage (June doc's Iter-2 criteria) |
-| **Later** | Options, not pillars | Managed inference ("no key? rent ours") as a billing feature; RAG as per-tenant context-enrichment nodes; more Layer-2 renderers; template gallery | — |
+| **Later** ✅ | Options, not pillars | Managed inference ("no key? rent ours") as a billing feature; RAG as per-tenant context-enrichment nodes; more Layer-2 renderers; template gallery | — |
 
 Sequencing rationale: the engine must exist before anything user-facing is
 honest (1); neutrality is the strategic bet, so prove it early and cheaply at
