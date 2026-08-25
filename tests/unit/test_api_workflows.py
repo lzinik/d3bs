@@ -1,0 +1,244 @@
+"""Web API workflow CRUD: stored docs, validation, shadowing, e2e."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from d3bs.api import create_app
+
+from .test_api_auth import TOKEN, _state_dir, make_client, make_runtime_builder  # noqa: F401
+from .test_api_events import GateRunner, _read_frames, _serve
+from .test_api_runs import AUTH, _poll_status, _registry
+
+WF_YAML = """\
+workflow: my_watch
+description: stored-doc fixture
+nodes:
+  - id: ping
+    type: action
+    action: x.a
+edges:
+  - from: ping
+    to: done
+limits:
+  max_node_executions: 10
+  max_duration: 1h
+  max_llm_calls: 5
+"""
+
+
+def _app(tmp_path: Path, **kw: Any) -> Any:
+    return create_app(
+        runtime_builder=make_runtime_builder(tmp_path, registry=_registry(), **kw),
+        token=TOKEN,
+    )
+
+
+async def test_crud_round_trip_and_catalog(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        resp = await client.put(
+            "/api/workflows/my_watch", headers=AUTH, json={"yaml": WF_YAML}
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"name": "my_watch", "warnings": []}
+
+        listed = (await client.get("/api/workflows", headers=AUTH)).json()["workflows"]
+        by_name = {i["name"]: i for i in listed}
+        assert by_name["my_watch"]["source"] == "stored"
+        assert by_name["ci_babysitter"]["source"] == "builtin"
+
+        got = (await client.get("/api/workflows/my_watch", headers=AUTH)).json()
+        assert got["yaml"] == WF_YAML
+        assert got["source"] == "stored" and got["layout"] is None
+        # server-parsed doc uses alias keys — clients never parse YAML
+        assert got["doc"]["workflow"] == "my_watch"
+        assert got["doc"]["edges"][0]["from"] == "ping"
+
+        # layout: saved separately, survives yaml-only saves
+        resp = await client.put(
+            "/api/workflows/my_watch/layout",
+            headers=AUTH,
+            json={"layout": {"ping": {"x": 10.5, "y": 20.0}}},
+        )
+        assert resp.status_code == 204
+        resp = await client.put(
+            "/api/workflows/my_watch", headers=AUTH, json={"yaml": WF_YAML + "# touched\n"}
+        )
+        assert resp.status_code == 200
+        got = (await client.get("/api/workflows/my_watch", headers=AUTH)).json()
+        assert got["layout"] == {"ping": {"x": 10.5, "y": 20.0}}
+
+        # builtin docs render yaml + doc, are read-only
+        got = (await client.get("/api/workflows/ci_babysitter", headers=AUTH)).json()
+        assert got["source"] == "builtin" and "workflow: ci_babysitter" in got["yaml"]
+        resp = await client.put(
+            "/api/workflows/ci_babysitter", headers=AUTH, json={"yaml": WF_YAML}
+        )
+        assert resp.status_code == 409 and "fork" in resp.json()["detail"]
+        assert (
+            await client.delete("/api/workflows/ci_babysitter", headers=AUTH)
+        ).status_code == 403
+
+        assert (
+            await client.delete("/api/workflows/my_watch", headers=AUTH)
+        ).status_code == 204
+        assert (
+            await client.delete("/api/workflows/my_watch", headers=AUTH)
+        ).status_code == 404
+        assert (
+            await client.put(
+                "/api/workflows/my_watch/layout", headers=AUTH, json={"layout": {}}
+            )
+        ).status_code == 404
+
+
+async def test_put_rejects_invalid_docs_with_graph_errors(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        bad = WF_YAML.replace("to: done", "to: ghost_node")
+        resp = await client.put("/api/workflows/my_watch", headers=AUTH, json={"yaml": bad})
+        assert resp.status_code == 422
+        errors = resp.json()["detail"]["errors"]
+        assert any("ghost_node" in e for e in errors)
+
+        # name mismatch between URL and document
+        resp = await client.put(
+            "/api/workflows/other_name", headers=AUTH, json={"yaml": WF_YAML}
+        )
+        assert resp.status_code == 422
+        assert any("must match" in e for e in resp.json()["detail"]["errors"])
+
+        # non-mapping YAML
+        resp = await client.put(
+            "/api/workflows/my_watch", headers=AUTH, json={"yaml": "- just\n- a list\n"}
+        )
+        assert resp.status_code == 422
+
+        # nothing got stored along the way
+        assert (await client.get("/api/workflows/my_watch", headers=AUTH)).status_code == 404
+
+
+async def test_env_expansion_lenient_validate_strict_trigger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("D3BS_TEST_WF_VAR", raising=False)
+    env_yaml = WF_YAML.replace(
+        "action: x.a", "action: x.a\n    with:\n      target: ${D3BS_TEST_WF_VAR}"
+    )
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        # validate: lenient — structural ok, unset var is a warning
+        resp = await client.post(
+            "/api/workflows/validate", headers=AUTH, json={"yaml": env_yaml}
+        )
+        body = resp.json()
+        assert body["ok"] is True
+        assert any("D3BS_TEST_WF_VAR" in w for w in body["warnings"])
+
+        # validate: structural failure reports errors
+        resp = await client.post(
+            "/api/workflows/validate",
+            headers=AUTH,
+            json={"yaml": env_yaml.replace("to: done", "to: ghost")},
+        )
+        body = resp.json()
+        assert body["ok"] is False and body["errors"]
+
+        # PUT stores it (with the warning); trigger is strict → 422
+        resp = await client.put(
+            "/api/workflows/my_watch", headers=AUTH, json={"yaml": env_yaml}
+        )
+        assert resp.status_code == 200
+        assert any("D3BS_TEST_WF_VAR" in w for w in resp.json()["warnings"])
+        resp = await client.post(
+            "/api/workflows/my_watch/trigger", headers=AUTH, json={}
+        )
+        assert resp.status_code == 422
+        assert "D3BS_TEST_WF_VAR" in resp.json()["detail"]
+
+        # set the var → trigger works
+        monkeypatch.setenv("D3BS_TEST_WF_VAR", "pr-1")
+        resp = await client.post(
+            "/api/workflows/my_watch/trigger", headers=AUTH, json={}
+        )
+        assert resp.status_code == 202
+        await _poll_status(client, resp.json()["run_id"], "done")
+
+
+async def test_stored_doc_shadows_builtin(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app):
+        # A shadow can't be created through the API (409) — simulate one
+        # written out-of-band (e.g. by a future import path).
+        shadow = WF_YAML.replace("workflow: my_watch", "workflow: ci_babysitter")
+        await app.state.runtime.store.put_workflow("ci_babysitter", shadow)
+        async with make_client(app) as client:
+            listed = (await client.get("/api/workflows", headers=AUTH)).json()["workflows"]
+            entries = [i for i in listed if i["name"] == "ci_babysitter"]
+            assert entries == [
+                {"name": "ci_babysitter", "source": "stored", "updated_at": entries[0]["updated_at"]}
+            ]
+            got = (await client.get("/api/workflows/ci_babysitter", headers=AUTH)).json()
+            assert got["source"] == "stored"
+
+            # trigger resolves the stored doc: 1 action node, no inputs needed
+            resp = await client.post(
+                "/api/workflows/ci_babysitter/trigger", headers=AUTH, json={}
+            )
+            assert resp.status_code == 202
+            run_id = resp.json()["run_id"]
+            data = await _poll_status(client, run_id, "done")
+            assert data["counts"]["node_executions"] == 1
+
+
+async def test_flagship_stored_doc_e2e_over_sse(
+    tmp_path: Path,
+) -> None:
+    """The canonical web path: PUT a stored doc, trigger it, watch the
+    SSE stream to done — through a real server."""
+    gated = """\
+workflow: wf_e2e
+nodes:
+  - id: work
+    type: agent
+    runner: builtin:gate
+edges:
+  - from: work
+    to: done
+limits:
+  max_node_executions: 10
+  max_duration: 1h
+  max_llm_calls: 5
+"""
+    runner = GateRunner()
+    app = create_app(
+        runtime_builder=make_runtime_builder(tmp_path, runner=runner), token=TOKEN
+    )
+    async with _serve(app) as base_url, httpx.AsyncClient(base_url=base_url, timeout=10) as client:
+        resp = await client.put(
+            "/api/workflows/wf_e2e", headers=AUTH, json={"yaml": gated}
+        )
+        assert resp.status_code == 200
+        resp = await client.post(
+            "/api/workflows/wf_e2e/trigger", headers=AUTH, json={}
+        )
+        assert resp.status_code == 202
+        run_id = resp.json()["run_id"]
+
+        async with client.stream(
+            "GET", f"/api/runs/{run_id}/events", headers=AUTH
+        ) as stream:
+            lines = stream.aiter_lines()
+            first = await asyncio.wait_for(_read_frames(lines, until="snapshot"), 5)
+            assert first[-1][1]["run"]["workflow_name"] == "wf_e2e"
+            runner.gate.set()
+            frames = await asyncio.wait_for(_read_frames(lines, until="done"), 5)
+        assert frames[-1][1]["status"] == "done"
+        events = [d["event"] for e, d in frames if e == "log"]
+        assert "node.complete" in events and "workflow.complete" in events

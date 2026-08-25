@@ -8,6 +8,16 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Workflow CRUD + connectors + export over HTTP** (platform Phase
+  4C): stored workflow documents (YAML text + visual-editor layout
+  sidecar) in a new `workflows` table — schema v2 with a stepwise
+  v1→v2 migration; CRUD/validate endpoints (lenient `${VAR}`
+  validation with warnings, strict expansion at trigger; builtin names
+  are read-only — fork under a new name; stored docs shadow builtins);
+  `GET /api/workflows/{name}/export` streams a pack zip; connector
+  endpoints over the keyring (status is booleans/metadata only —
+  secret values never travel back over HTTP; writes answer
+  `restart_required`).
 - **Web API** (platform Phase 4A): `d3bs web` serves a FastAPI backend
   (`d3bs.api`) — single-user bearer-token auth (token generated on
   first start, stored 0600 in the state dir), run listing/detail/
