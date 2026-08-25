@@ -218,6 +218,15 @@ class SqliteWorkflowStore:
     def scoped(self, tenant_id: str) -> SqliteWorkflowStore:
         return self
 
+    async def _raw_execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        """Test seam: one raw statement (dialect-specific; tests only) —
+        so tests never reach into the connection object directly."""
+
+        def _do() -> None:
+            self._ensure_conn().execute(sql, params)
+
+        await self._run_locked(_do)
+
     # ------------------------------------------------------------------
     #  Lifecycle
     # ------------------------------------------------------------------

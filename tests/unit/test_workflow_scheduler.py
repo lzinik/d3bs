@@ -88,14 +88,10 @@ async def test_tick_survives_broken_run(monkeypatch: Any) -> None:
     clock.advance(301)
 
     # corrupt the first run's stored doc so resume raises
-    def _corrupt() -> None:
-        conn = store._ensure_conn()  # noqa: SLF001
-        conn.execute(
-            "UPDATE workflow_runs SET doc_json = '{\"nope\": 1}' WHERE run_id = ?",
-            (bad,),
-        )
-
-    _corrupt()
+    await store._raw_execute(
+        "UPDATE workflow_runs SET doc_json = '{\"nope\": 1}' WHERE run_id = ?",
+        (bad,),
+    )
     scheduler = WakeScheduler(store=store, engine=engine)
     resumed = await scheduler.tick()
     assert resumed == 1  # the good one; the bad one was skipped, not fatal
