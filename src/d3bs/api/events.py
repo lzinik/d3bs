@@ -34,6 +34,8 @@ _log = logging.getLogger(__name__)
 CAPTURE_LOGGER = "d3bs"
 
 current_run_id: ContextVar[str | None] = ContextVar("d3bs_api_run_id", default=None)
+#: Hosted drives also carry the tenant, for per-tenant scrubbing.
+current_tenant_id: ContextVar[str | None] = ContextVar("d3bs_api_tenant_id", default=None)
 
 
 class EventBus:
@@ -77,11 +79,19 @@ class RunEventHandler(logging.Handler):
         bus: EventBus,
         loop: asyncio.AbstractEventLoop,
         redactor: Any | None = None,
+        *,
+        tenant_redactors: dict[str, Any] | None = None,
+        publisher: Any | None = None,
     ) -> None:
         super().__init__()
         self._bus = bus
         self._loop = loop
         self._redactor = redactor
+        #: Worker mode: per-tenant known-literal redactors, maintained by
+        #: the worker as it builds runtimes; falls back to `redactor`.
+        self._tenant_redactors = tenant_redactors
+        #: Worker mode: NotifyPublisher fanning events across processes.
+        self._publisher = publisher
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -95,15 +105,23 @@ class RunEventHandler(logging.Handler):
                 "ts": JSONFormatter._isotime(record.created),
                 "level": record.levelname,
             }
+            redactor = self._redactor
+            if self._tenant_redactors is not None:
+                tenant = current_tenant_id.get()
+                if tenant is not None:
+                    redactor = self._tenant_redactors.get(tenant, redactor)
             for key, val in record.__dict__.items():
                 if key not in _STDLIB_ATTRS and not key.startswith("_"):
                     # Engine error strings can carry provider/HTTP text;
                     # scrub every string before it reaches a subscriber.
-                    if self._redactor is not None and isinstance(val, str):
-                        val = self._redactor.scrub(val).text
+                    if redactor is not None and isinstance(val, str):
+                        val = redactor.scrub(val).text
                     payload[key] = val
             payload["run_id"] = str(run_id)
             self._loop.call_soon_threadsafe(self._bus.publish, str(run_id), payload)
+            if self._publisher is not None:
+                # Scrubbed already — safe to fan out across processes.
+                self._loop.call_soon_threadsafe(self._publisher.enqueue, payload)
         except Exception:  # noqa: BLE001 — a handler must never raise
             pass
 

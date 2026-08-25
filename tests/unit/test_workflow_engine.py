@@ -594,3 +594,26 @@ async def test_log_events_carry_run_id(caplog: pytest.LogCaptureFixture) -> None
         if getattr(r, "event", "") in ("workflow.start", "workflow.complete")
     ]
     assert events and all(getattr(r, "run_id", None) == run_id for r in events)
+
+
+async def test_resume_run_with_zero_executions_starts_from_top() -> None:
+    """Crash window zero: the driver died between start_run and the
+    first begin_execution. Resume must behave like execute — previously
+    it no-opd and the run hung 'running' forever."""
+    engine, store, registry, _, _ = _engine()
+    calls = _register_recorder(registry, "x.a")
+    doc = load_workflow_doc(
+        {
+            "workflow": "fresh_crash",
+            "nodes": [{"id": "one", "type": "action", "action": "x.a"}],
+            "edges": [{"from": "one", "to": "done"}],
+            "limits": _limits(),
+        }
+    )
+    run_id = await engine.start_run(doc, {})
+    # no execute() — simulate the crash, then a resume path (reaper/web restart)
+    handle = await engine.resume(run_id)
+    assert handle.status == "done"
+    assert calls == [{}]
+    rows = await store.list_executions(run_id)
+    assert [(r.node_id, r.status) for r in rows] == [("one", "ok")]

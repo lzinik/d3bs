@@ -12,6 +12,7 @@ dead-letter budget rather than crash-looping.
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from ..core.log import log_event
@@ -41,7 +42,11 @@ async def dispatch_event(
     base_store: PostgresWorkflowStore,
     cred_store: TenantCredentialStore,
     owner: str,
+    on_run_started: Callable[[str, object], Awaitable[None]] | None = None,
 ) -> DispatchResult:
+    """``on_run_started(run_id, runtime)`` fires after the run row exists
+    and before the drive — the worker's hook for lease-stamping and
+    heartbeat registration."""
     if event.kind != "webhook.trigger":
         raise DispatchError(f"unknown event kind {event.kind!r}")
     workflow_name = event.payload.get("workflow_name")
@@ -80,6 +85,8 @@ async def dispatch_event(
     )
     try:
         run_id = await start_run(runtime.store, doc, inputs)
+        if on_run_started is not None:
+            await on_run_started(run_id, runtime)
         log_event(
             _log,
             logging.INFO,

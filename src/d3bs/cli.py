@@ -980,6 +980,85 @@ def run_preset(
 
 
 # ---------------------------------------------------------------------------
+#  `d3bs serve` / `d3bs worker` — hosted mode (Phase 5)
+# ---------------------------------------------------------------------------
+
+
+def _require_pg_url(db_url: str | None) -> str:
+    url = db_url or os.environ.get("D3BS_DATABASE_URL")
+    if not url or not url.startswith(("postgres://", "postgresql://")):
+        typer.secho(
+            "hosted mode needs a Postgres DSN (--db-url or D3BS_DATABASE_URL); "
+            "for the SQLite single-user mode use `d3bs web`",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    return url
+
+
+@app.command()
+def serve(
+    host: str = typer.Option("127.0.0.1", "--host"),
+    port: int = typer.Option(8788, "--port", envvar="D3BS_SERVE_PORT"),
+    db_url: str | None = typer.Option(None, "--db-url"),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+    log_format: str = typer.Option("text", "--log-format", envvar="D3BS_LOG_FORMAT"),
+) -> None:
+    """Hosted API + webhook ingress (drives nothing; run `d3bs worker`)."""
+    _setup_logging(verbose, log_format)
+    url = _require_pg_url(db_url)
+    import uvicorn
+
+    from .api import create_app
+
+    api_app = create_app(mode="serve", db_url=url)
+    typer.secho(f"d3bs serve on http://{host}:{port}", fg=typer.colors.GREEN)
+    typer.echo("tenant API keys authenticate; create tenants with `d3bs tenant create`.")
+    server = uvicorn.Server(uvicorn.Config(api_app, host=host, port=port, log_config=None))
+    asyncio.run(server.serve())
+
+
+@app.command()
+def worker(
+    db_url: str | None = typer.Option(None, "--db-url"),
+    concurrency: int = typer.Option(4, "--concurrency"),
+    tick_seconds: float = typer.Option(5.0, "--tick-seconds"),
+    lease_seconds: float = typer.Option(60.0, "--lease-seconds"),
+    heartbeat_seconds: float = typer.Option(15.0, "--heartbeat-seconds"),
+    grace_seconds: float = typer.Option(15.0, "--grace-seconds"),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+    log_format: str = typer.Option("text", "--log-format", envvar="D3BS_LOG_FORMAT"),
+) -> None:
+    """Hosted execution worker: claims queue events + due runs."""
+    _setup_logging(verbose, log_format)
+    url = _require_pg_url(db_url)
+    from datetime import timedelta
+
+    from .hosted.worker import HostedWorker
+
+    hosted_worker = HostedWorker(
+        url,
+        concurrency=concurrency,
+        tick_seconds=tick_seconds,
+        lease=timedelta(seconds=lease_seconds),
+        heartbeat_seconds=heartbeat_seconds,
+        grace=timedelta(seconds=grace_seconds),
+    )
+
+    async def _run() -> None:
+        import signal
+
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, hosted_worker.stop)
+        await hosted_worker.run_forever()
+
+    typer.secho(f"d3bs worker {hosted_worker.owner}", fg=typer.colors.GREEN)
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
 #  `d3bs tenant` — hosted-mode tenant administration (Phase 5)
 # ---------------------------------------------------------------------------
 

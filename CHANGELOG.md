@@ -8,6 +8,18 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **`d3bs serve` + `d3bs worker`** (platform Phase 5, PR5): the hosted
+  topology — N stateless API instances + N execution workers over one
+  Postgres. Workers claim queue events and due runs with SKIP-LOCKED
+  leases, heartbeat renewals (a lost lease cancels the local drive),
+  and a grace-period reaper that returns stalled runs to the claimable
+  pool; resume intent rides the claim (no resume queue events). Run
+  events fan out across processes via LISTEN/NOTIFY (scrubbed
+  per-tenant before publish; oversized payloads slimmed with a
+  truncation flag) into each serve instance's SSE bus. Engine fix:
+  resuming a run that crashed before its first node now starts from the
+  top instead of hanging (crash window zero). Serve-mode liveness/409
+  is lease-based.
 - **Webhook triggers + work queue** (platform Phase 5, PR4): TriggerSpec
   gains the webhook binding (provider, event filter, `$payload.<path>`
   input mapping — every required input statically covered); per-tenant
