@@ -1,0 +1,155 @@
+"""Run endpoints: listing, detail, timeline, resume, and the SSE stream."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
+
+from ..core.workflow.store import RunRow, RunStatus, WorkflowStore
+from .auth import require_token
+from .events import EventBus, spawn_run_task
+from .models import Execution, ResumeRequest, RunDetail, RunSummary
+
+router = APIRouter(dependencies=[Depends(require_token)])
+
+TERMINAL_STATUSES = ("done", "failed", "escalated")
+HEARTBEAT_SECONDS = 15.0
+
+
+def _store(request: Request) -> WorkflowStore:
+    return request.app.state.runtime.store
+
+
+def _is_live(request: Request, run_id: str) -> bool:
+    task = request.app.state.run_tasks.get(run_id)
+    return task is not None and not task.done()
+
+
+async def _get_run_or_404(request: Request, run_id: str) -> RunRow:
+    run = await _store(request).get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"unknown run {run_id!r}")
+    return run
+
+
+@router.get("/runs")
+async def list_runs(
+    request: Request,
+    status: RunStatus | None = None,
+    workflow: str | None = None,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+) -> dict[str, list[RunSummary]]:
+    rows = await _store(request).list_runs(
+        limit=limit, offset=offset, status=status, workflow=workflow
+    )
+    return {
+        "runs": [
+            RunSummary.from_row(r, live=_is_live(request, r.run_id)) for r in rows
+        ]
+    }
+
+
+@router.get("/runs/{run_id}")
+async def get_run(request: Request, run_id: str) -> RunDetail:
+    run = await _get_run_or_404(request, run_id)
+    counts = await _store(request).counts(run_id)
+    return RunDetail.from_row_detail(
+        run, live=_is_live(request, run_id), counts=counts
+    )
+
+
+@router.get("/runs/{run_id}/executions")
+async def list_executions(request: Request, run_id: str) -> dict[str, list[Execution]]:
+    await _get_run_or_404(request, run_id)
+    rows = await _store(request).list_executions(run_id)
+    return {"executions": [Execution.from_row(r) for r in rows]}
+
+
+@router.get("/runs/{run_id}/channels")
+async def get_channels(request: Request, run_id: str) -> dict[str, dict[str, Execution]]:
+    await _get_run_or_404(request, run_id)
+    channels = await _store(request).channels(run_id)
+    return {"channels": {node: Execution.from_row(r) for node, r in channels.items()}}
+
+
+@router.post("/runs/{run_id}/resume", status_code=202)
+async def resume_run(
+    request: Request, run_id: str, body: ResumeRequest | None = None
+) -> dict[str, str]:
+    run = await _get_run_or_404(request, run_id)
+    if run.status in TERMINAL_STATUSES:
+        raise HTTPException(
+            status_code=409, detail=f"run is terminal ({run.status}); cannot resume"
+        )
+    if _is_live(request, run_id):
+        raise HTTPException(status_code=409, detail="run is already being driven")
+    engine = request.app.state.runtime.engine
+    force = body.force if body is not None else False
+    spawn_run_task(request.app, run_id, engine.resume(run_id, force=force))
+    return {"run_id": run_id, "status": "resuming"}
+
+
+# ---------------------------------------------------------------------------
+#  SSE
+# ---------------------------------------------------------------------------
+
+
+def _frame(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+
+@router.get("/runs/{run_id}/events")
+async def stream_events(request: Request, run_id: str) -> StreamingResponse:
+    await _get_run_or_404(request, run_id)
+    bus: EventBus = request.app.state.bus
+    store = _store(request)
+
+    async def gen() -> AsyncIterator[str]:
+        # Subscribe BEFORE the snapshot so nothing lands in the gap.
+        queue = bus.subscribe(run_id)
+        try:
+            run = await store.get_run(run_id)
+            executions = await store.list_executions(run_id)
+            assert run is not None  # checked above; runs are never deleted
+            snapshot = {
+                "run": RunSummary.from_row(
+                    run, live=_is_live(request, run_id)
+                ).model_dump(mode="json"),
+                "executions": [
+                    Execution.from_row(r).model_dump(mode="json") for r in executions
+                ],
+            }
+            yield _frame("snapshot", snapshot)
+            if run.status in TERMINAL_STATUSES:
+                yield _frame("done", {"run_id": run_id, "status": run.status})
+                return
+            while True:
+                try:
+                    payload = await asyncio.wait_for(queue.get(), HEARTBEAT_SECONDS)
+                except TimeoutError:
+                    yield ": hb\n\n"
+                    continue
+                yield _frame("log", payload)
+                if payload.get("event") == "workflow.complete":
+                    yield _frame(
+                        "done",
+                        {"run_id": run_id, "status": payload.get("status", "")},
+                    )
+                    return
+        finally:
+            bus.unsubscribe(run_id, queue)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )

@@ -979,6 +979,66 @@ def run_preset(
 
 
 # ---------------------------------------------------------------------------
+#  `d3bs web` — the web API (Phase 4)
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def web(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind address."),
+    port: int = typer.Option(8787, "--port", envvar="D3BS_WEB_PORT", help="TCP port."),
+    db: Path | None = typer.Option(None, "--db", help="Workflow DB path (default: state dir)."),
+    config_path: Path | None = typer.Option(None, "--config", help="Path to config YAML."),
+    overrides_dir: Path | None = typer.Option(None, "--overrides", help="Agent overrides directory."),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+    log_format: str = typer.Option("text", "--log-format", help="Log output format: text (default) or json.", envvar="D3BS_LOG_FORMAT"),
+) -> None:
+    """Serve the d3bs web API (engine + scheduler in-process).
+
+    This process is the single writer of the workflow DB: it runs its own
+    wake scheduler. Don't run `d3bs workflow watch` (or a second
+    `d3bs web`) alongside it.
+    """
+    _setup_logging(verbose, log_format)
+    import fcntl
+
+    import uvicorn
+
+    from .api import create_app
+    from .api.auth import load_or_create_token, token_path
+    from .core.workflow.store import default_db_path
+
+    lock_path = default_db_path().parent / "web.lock"
+    lock_file = lock_path.open("w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        typer.secho(
+            f"another `d3bs web` instance holds {lock_path} — refusing to start "
+            "(two writers would race the workflow DB).",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2) from None
+
+    token = load_or_create_token()
+    api_app = create_app(
+        config_path=config_path, db_path=db, overrides_dir=overrides_dir, token=token
+    )
+    typer.secho(f"d3bs web API on http://{host}:{port}", fg=typer.colors.GREEN)
+    typer.echo(f"API token (Authorization: Bearer ...): {token}")
+    typer.echo(f"token file: {token_path()}")
+    typer.echo("note: this process runs the wake scheduler — don't run `d3bs workflow watch` alongside it.")
+
+    uv_config = uvicorn.Config(api_app, host=host, port=port, log_config=None)
+    server = uvicorn.Server(uv_config)
+    try:
+        asyncio.run(server.serve())
+    finally:
+        lock_file.close()
+
+
+# ---------------------------------------------------------------------------
 #  `d3bs daemon` — background webhook server
 # ---------------------------------------------------------------------------
 

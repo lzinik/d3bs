@@ -214,6 +214,9 @@ class WorkflowStore:
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
+            # A second process (CLI status alongside `d3bs web`) should wait
+            # briefly rather than fail with "database is locked".
+            conn.execute("PRAGMA busy_timeout=5000")
             self._conn = conn
         return self._conn
 
@@ -251,7 +254,17 @@ class WorkflowStore:
     async def _run_locked(self, fn: Any) -> Any:
         await self.init()
         async with self._lock:
-            return await asyncio.to_thread(fn)
+            inner = asyncio.ensure_future(asyncio.to_thread(fn))
+            try:
+                return await asyncio.shield(inner)
+            except asyncio.CancelledError:
+                # A worker thread cannot be interrupted. Hold the lock until
+                # it actually finishes, or a concurrent close() would yank
+                # the sqlite connection out from under C code mid-query —
+                # a segfault, not an exception (seen on CI: scheduler task
+                # cancelled during list_due, then store.close()).
+                await asyncio.wait({inner})
+                raise
 
     # ------------------------------------------------------------------
     #  Runs
@@ -338,17 +351,49 @@ class WorkflowStore:
 
         return await self._run_locked(_do)
 
-    async def list_runs(self, *, limit: int = 50) -> list[RunRow]:
+    async def list_runs(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        status: RunStatus | None = None,
+        workflow: str | None = None,
+    ) -> list[RunRow]:
         def _do() -> list[RunRow]:
+            where: list[str] = []
+            params: list[object] = []
+            if status is not None:
+                where.append("status = ?")
+                params.append(status)
+            if workflow is not None:
+                where.append("workflow_name = ?")
+                params.append(workflow)
+            clause = f" WHERE {' AND '.join(where)}" if where else ""
             rows = (
                 self._ensure_conn()
                 .execute(
-                    "SELECT * FROM workflow_runs ORDER BY updated_at DESC LIMIT ?",
-                    (limit,),
+                    "SELECT * FROM workflow_runs"
+                    f"{clause} ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+                    (*params, limit, offset),
                 )
                 .fetchall()
             )
             return [_run_from_row(r) for r in rows]
+
+        return await self._run_locked(_do)
+
+    async def run_status_counts(self) -> dict[str, int]:
+        """Run counts grouped by status (the dashboard stat cards)."""
+
+        def _do() -> dict[str, int]:
+            rows = (
+                self._ensure_conn()
+                .execute(
+                    "SELECT status, COUNT(*) AS n FROM workflow_runs GROUP BY status"
+                )
+                .fetchall()
+            )
+            return {str(r["status"]): int(r["n"]) for r in rows}
 
         return await self._run_locked(_do)
 

@@ -8,6 +8,18 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Web API** (platform Phase 4A): `d3bs web` serves a FastAPI backend
+  (`d3bs.api`) — single-user bearer-token auth (token generated on
+  first start, stored 0600 in the state dir), run listing/detail/
+  timeline/channels, trigger + resume, live per-run **SSE event
+  streams** (a logging handler fans engine/stage events out to
+  subscribers; zero engine changes), workflow catalog, and `/api/stats`.
+  The wake scheduler runs in-process (single-writer discipline: a
+  `web.lock` flock refuses a second instance; don't run
+  `d3bs workflow watch` alongside). `WorkflowStore` gains list filters/
+  paging, status counts, and a `busy_timeout`. The vendor-neutrality
+  import gate now covers `d3bs/api`.
+
 - **Export v1** (platform Phase 3): `d3bs workflow export` compiles any
   workflow into a harness-portable pack — runbook + agent cards (prompt
   templates verbatim) + MCP configs + README — anchored by the new

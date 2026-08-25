@@ -1,0 +1,103 @@
+"""Wire models for the web API.
+
+The store returns plain dataclasses (``RunRow``/``ExecRow``); these are
+their Pydantic renderings plus the small request bodies. ``doc`` is the
+parsed run-snapshot document (``by_alias`` spelling: ``with``/``from``/
+``if``) — clients never parse YAML or ``doc_json`` themselves.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from ..core.workflow.store import ExecRow, RunRow
+
+
+class RunSummary(BaseModel):
+    run_id: str
+    workflow_name: str
+    status: str
+    status_reason: str | None = None
+    wake_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    #: An asyncio task is currently driving this run in the web process.
+    live: bool = False
+
+    @classmethod
+    def from_row(cls, row: RunRow, *, live: bool) -> RunSummary:
+        return cls(
+            run_id=row.run_id,
+            workflow_name=row.workflow_name,
+            status=row.status,
+            status_reason=row.status_reason,
+            wake_at=row.wake_at,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+            live=live,
+        )
+
+
+class RunDetail(RunSummary):
+    trigger: dict[str, Any] = Field(default_factory=dict)
+    doc: dict[str, Any] = Field(default_factory=dict)
+    edge_fires: dict[str, int] = Field(default_factory=dict)
+    counts: dict[str, int] = Field(default_factory=dict)
+
+    @classmethod
+    def from_row_detail(
+        cls, row: RunRow, *, live: bool, counts: dict[str, int]
+    ) -> RunDetail:
+        return cls(
+            **RunSummary.from_row(row, live=live).model_dump(),
+            trigger=row.trigger,
+            doc=json.loads(row.doc_json),
+            edge_fires=row.edge_fires,
+            counts=counts,
+        )
+
+
+class Execution(BaseModel):
+    seq: int
+    node_id: str
+    node_kind: str
+    attempt: int
+    status: str
+    wake_at: datetime | None = None
+    started_at: datetime
+    finished_at: datetime | None = None
+    outputs: dict[str, Any] = Field(default_factory=dict)
+    error: str | None = None
+    token_usage: dict[str, Any] | None = None
+
+    @classmethod
+    def from_row(cls, row: ExecRow) -> Execution:
+        return cls(
+            seq=row.seq,
+            node_id=row.node_id,
+            node_kind=row.node_kind,
+            attempt=row.attempt,
+            status=row.status,
+            wake_at=row.wake_at,
+            started_at=row.started_at,
+            finished_at=row.finished_at,
+            outputs=row.outputs,
+            error=row.error,
+            token_usage=row.token_usage,
+        )
+
+
+class TriggerRequest(BaseModel):
+    inputs: dict[str, Any] = Field(default_factory=dict)
+
+
+class TriggerResponse(BaseModel):
+    run_id: str
+
+
+class ResumeRequest(BaseModel):
+    force: bool = False

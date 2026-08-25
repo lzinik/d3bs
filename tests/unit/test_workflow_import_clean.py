@@ -30,6 +30,10 @@ FORBIDDEN = (
 
 
 def _imports_of(path: Path) -> list[str]:
+    import d3bs
+
+    root = Path(d3bs.__file__).parent
+    pkg_parts = ["d3bs", *path.relative_to(root).parent.parts]
     tree = ast.parse(path.read_text(), filename=str(path))
     found: list[str] = []
     for node in ast.walk(tree):
@@ -37,8 +41,8 @@ def _imports_of(path: Path) -> list[str]:
             found.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             if node.level > 0:
-                # resolve relative imports against the package
-                base = "d3bs.core.workflow" if node.level == 1 else "d3bs.core"
+                # resolve relative imports against the file's real package
+                base = ".".join(pkg_parts[: len(pkg_parts) - (node.level - 1)])
                 found.append(f"{base}.{node.module or ''}".rstrip("."))
             elif node.module:
                 found.append(node.module)
@@ -49,7 +53,7 @@ def _scan_dirs() -> list[Path]:
     import d3bs
 
     root = Path(d3bs.__file__).parent
-    dirs = [WORKFLOW_DIR, root / "runtime"]
+    dirs = [WORKFLOW_DIR, root / "runtime", root / "api"]
     export_dir = root / "export"
     if export_dir.is_dir():
         dirs.append(export_dir)
@@ -118,6 +122,8 @@ def test_subprocess_import_leaves_sdk_out_of_sys_modules() -> None:
         "import d3bs.workflows; "
         "import d3bs.runtime; "
         "import d3bs.runtime.server; "
+        "import d3bs.api; "
+        "import d3bs.api.app; "
         "import d3bs.cli; "
         "import d3bs.workflow_runtime; "
         "import d3bs.orchestrator; "
