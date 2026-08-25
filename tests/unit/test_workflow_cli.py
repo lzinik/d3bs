@@ -171,3 +171,53 @@ def test_resume_unknown_run_exits_1(tmp_path: Path, fake_runtime: ActionRegistry
 def test_watch_bad_interval_exits_2(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
     result = runner.invoke(app, ["workflow", "watch", "--interval", "soon", "--db", str(tmp_path / "wf.db")])
     assert result.exit_code == 2
+
+
+# ---------------------------------------------------------------------------
+#  workflow export
+# ---------------------------------------------------------------------------
+
+
+def test_export_builtin_happy_path(tmp_path: Path) -> None:
+    out = tmp_path / "pack"
+    result = runner.invoke(app, ["workflow", "export", "ci_babysitter", "--out", str(out)])
+    assert result.exit_code == 0, result.output
+    assert (out / "runbook.md").is_file()
+    assert (out / ".mcp.json").is_file()
+    assert "runbook.md" in result.output
+
+
+def test_export_unknown_workflow_exits_2(tmp_path: Path) -> None:
+    result = runner.invoke(
+        app, ["workflow", "export", "no_such", "--out", str(tmp_path / "x")]
+    )
+    assert result.exit_code == 2
+    assert "unknown workflow" in result.output
+
+
+def test_export_nonempty_dir_needs_force(tmp_path: Path) -> None:
+    out = tmp_path / "pack"
+    out.mkdir()
+    (out / "junk.txt").write_text("x")
+    result = runner.invoke(app, ["workflow", "export", "ci_babysitter", "--out", str(out)])
+    assert result.exit_code == 2
+    assert "not empty" in result.output
+    result = runner.invoke(
+        app, ["workflow", "export", "ci_babysitter", "--out", str(out), "--force"]
+    )
+    assert result.exit_code == 0
+
+
+def test_export_format_claude_only(tmp_path: Path) -> None:
+    out = tmp_path / "pack"
+    result = runner.invoke(
+        app, ["workflow", "export", "ci_babysitter", "--out", str(out), "--format", "claude"]
+    )
+    assert result.exit_code == 0
+    assert (out / ".mcp.json").is_file()
+    assert not (out / "mcp.generic.json").exists()
+
+    bad = runner.invoke(
+        app, ["workflow", "export", "ci_babysitter", "--out", str(tmp_path / "y"), "--format", "nope"]
+    )
+    assert bad.exit_code == 2
