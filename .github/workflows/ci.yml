@@ -87,7 +87,7 @@ jobs:
       - name: Install package and dev deps
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]" mypy types-pyyaml
+          pip install -e ".[dev,claude]" mypy types-pyyaml
 
       - name: Cache mypy
         uses: actions/cache@v4
@@ -121,11 +121,63 @@ jobs:
       - name: Install package and dev deps
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]" httpx
+          pip install -e ".[dev,claude]" httpx
 
       - name: Run unit tests
         # Excludes the Docker-spike tests — those need a live daemon AND
         # an Anthropic key. They run in `nightly.yml`.
+        run: |
+          pytest tests/unit/ tests/phase0/test_hook_unit.py \
+            -q --tb=short --strict-markers --strict-config \
+            --durations=10
+
+  # ─────────────────────────────────────────────────────────────────────────
+  #  No-SDK leg — the vendor-neutrality gate: engine, workflow CLI, and the
+  #  guarded test suite must work without the optional claude-agent-sdk.
+  # ─────────────────────────────────────────────────────────────────────────
+
+  test-no-sdk:
+    name: test (no claude-agent-sdk)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install WITHOUT the claude extra
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" httpx
+
+      - name: Assert the SDK really is absent
+        run: |
+          python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('claude_agent_sdk') is None else 1)"
+
+      - name: Engine + CLI import and run without the vendor SDK
+        run: |
+          python -c "import d3bs.cli, d3bs.workflow_runtime, d3bs.core.workflow.engine, d3bs.orchestrator"
+          d3bs --help > /dev/null
+          d3bs workflow --help > /dev/null
+          d3bs workflow list
+
+      - name: Missing extra produces the install hint
+        run: |
+          python - <<'PY'
+          from d3bs.core.stage_runner import DefaultStageRunner
+          try:
+              DefaultStageRunner()
+          except Exception as e:
+              assert "d3bs[claude]" in str(e), str(e)
+              print("install hint ok")
+          else:
+              raise SystemExit("expected ConfigError")
+          PY
+
+      - name: Guarded test suite (SDK tests auto-skip)
         run: |
           pytest tests/unit/ tests/phase0/test_hook_unit.py \
             -q --tb=short --strict-markers --strict-config \
@@ -237,7 +289,7 @@ jobs:
     # to the matrix. This single aggregate check stays stable across matrix
     # changes. Mark it required in repo settings instead of the matrix jobs.
     name: ci-success
-    needs: [lint, hadolint, test, cli-smoke, build-sandbox]
+    needs: [lint, hadolint, test, test-no-sdk, cli-smoke, build-sandbox]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -246,11 +298,13 @@ jobs:
           echo "lint=${{ needs.lint.result }}"
           echo "hadolint=${{ needs.hadolint.result }}"
           echo "test=${{ needs.test.result }}"
+          echo "test-no-sdk=${{ needs.test-no-sdk.result }}"
           echo "cli-smoke=${{ needs.cli-smoke.result }}"
           echo "build-sandbox=${{ needs.build-sandbox.result }}"
           if [[ "${{ needs.lint.result }}" != "success" ]] \
              || [[ "${{ needs.hadolint.result }}" != "success" ]] \
              || [[ "${{ needs.test.result }}" != "success" ]] \
+             || [[ "${{ needs.test-no-sdk.result }}" != "success" ]] \
              || [[ "${{ needs.cli-smoke.result }}" != "success" ]] \
              || [[ "${{ needs.build-sandbox.result }}" != "success" ]]; then
             exit 1
