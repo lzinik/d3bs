@@ -49,8 +49,11 @@ async def test_two_claimers_never_share(pg_store, pool) -> None:  # type: ignore
             got |= {c.run_id for c in claimed}
 
     a, b = await asyncio.gather(drain("w-a"), drain("w-b"))
+    # Disjointness + completeness are the invariants. "Both claimed at
+    # least one" is scheduler-timing-dependent on a single event loop
+    # (flaky); real cross-process participation is proven by
+    # test_worker_two_process.test_two_workers_share_the_load.
     assert len(a | b) == 30 and a.isdisjoint(b)
-    assert a and b
 
 
 async def test_resume_request_rides_the_claim(pg_store, pool) -> None:  # type: ignore[no-untyped-def]
