@@ -25,7 +25,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from functools import wraps
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -52,8 +52,6 @@ _log = logging.getLogger(__name__)
 
 _SHORT_TO_FULL = {short_tool_name(full): full for full in TOOL_MODELS}
 
-_F = TypeVar("_F", bound=Callable[..., Coroutine[Any, Any, Any]])
-
 _INSTRUCTIONS = (
     "d3bs-runtime is the deterministic sidecar for an exported d3bs "
     "workflow pack: it performs the side effects (repo/ticket actions, git "
@@ -65,7 +63,7 @@ _INSTRUCTIONS = (
 )
 
 
-def _tool_errors(fn: _F) -> _F:
+def _tool_errors[_F: Callable[..., Coroutine[Any, Any, Any]]](fn: _F) -> _F:
     """Every tool body funnels errors through ToolError.
 
     mcp masks unhandled exceptions as 'Error executing tool X' with the
