@@ -1,0 +1,200 @@
+"""End-to-end: signed webhook → queue → dispatch → engine-driven run.
+
+The fuse the roadmap called "run executor + trigger layer": a delivery
+enters through the per-tenant ingress, a claimed queue event builds the
+tenant's per-run runtime (recording fakes; audited credential
+resolves), and the engine drives the stored workflow to terminal.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from collections.abc import AsyncIterator
+from datetime import timedelta
+from typing import Any
+
+import httpx
+import pytest
+from cryptography.fernet import Fernet
+from httpx import ASGITransport
+
+from d3bs.api import create_app
+from d3bs.hosted import tenants as hosted_tenants
+from d3bs.hosted.dispatch import DispatchError, dispatch_event
+from d3bs.hosted.queue import PostgresWorkQueue
+
+pytestmark = pytest.mark.requires_postgres
+
+SECRET = "fake-hook-secret-0123456789"
+SENTINEL = "fake-acme-github-token-0123456789"
+
+WF_YAML = """\
+workflow: pr_triage
+trigger:
+  type: webhook
+  provider: github
+  events: ["pull_request.opened"]
+  map:
+    repo_path: $payload.repository.full_name
+    mr_id: $payload.pull_request.number
+  inputs:
+    repo_path: "!required"
+    mr_id: "!required"
+nodes:
+  - id: check
+    type: action
+    action: repo.check_mr
+    with:
+      repo_host: github.com
+      repo_path: $trigger.repo_path
+      mr_id: $trigger.mr_id
+edges:
+  - from: check
+    to: done
+limits:
+  max_node_executions: 10
+  max_duration: 1h
+  max_llm_calls: 5
+"""
+
+
+@pytest.fixture
+async def stack(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> AsyncIterator[dict[str, Any]]:
+    monkeypatch.setenv("D3BS_MASTER_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("D3BS_FAKE_PROVIDERS", "1")
+    monkeypatch.setenv("D3BS_FAKE_PROVIDERS_LOG", str(tmp_path / "calls.jsonl"))
+    monkeypatch.setenv("D3BS_TENANT_RUN_ROOT", str(tmp_path / "tenants"))
+    app = create_app(mode="serve", db_url=pg_dsn)
+    async with app.router.lifespan_context(app):
+        pool = await app.state.base_store._pool()
+        record, key = await hosted_tenants.create_tenant(pool, "acme")
+        await app.state.cred_store.set(
+            "acme", "webhook.github.secret", SECRET, accessor="test"
+        )
+        await app.state.cred_store.set(
+            "acme", "github.token", SENTINEL, accessor="test"
+        )
+        yield {
+            "app": app,
+            "pool": pool,
+            "token": key.token,
+            "webhook_token": record.webhook_token,
+            "calls_log": tmp_path / "calls.jsonl",
+        }
+
+
+def _signed(body: dict[str, Any], delivery: str) -> tuple[bytes, dict[str, str]]:
+    raw = json.dumps(body).encode()
+    sig = hmac.new(SECRET.encode(), raw, hashlib.sha256).hexdigest()
+    return raw, {
+        "X-Hub-Signature-256": f"sha256={sig}",
+        "X-GitHub-Event": "pull_request",
+        "X-GitHub-Delivery": delivery,
+        "Content-Type": "application/json",
+    }
+
+
+async def test_webhook_to_done_run(stack: dict[str, Any]) -> None:
+    app = stack["app"]
+    auth = {"Authorization": f"Bearer {stack['token']}"}
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://t"
+    ) as client:
+        resp = await client.put(
+            "/api/workflows/pr_triage", headers=auth, json={"yaml": WF_YAML}
+        )
+        assert resp.status_code == 200, resp.text
+        got = (await client.get("/api/workflows/pr_triage", headers=auth)).json()
+        assert got["webhook_url"] == f"/webhooks/github/{stack['webhook_token']}"
+
+        body = {
+            "action": "opened",
+            "pull_request": {"number": 42},
+            "repository": {"full_name": "acme/web"},
+        }
+        raw, headers = _signed(body, "delivery-1")
+        resp = await client.post(
+            f"/webhooks/github/{stack['webhook_token']}", content=raw, headers=headers
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["workflows"] == ["pr_triage"]
+
+    # a worker's tick: claim + dispatch + ack
+    queue = PostgresWorkQueue(stack["pool"])
+    events = await queue.claim(owner="w-test", limit=5, lease=timedelta(seconds=60))
+    assert len(events) == 1
+    result = await dispatch_event(
+        events[0],
+        base_store=app.state.base_store,
+        cred_store=app.state.cred_store,
+        owner="w-test",
+    )
+    assert result.status == "done"
+    assert events[0].event_seq is not None
+    await queue.ack(events[0].event_seq)
+
+    # the run is tenant-scoped, its inputs mapped from the payload
+    scoped = app.state.base_store.scoped("acme")
+    run = await scoped.get_run(result.run_id)
+    assert run is not None and run.status == "done"
+    assert run.trigger == {"repo_path": "acme/web", "mr_id": 42}
+    execs = await scoped.list_executions(result.run_id)
+    assert [(e.node_id, e.status) for e in execs] == [("check", "ok")]
+
+    # the recording fake proves the run used ACME's sentinel token
+    calls = [
+        json.loads(line)
+        for line in stack["calls_log"].read_text().splitlines()
+    ]
+    assert calls and all(c["tenant"] == "acme" and c["token"] == SENTINEL for c in calls)
+
+    # ...and the credential audit ties the resolves to this dispatch
+    audit = await stack["pool"].fetch(
+        "SELECT key, accessor FROM credential_access_audit"
+        " WHERE tenant_id = 'acme' AND accessor = 'worker:w-test'"
+    )
+    assert any(r["key"] == "github.token" for r in audit)
+
+
+async def test_poison_event_dead_letters(stack: dict[str, Any]) -> None:
+    app = stack["app"]
+    auth = {"Authorization": f"Bearer {stack['token']}"}
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://t"
+    ) as client:
+        resp = await client.put(
+            "/api/workflows/pr_triage", headers=auth, json={"yaml": WF_YAML}
+        )
+        assert resp.status_code == 200
+        # payload missing the mapped path → dispatch must nack, not crash
+        body = {"action": "opened", "pull_request": {"number": 1}}
+        raw, headers = _signed(body, "delivery-poison")
+        resp = await client.post(
+            f"/webhooks/github/{stack['webhook_token']}", content=raw, headers=headers
+        )
+        assert resp.status_code == 200
+
+    queue = PostgresWorkQueue(stack["pool"])
+    for attempt in range(1, 6):
+        events = await queue.claim(owner="w", limit=1, lease=timedelta(seconds=60))
+        assert len(events) == 1 and events[0].attempts == attempt
+        with pytest.raises(DispatchError, match="repository"):
+            await dispatch_event(
+                events[0],
+                base_store=app.state.base_store,
+                cred_store=app.state.cred_store,
+                owner="w",
+            )
+        assert events[0].event_seq is not None
+        await queue.nack(
+            events[0].event_seq, retry_in=timedelta(0), error="map failure"
+        )
+    assert await queue.claim(owner="w", limit=1, lease=timedelta(seconds=60)) == []
+    status = await stack["pool"].fetchval(
+        "SELECT status FROM queue_events WHERE event_id LIKE 'delivery-poison%'"
+    )
+    assert status == "dead"

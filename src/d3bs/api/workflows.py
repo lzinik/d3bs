@@ -219,6 +219,15 @@ async def get_workflow(request: Request, name: str) -> dict[str, Any]:
             doc, warnings = _validate_lenient(stored.yaml, serve_mode=_serve_mode(request))
         except WorkflowValidationError as exc:  # stored docs are always valid; belt+braces
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+        webhook_url: str | None = None
+        if _serve_mode(request) and doc.trigger.type == "webhook":
+            pool = await request.app.state.base_store._pool()
+            token = await pool.fetchval(
+                "SELECT webhook_token FROM tenants WHERE tenant_id = $1",
+                request.state.principal.tenant_id,
+            )
+            if token:
+                webhook_url = f"/webhooks/{doc.trigger.provider}/{token}"
         return {
             "name": name,
             "source": "stored",
@@ -226,6 +235,7 @@ async def get_workflow(request: Request, name: str) -> dict[str, Any]:
             "doc": _doc_json(doc),
             "layout": stored.layout,
             "warnings": warnings,
+            "webhook_url": webhook_url,
         }
     if name in BUILTIN_WORKFLOWS:
         doc = load_workflow(name)
@@ -263,8 +273,64 @@ async def put_workflow(
                 ]
             },
         )
+    if _serve_mode(request) and doc.trigger.type == "webhook":
+        # Registration-time fail-secure: a webhook-bound workflow needs a
+        # non-empty provider secret BEFORE it can be saved — the per-
+        # tenant descendant of the daemon's empty-secret boot check.
+        principal = request.state.principal
+        secret = await request.app.state.cred_store.resolve(
+            principal.tenant_id,
+            f"webhook.{doc.trigger.provider}.secret",
+            accessor="serve:workflow-put",
+        )
+        if not secret:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "errors": [
+                        f"webhook trigger requires a stored secret: run "
+                        f"`d3bs tenant cred-set {principal.tenant_id} "
+                        f"webhook.{doc.trigger.provider}.secret` first"
+                    ]
+                },
+            )
     await _store(request).put_workflow(name, body.yaml, layout=body.layout)
+    if _serve_mode(request):
+        await _sync_webhook_binding(request, name, doc)
     return {"name": name, "warnings": warnings}
+
+
+async def _sync_webhook_binding(request: Request, name: str, doc: WorkflowDoc) -> None:
+    """Keep the webhook_bindings projection consistent with the stored doc."""
+    import json as _json
+
+    principal = request.state.principal
+    pool = await request.app.state.base_store._pool()
+    if doc.trigger.type == "webhook":
+        await pool.execute(
+            "INSERT INTO webhook_bindings (tenant_id, provider, workflow_name,"
+            " events_json) VALUES ($1, $2, $3, $4)"
+            " ON CONFLICT (tenant_id, provider, workflow_name)"
+            " DO UPDATE SET events_json = excluded.events_json",
+            principal.tenant_id,
+            doc.trigger.provider,
+            name,
+            _json.dumps(doc.trigger.events),
+        )
+        # a provider change must not leave a stale binding behind
+        await pool.execute(
+            "DELETE FROM webhook_bindings WHERE tenant_id = $1"
+            " AND workflow_name = $2 AND provider != $3",
+            principal.tenant_id,
+            name,
+            doc.trigger.provider,
+        )
+    else:
+        await pool.execute(
+            "DELETE FROM webhook_bindings WHERE tenant_id = $1 AND workflow_name = $2",
+            principal.tenant_id,
+            name,
+        )
 
 
 @router.delete("/workflows/{name}", status_code=204)
@@ -273,6 +339,13 @@ async def delete_workflow(request: Request, name: str) -> Response:
         raise HTTPException(status_code=403, detail="builtins cannot be deleted")
     if not await _store(request).delete_workflow(name):
         raise HTTPException(status_code=404, detail=f"unknown workflow {name!r}")
+    if _serve_mode(request):
+        pool = await request.app.state.base_store._pool()
+        await pool.execute(
+            "DELETE FROM webhook_bindings WHERE tenant_id = $1 AND workflow_name = $2",
+            request.state.principal.tenant_id,
+            name,
+        )
     return Response(status_code=204)
 
 

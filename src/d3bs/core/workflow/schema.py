@@ -152,16 +152,54 @@ class EdgeSpec(BaseModel):
 class TriggerSpec(BaseModel):
     """Metadata block, not a node.
 
-    Phase 1 only wires ``manual``; the ``type`` field reserves the shape for
-    webhook/cron binding (Phase 1.5). ``inputs`` maps run-input names to
-    default values; the sentinel value ``"!required"`` marks an input the
-    caller must supply.
+    ``manual`` (default): triggered by CLI/API with explicit inputs.
+    ``webhook`` (Phase 5): bound to a provider's webhook deliveries —
+    ``provider`` names the verifier (github/gitlab/jira), ``events``
+    optionally filters provider event types, and ``map`` builds run
+    inputs from the delivery payload (literals or ``$payload.<path>``
+    refs; see ``trigger_map``). Every ``"!required"`` input must be
+    covered by ``map`` — statically checked, so a webhook can never hit
+    the engine's missing-inputs error at delivery time. A webhook-bound
+    workflow remains manually triggerable.
+
+    ``inputs`` maps run-input names to default values; the sentinel
+    value ``"!required"`` marks an input the caller must supply.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    type: str = "manual"
+    type: Literal["manual", "webhook"] = "manual"
+    provider: str | None = None
+    events: list[str] = Field(default_factory=list)
+    map: dict[str, Any] = Field(default_factory=dict)
     inputs: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_webhook_binding(self) -> TriggerSpec:
+        if self.type != "webhook":
+            if self.provider or self.events or self.map:
+                raise ValueError(
+                    "provider/events/map are only valid with trigger type "
+                    "'webhook'"
+                )
+            return self
+        if not self.provider:
+            raise ValueError("webhook trigger requires provider:")
+        from .trigger_map import TriggerMapError, is_payload_ref, validate_payload_ref
+
+        for name, value in self.map.items():
+            if is_payload_ref(value):
+                try:
+                    validate_payload_ref(value)
+                except TriggerMapError as exc:
+                    raise ValueError(f"map.{name}: {exc}") from exc
+        uncovered = [k for k in self.required_inputs() if k not in self.map]
+        if uncovered:
+            raise ValueError(
+                f"webhook trigger must map every required input; missing: "
+                f"{uncovered}"
+            )
+        return self
 
     def required_inputs(self) -> list[str]:
         return [k for k, v in self.inputs.items() if v == REQUIRED_INPUT]
@@ -305,6 +343,16 @@ def load_workflow_doc(raw: dict[str, Any]) -> WorkflowDoc:
         return WorkflowDoc.model_validate(raw)
     except ValidationError as e:
         raise WorkflowValidationError(f"invalid workflow document: {e}") from e
+
+
+def load_workflow_yaml_text(text: str) -> WorkflowDoc:
+    """Parse a document from YAML text with NO env expansion — the
+    hosted dispatch path (stored docs may not reference the server
+    environment by policy; see docs/hosted.md)."""
+    raw = yaml.safe_load(text)
+    if not isinstance(raw, dict):
+        raise WorkflowValidationError("workflow document must be a mapping")
+    return load_workflow_doc(raw)
 
 
 def load_workflow_yaml(path: Path, *, env: dict[str, str] | None = None) -> WorkflowDoc:
