@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import typer
 
@@ -976,6 +977,247 @@ def run_preset(
             return 1
 
     sys.exit(asyncio.run(_run()))
+
+
+# ---------------------------------------------------------------------------
+#  `d3bs tenant` — hosted-mode tenant administration (Phase 5)
+# ---------------------------------------------------------------------------
+
+tenant_app = typer.Typer(help="Hosted-mode tenant administration (Postgres).")
+app.add_typer(tenant_app, name="tenant")
+
+
+def _tenant_pool(db_url: str | None) -> Any:
+    url = db_url or os.environ.get("D3BS_DATABASE_URL")
+    if not url or not url.startswith(("postgres://", "postgresql://")):
+        typer.secho(
+            "a Postgres DSN is required: --db-url or D3BS_DATABASE_URL",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    async def _open() -> Any:
+        from .hosted.pg import create_pool, init_pg
+
+        pool = await create_pool(url)
+        await init_pg(pool)
+        return pool
+
+    return _open
+
+
+def _read_secret_value(value_env: str | None) -> str:
+    """Secrets come from an env var name or stdin — never argv."""
+    if value_env:
+        value = os.environ.get(value_env)
+        if not value:
+            typer.secho(f"env var {value_env!r} is unset", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=2)
+        return value
+    typer.echo("Enter value (stdin): ", err=True, nl=False)
+    value = sys.stdin.readline().strip()
+    if not value:
+        typer.secho("empty value", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2)
+    return value
+
+
+def _master_key_or_exit() -> str:
+    key = os.environ.get("D3BS_MASTER_KEY")
+    if not key:
+        typer.secho(
+            "D3BS_MASTER_KEY is required for credential operations "
+            "(a Fernet key; python -c 'from cryptography.fernet import "
+            "Fernet; print(Fernet.generate_key().decode())')",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    return key
+
+
+@tenant_app.command("create")
+def tenant_create(
+    tenant_id: str = typer.Argument(..., help="Tenant slug (e.g. acme)."),
+    display_name: str | None = typer.Option(None, "--name"),
+    db_url: str | None = typer.Option(None, "--db-url"),
+) -> None:
+    """Create a tenant; prints its first API key ONCE."""
+
+    async def _run() -> None:
+        from .hosted import tenants as hosted_tenants
+
+        pool = await _tenant_pool(db_url)()
+        try:
+            record, key = await hosted_tenants.create_tenant(pool, tenant_id, display_name)
+        finally:
+            await pool.close()
+        typer.secho(f"tenant {record.tenant_id} created", fg=typer.colors.GREEN)
+        typer.echo(f"webhook token: {record.webhook_token}")
+        typer.echo(f"API key (shown once): {key.token}")
+
+    asyncio.run(_run())
+
+
+@tenant_app.command("list")
+def tenant_list(db_url: str | None = typer.Option(None, "--db-url")) -> None:
+    async def _run() -> None:
+        from .hosted import tenants as hosted_tenants
+
+        pool = await _tenant_pool(db_url)()
+        try:
+            for record in await hosted_tenants.list_tenants(pool):
+                typer.echo(
+                    f"{record.tenant_id}\t{record.status}\t{record.display_name}"
+                )
+        finally:
+            await pool.close()
+
+    asyncio.run(_run())
+
+
+@tenant_app.command("key-issue")
+def tenant_key_issue(
+    tenant_id: str = typer.Argument(...),
+    name: str = typer.Option("", "--name"),
+    db_url: str | None = typer.Option(None, "--db-url"),
+) -> None:
+    async def _run() -> None:
+        from .hosted import tenants as hosted_tenants
+
+        pool = await _tenant_pool(db_url)()
+        try:
+            key = await hosted_tenants.issue_key(pool, tenant_id, name=name)
+        finally:
+            await pool.close()
+        typer.echo(f"API key (shown once): {key.token}")
+
+    asyncio.run(_run())
+
+
+@tenant_app.command("key-revoke")
+def tenant_key_revoke(
+    key_id: str = typer.Argument(...),
+    db_url: str | None = typer.Option(None, "--db-url"),
+) -> None:
+    async def _run() -> None:
+        from .hosted import tenants as hosted_tenants
+
+        pool = await _tenant_pool(db_url)()
+        try:
+            ok = await hosted_tenants.revoke_key(pool, key_id)
+        finally:
+            await pool.close()
+        if not ok:
+            typer.secho("no active key with that id", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1)
+        typer.secho("revoked", fg=typer.colors.GREEN)
+
+    asyncio.run(_run())
+
+
+@tenant_app.command("cred-set")
+def tenant_cred_set(
+    tenant_id: str = typer.Argument(...),
+    key: str = typer.Argument(..., help="e.g. github.token, llm.api_key, webhook.github.secret"),
+    value_env: str | None = typer.Option(
+        None, "--value-env", help="Env var holding the value (else stdin). Never argv."
+    ),
+    db_url: str | None = typer.Option(None, "--db-url"),
+) -> None:
+    master = _master_key_or_exit()
+    value = _read_secret_value(value_env)
+    # Mirror of tenant_runtime's guard: per-tenant anthropic keys cannot
+    # share a worker process (process-global env injection).
+    if key == "llm.provider" and value == "anthropic":
+        typer.secho(
+            "llm.provider=anthropic is not supported in hosted mode "
+            "(see docs/hosted.md); use openai-compatible",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    async def _run() -> None:
+        from .hosted.secrets import PostgresCredentialStore
+
+        pool = await _tenant_pool(db_url)()
+        try:
+            store = PostgresCredentialStore(pool, master)
+            await store.set(tenant_id, key, value, accessor="cli")
+        finally:
+            await pool.close()
+        typer.secho(f"stored {tenant_id}/{key}", fg=typer.colors.GREEN)
+
+    asyncio.run(_run())
+
+
+@tenant_app.command("cred-list")
+def tenant_cred_list(
+    tenant_id: str = typer.Argument(...),
+    db_url: str | None = typer.Option(None, "--db-url"),
+) -> None:
+    master = _master_key_or_exit()
+
+    async def _run() -> None:
+        from .hosted.secrets import PostgresCredentialStore
+
+        pool = await _tenant_pool(db_url)()
+        try:
+            store = PostgresCredentialStore(pool, master)
+            for name in await store.list_keys(tenant_id):
+                typer.echo(name)
+        finally:
+            await pool.close()
+
+    asyncio.run(_run())
+
+
+@tenant_app.command("cred-delete")
+def tenant_cred_delete(
+    tenant_id: str = typer.Argument(...),
+    key: str = typer.Argument(...),
+    db_url: str | None = typer.Option(None, "--db-url"),
+) -> None:
+    master = _master_key_or_exit()
+
+    async def _run() -> None:
+        from .hosted.secrets import PostgresCredentialStore
+
+        pool = await _tenant_pool(db_url)()
+        try:
+            store = PostgresCredentialStore(pool, master)
+            await store.delete(tenant_id, key, accessor="cli")
+        finally:
+            await pool.close()
+        typer.secho(f"deleted {tenant_id}/{key}", fg=typer.colors.GREEN)
+
+    asyncio.run(_run())
+
+
+@tenant_app.command("webhook-url")
+def tenant_webhook_url(
+    tenant_id: str = typer.Argument(...),
+    provider: str = typer.Option("github", "--provider"),
+    db_url: str | None = typer.Option(None, "--db-url"),
+) -> None:
+    async def _run() -> None:
+        from .hosted import tenants as hosted_tenants
+
+        pool = await _tenant_pool(db_url)()
+        try:
+            records = await hosted_tenants.list_tenants(pool)
+        finally:
+            await pool.close()
+        for record in records:
+            if record.tenant_id == tenant_id:
+                typer.echo(f"/webhooks/{provider}/{record.webhook_token}")
+                return
+        typer.secho("unknown tenant", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------

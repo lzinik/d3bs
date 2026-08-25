@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     owner_id         TEXT,
     lease_expires_at TIMESTAMPTZ,
     claimed_at       TIMESTAMPTZ,
+    resume_requested_at TIMESTAMPTZ,
+    resume_force     BOOLEAN NOT NULL DEFAULT false,
     created_at       TIMESTAMPTZ NOT NULL,
     updated_at       TIMESTAMPTZ NOT NULL
 );

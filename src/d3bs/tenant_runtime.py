@@ -1,0 +1,196 @@
+"""Per-tenant runtime assembly for hosted mode.
+
+Where `workflow_runtime.build_runtime` wires ONE process-global config,
+this module resolves a tenant's credentials (every resolve audited,
+with the run id when driving a run) and assembles a runtime scoped to
+that tenant: providers, stage runner, secret redactor, per-tenant
+sandbox/cache roots, and an engine over a tenant-scoped store.
+
+Built **per run** on the worker path — a deliberate choice over a TTL
+cache: provider clients are cheap to construct at this scale, and a
+fresh build gives the credential-access audit a truthful row set per
+run (the Phase 5 isolation proof). ``aclose()`` after the drive.
+
+``D3BS_FAKE_PROVIDERS=1`` swaps real provider clients for recording
+fakes (the exit-harness seam; inert otherwise).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from .core.config import (
+    AuthConfig,
+    DevflowConfig,
+    LLMConfig,
+    ProviderConfig,
+    SandboxConfig,
+)
+from .core.workflow.engine import WorkflowEngine
+from .workflow_runtime import (
+    build_agent_resolver,
+    build_providers,
+    build_sandbox_factory,
+    build_stage_runner,
+)
+
+if TYPE_CHECKING:
+    from .core.workflow.actions import ActionRegistry
+    from .core.workflow.store_protocol import WorkflowStore
+    from .hosted.secrets import TenantCredentialStore
+
+_log = logging.getLogger(__name__)
+
+#: Credential keys the runtime understands (docs/hosted.md documents these).
+CRED_KEYS = (
+    "jira.url",
+    "jira.token",
+    "jira.email",
+    "gitlab.url",
+    "gitlab.token",
+    "github.token",
+    "github.url",
+    "llm.provider",
+    "llm.model",
+    "llm.api_key",
+    "llm.base_url",
+)
+
+
+@dataclass
+class TenantRuntime:
+    tenant_id: str
+    engine: WorkflowEngine
+    store: WorkflowStore
+    providers: dict[str, Any]
+    config: DevflowConfig
+
+    async def aclose(self) -> None:
+        for client in self.providers.values():
+            close = getattr(client, "aclose", None)
+            if close is not None:
+                await close()
+
+
+async def resolve_tenant_config(
+    tenant_id: str,
+    cred_store: TenantCredentialStore,
+    *,
+    accessor: str,
+    run_id: str | None = None,
+    base_run_root: str | None = None,
+) -> DevflowConfig:
+    """Build a DevflowConfig from the tenant's stored credentials.
+
+    Every ``resolve`` writes an audit row (hit or miss) tagged with the
+    accessor and, when driving, the run id.
+    """
+
+    async def get(key: str) -> str | None:
+        return await cred_store.resolve(
+            tenant_id, key, accessor=accessor, run_id=run_id
+        )
+
+    providers: dict[str, ProviderConfig] = {}
+    jira_url, jira_token = await get("jira.url"), await get("jira.token")
+    if jira_url and jira_token:
+        email = await get("jira.email")
+        auth = (
+            AuthConfig(type="basic", username=email, password=jira_token)
+            if email
+            else AuthConfig(type="bearer", token=jira_token)
+        )
+        providers["jira"] = ProviderConfig(url=jira_url, auth=auth)
+    gitlab_url, gitlab_token = await get("gitlab.url"), await get("gitlab.token")
+    if gitlab_url and gitlab_token:
+        providers["gitlab"] = ProviderConfig(
+            url=gitlab_url, auth=AuthConfig(type="token", token=gitlab_token)
+        )
+    github_token = await get("github.token")
+    if github_token:
+        providers["github"] = ProviderConfig(
+            url=(await get("github.url")) or "https://api.github.com",
+            auth=AuthConfig(type="bearer", token=github_token),
+        )
+
+    llm_provider = (await get("llm.provider")) or "openai-compatible"
+    if llm_provider == "anthropic":
+        # The claude SDK reads its key from the PROCESS environment —
+        # per-tenant anthropic keys cannot coexist in one worker. The
+        # CLI refuses to store llm.provider=anthropic; this guard is
+        # belt-and-braces for rows written out-of-band.
+        raise RuntimeError(
+            "tenant llm.provider=anthropic is not supported in hosted "
+            "mode (process-global key injection); see docs/hosted.md"
+        )
+    llm = LLMConfig(
+        provider="openai-compatible",
+        model=(await get("llm.model")) or "gpt-4o-mini",
+        api_key=await get("llm.api_key"),
+        base_url=await get("llm.base_url"),
+    )
+
+    # Per-tenant sandbox + cache roots: closes the cross-tenant clone-
+    # cache read surface (core/cache keys carry no tenant dimension).
+    base = base_run_root or os.environ.get("D3BS_TENANT_RUN_ROOT", "/tmp/d3bs-tenants")
+    run_root = Path(base) / tenant_id / "runs"
+    cache_root = Path(base) / tenant_id / "cache"
+    run_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    sandbox = SandboxConfig(run_root=str(run_root), cache_root=str(cache_root))
+
+    return DevflowConfig(providers=providers, llm=llm, sandbox=sandbox)
+
+
+def _fake_providers_enabled() -> bool:
+    return os.environ.get("D3BS_FAKE_PROVIDERS") == "1"
+
+
+async def build_tenant_runtime(
+    tenant_id: str,
+    *,
+    base_store: WorkflowStore,
+    cred_store: TenantCredentialStore,
+    accessor: str,
+    run_id: str | None = None,
+    registry: ActionRegistry | None = None,
+) -> TenantRuntime:
+    """Assemble a runtime for one tenant (typically: for one run)."""
+    from .core.workflow.actions import ActionRegistry as _Registry
+    from .core.workflow.builtin_actions import register_builtin_actions
+
+    config = await resolve_tenant_config(
+        tenant_id, cred_store, accessor=accessor, run_id=run_id
+    )
+    if _fake_providers_enabled():
+        from .hosted.fakes import build_recording_providers
+
+        providers = build_recording_providers(tenant_id, config)
+    else:
+        providers = build_providers(config)
+
+    if registry is None:
+        registry = _Registry()
+        register_builtin_actions(registry)
+
+    scoped = base_store.scoped(tenant_id)
+    engine = WorkflowEngine(
+        store=scoped,
+        registry=registry,
+        stage_runner=build_stage_runner(config),
+        agent_resolver=build_agent_resolver(),
+        sandbox_factory=build_sandbox_factory(config),
+        providers=providers,
+        config=config,
+    )
+    return TenantRuntime(
+        tenant_id=tenant_id,
+        engine=engine,
+        store=scoped,
+        providers=providers,
+        config=config,
+    )

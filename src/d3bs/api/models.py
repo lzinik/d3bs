@@ -75,7 +75,15 @@ class Execution(BaseModel):
     token_usage: dict[str, Any] | None = None
 
     @classmethod
-    def from_row(cls, row: ExecRow) -> Execution:
+    def from_row(cls, row: ExecRow, *, redactor: Any | None = None) -> Execution:
+        outputs = row.outputs
+        error = row.error
+        if redactor is not None:
+            # Presentation-layer scrub: stored values stay raw (the
+            # engine's $refs need them); what leaves over HTTP doesn't.
+            outputs, _ = redactor.scrub_payload(outputs)
+            if error is not None:
+                error = redactor.scrub(error).text
         return cls(
             seq=row.seq,
             node_id=row.node_id,
@@ -85,8 +93,8 @@ class Execution(BaseModel):
             wake_at=row.wake_at,
             started_at=row.started_at,
             finished_at=row.finished_at,
-            outputs=row.outputs,
-            error=row.error,
+            outputs=outputs,
+            error=error,
             token_usage=row.token_usage,
         )
 

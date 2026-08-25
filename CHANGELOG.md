@@ -8,6 +8,17 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Multi-tenant API + credentials** (platform Phase 5, PR3):
+  `create_app(mode="serve")` — tenant API keys (`d3bs_<key_id>_<secret>`,
+  hashed + constant-time, revocation/suspension fail closed) resolving
+  to a `Principal`; every request's store is tenant-scoped (cross-tenant
+  probes 404 through unchanged endpoints); per-tenant Fernet-encrypted
+  credentials with an access-audit row on every operation including
+  misses; per-run tenant runtimes with isolated sandbox/cache roots;
+  `${VAR}` refused in hosted stored docs (server-env exfiltration) in
+  favor of audited `${secret:KEY}`; SSE/serializer secret scrubbing;
+  `d3bs tenant` admin CLI. Anthropic BYO keys documented as
+  one-tenant-per-worker (process-global SDK key injection).
 - **Postgres store backend** (platform Phase 5, PR2): `d3bs[postgres]`
   extra adds `PostgresWorkflowStore` (asyncpg) implementing the exact
   `WorkflowStore` contract — global-sequence seq assignment (no lock),

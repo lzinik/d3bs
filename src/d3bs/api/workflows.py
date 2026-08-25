@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import re
 import tempfile
 import zipfile
 from pathlib import Path
@@ -31,7 +32,6 @@ from ..core.workflow.schema import (
     load_workflow,
     load_workflow_doc,
 )
-from ..core.workflow.store_protocol import WorkflowStore
 from ..export import export_pack
 from ..workflows import BUILTIN_WORKFLOWS
 from .auth import require_token
@@ -42,6 +42,13 @@ router = APIRouter(dependencies=[Depends(require_token)])
 
 #: Mirrors ``_read_yaml_bounded``'s cap for on-disk documents.
 MAX_YAML_BYTES = 1_000_000
+
+#: Hosted-mode credential references: ``${secret:KEY}``, resolved from
+#: the tenant's credential store at trigger time (audited). Plain
+#: ``${VAR}`` is rejected in serve mode — stored docs must never read
+#: the server process environment (that would let any tenant exfiltrate
+#: e.g. the master key).
+SECRET_REF = re.compile(r"\$\{secret:([A-Za-z0-9_.\-]+)\}")
 
 EXPORT_FORMATS = {"claude", "generic"}
 
@@ -59,8 +66,7 @@ class ValidateRequest(BaseModel):
     yaml: str
 
 
-def _store(request: Request) -> WorkflowStore:
-    return request.app.state.runtime.store
+from .runs import store_for as _store  # noqa: E402 — tenant-scoped in serve mode
 
 
 def _parse_yaml_text(text: str) -> dict[str, Any]:
@@ -79,11 +85,27 @@ def _parse_yaml_text(text: str) -> dict[str, Any]:
     return raw
 
 
-def _validate_lenient(text: str) -> tuple[WorkflowDoc, list[str]]:
+def _validate_lenient(
+    text: str, *, serve_mode: bool = False
+) -> tuple[WorkflowDoc, list[str]]:
     """Structure-validate with unset env refs seeded empty; report them.
 
-    Raises WorkflowValidationError for structural problems.
+    Raises WorkflowValidationError for structural problems. In serve
+    mode plain ``${VAR}`` is a hard error (server-env exfiltration);
+    ``${secret:KEY}`` refs are structurally fine and resolved at
+    trigger time.
     """
+    if serve_mode:
+        env_names = sorted({m.group("name") for m in _ENV_PATTERN.finditer(text)})
+        if env_names:
+            raise WorkflowValidationError(
+                "server environment references are not available in hosted "
+                f"mode: {', '.join('${' + n + '}' for n in env_names)} — "
+                "use ${secret:KEY} (tenant credential store) instead"
+            )
+        seeded = SECRET_REF.sub("secret-placeholder", text)
+        raw = _parse_yaml_text(seeded)
+        return load_workflow_doc(raw), []
     raw = _parse_yaml_text(text)
     names = {m.group("name") for m in _ENV_PATTERN.finditer(text) if m.group("default") is None}
     missing = sorted(name for name in names if name not in os.environ)
@@ -102,15 +124,60 @@ def _load_strict(text: str) -> WorkflowDoc:
     return load_workflow_doc(expanded)
 
 
+async def _load_strict_serve(request: Request, text: str) -> WorkflowDoc:
+    """Hosted strict load: substitute ``${secret:KEY}`` from the
+    tenant's credential store (every resolve audited), reject ``${VAR}``."""
+    principal = request.state.principal
+    cred_store = request.app.state.cred_store
+    missing: list[str] = []
+
+    keys = sorted({m.group(1) for m in SECRET_REF.finditer(text)})
+    values: dict[str, str] = {}
+    for key in keys:
+        value = await cred_store.resolve(
+            principal.tenant_id, key, accessor="serve:trigger"
+        )
+        if value is None:
+            missing.append(key)
+        else:
+            values[key] = value
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail="unset tenant credentials referenced by the document: "
+            + ", ".join("${secret:" + k + "}" for k in missing),
+        )
+    substituted = SECRET_REF.sub(lambda m: values[m.group(1)], text)
+    if _ENV_PATTERN.search(substituted):
+        raise HTTPException(
+            status_code=422,
+            detail="server environment references (${VAR}) are not available "
+            "in hosted mode",
+        )
+    raw = _parse_yaml_text(substituted)
+    return load_workflow_doc(raw)
+
+
 def _doc_json(doc: WorkflowDoc) -> dict[str, Any]:
     return doc.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
+def _serve_mode(request: Request) -> bool:
+    return bool(request.app.state.mode == "serve")
+
+
 async def _resolve_doc(request: Request, name: str) -> WorkflowDoc:
-    """Trigger/export resolution: stored (strict env) → builtin → 404."""
+    """Trigger/export resolution: stored (strict) → builtin → 404.
+
+    Strictness differs by mode: web expands ``${VAR}`` from the server
+    env (self-hosted semantics); serve resolves ``${secret:KEY}`` from
+    the tenant credential store and refuses ``${VAR}``.
+    """
     stored = await _store(request).get_workflow(name)
     if stored is not None:
         try:
+            if _serve_mode(request):
+                return await _load_strict_serve(request, stored.yaml)
             return _load_strict(stored.yaml)
         except ConfigError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -149,7 +216,7 @@ async def get_workflow(request: Request, name: str) -> dict[str, Any]:
     stored = await _store(request).get_workflow(name)
     if stored is not None:
         try:
-            doc, warnings = _validate_lenient(stored.yaml)
+            doc, warnings = _validate_lenient(stored.yaml, serve_mode=_serve_mode(request))
         except WorkflowValidationError as exc:  # stored docs are always valid; belt+braces
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         return {
@@ -183,7 +250,7 @@ async def put_workflow(
             detail=f"{name!r} is a builtin — fork it under a new name",
         )
     try:
-        doc, warnings = _validate_lenient(body.yaml)
+        doc, warnings = _validate_lenient(body.yaml, serve_mode=_serve_mode(request))
     except WorkflowValidationError as exc:
         raise HTTPException(status_code=422, detail={"errors": [str(exc)]}) from exc
     if doc.workflow != name:
@@ -219,9 +286,9 @@ async def put_layout(request: Request, name: str, body: PutLayoutRequest) -> Res
 
 
 @router.post("/workflows/validate")
-async def validate_workflow(body: ValidateRequest) -> dict[str, Any]:
+async def validate_workflow(request: Request, body: ValidateRequest) -> dict[str, Any]:
     try:
-        doc, warnings = _validate_lenient(body.yaml)
+        doc, warnings = _validate_lenient(body.yaml, serve_mode=_serve_mode(request))
     except HTTPException as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {"errors": [str(exc.detail)]}
         return {"ok": False, "errors": detail.get("errors", []), "warnings": []}
@@ -240,8 +307,19 @@ async def trigger_workflow(
     request: Request, name: str, body: TriggerRequest | None = None
 ) -> TriggerResponse:
     doc = await _resolve_doc(request, name)
-    engine = request.app.state.runtime.engine
     inputs = body.inputs if body is not None else {}
+    if _serve_mode(request):
+        from ..core.workflow.engine import start_run
+
+        scoped = _store(request)
+        try:
+            run_id = await start_run(scoped, doc, inputs)
+        except WorkflowEngineError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        # Immediately claimable: any worker's claim-due loop picks it up.
+        await request.app.state.base_store.make_claimable(run_id)
+        return TriggerResponse(run_id=run_id)
+    engine = request.app.state.runtime.engine
     try:
         # start_run validates required inputs synchronously and creates
         # the run row; only the (long) execute happens in the background.

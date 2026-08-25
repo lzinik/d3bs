@@ -15,6 +15,7 @@ import os
 from collections.abc import AsyncIterator, Callable
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from typing import Literal
 
 from fastapi import Depends, FastAPI, Request
 
@@ -22,7 +23,7 @@ from ..core.log import log_event
 from ..core.workflow.scheduler import WakeScheduler
 from ..workflow_runtime import WorkflowRuntime, build_runtime, resolve_config_lenient
 from . import connectors, runs, workflows
-from .auth import load_or_create_token, require_token
+from .auth import Principal, load_or_create_token, require_token
 from .events import EventBus, install_handler, remove_handler
 
 _log = logging.getLogger(__name__)
@@ -42,12 +43,24 @@ def create_app(
     overrides_dir: Path | None = None,
     runtime_builder: Callable[[], WorkflowRuntime] | None = None,
     token: str | None = None,
+    mode: Literal["web", "serve"] = "web",
+    db_url: str | None = None,
 ) -> FastAPI:
-    """Build the app. ``runtime_builder`` is the test seam (mirrors the
-    CLI's ``_build_workflow_runtime`` injection in the CLI tests)."""
+    """Build the app.
+
+    ``mode="web"`` (default): the Phase-4 self-hosted contract — SQLite,
+    in-process engine + WakeScheduler, single file token.
+    ``mode="serve"`` (hosted): Postgres via ``db_url``, tenant API keys,
+    per-request tenant-scoped stores; drives nothing (workers claim).
+    ``runtime_builder`` stays the web-mode test seam.
+    """
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if mode == "serve":
+            async with _serve_lifespan(app):
+                yield
+            return
         if runtime_builder is not None:
             runtime = runtime_builder()
         else:
@@ -58,9 +71,17 @@ def create_app(
         app.state.runtime = runtime
         app.state.token = token if token is not None else load_or_create_token()
         app.state.run_tasks = {}
+        from ..core.secret_scrubber import SecretRedactor
+
+        known = [
+            secret
+            for p in runtime.config.providers.values()
+            if (secret := (p.auth.token or p.auth.password))
+        ]
+        app.state.redactor = SecretRedactor(known)
         bus = EventBus()
         app.state.bus = bus
-        handler = install_handler(bus, asyncio.get_running_loop())
+        handler = install_handler(bus, asyncio.get_running_loop(), app.state.redactor)
 
         scheduler = WakeScheduler(store=runtime.store, engine=runtime.engine)
         scheduler_task = asyncio.create_task(scheduler.run_forever())
@@ -89,7 +110,44 @@ def create_app(
             remove_handler(handler)
             await runtime.aclose()
 
+    @contextlib.asynccontextmanager
+    async def _serve_lifespan(app: FastAPI) -> AsyncIterator[None]:
+        import os as _os
+
+        from ..hosted.secrets import PostgresCredentialStore
+        from ..hosted.store import PostgresWorkflowStore
+
+        master_key = _os.environ.get("D3BS_MASTER_KEY")
+        if not master_key:
+            raise RuntimeError(
+                "serve mode requires D3BS_MASTER_KEY (a Fernet key; "
+                "generate with `python -c 'from cryptography.fernet import "
+                "Fernet; print(Fernet.generate_key().decode())'`)"
+            )
+        assert db_url is not None, "serve mode requires db_url"
+        base_store = PostgresWorkflowStore(db_url)
+        await base_store.init()
+        app.state.base_store = base_store
+        app.state.cred_store = PostgresCredentialStore(
+            await base_store._pool(), master_key
+        )
+        app.state.runtime = None  # no in-process engine: workers drive runs
+        app.state.run_tasks = {}
+        app.state.principal_cache = {}
+        from ..core.secret_scrubber import SecretRedactor
+
+        # Pattern-only here; per-tenant known-literal scrubbing happens
+        # where events originate (the worker, which resolves the creds).
+        app.state.redactor = SecretRedactor([])
+        bus = EventBus()
+        app.state.bus = bus
+        try:
+            yield
+        finally:
+            await base_store.close()
+
     app = FastAPI(title="d3bs", version=_version(), lifespan=lifespan)
+    app.state.mode = mode
 
     allow_origin = os.environ.get("D3BS_WEB_ALLOW_ORIGIN")
     if allow_origin:
@@ -112,13 +170,16 @@ def create_app(
         scheduler = "running" if task is not None and not task.done() else "stopped"
         return {"status": "ok", "version": _version(), "scheduler": scheduler}
 
-    @app.get("/api/me", dependencies=[Depends(require_token)])
-    async def me() -> dict[str, bool]:
-        return {"ok": True}
+    @app.get("/api/me")
+    async def me(principal: Principal = Depends(require_token)) -> dict[str, object]:
+        return {
+            "ok": True,
+            "tenant": {"id": principal.tenant_id, "name": principal.tenant_name},
+        }
 
     @app.get("/api/stats", dependencies=[Depends(require_token)])
     async def stats(request: Request) -> dict[str, object]:
-        counts = await request.app.state.runtime.store.run_status_counts()
+        counts = await runs.store_for(request).run_status_counts()
         return {"runs_by_status": counts, "total": sum(counts.values())}
 
     app.include_router(runs.router, prefix="/api")

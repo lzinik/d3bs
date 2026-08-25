@@ -138,6 +138,37 @@ def _node_kind(node: NodeSpec) -> NodeKind:
     return node.type  # action | timer
 
 
+async def start_run(
+    store: WorkflowStore,
+    doc: WorkflowDoc,
+    trigger: dict[str, Any],
+    *,
+    created_at: datetime | None = None,
+) -> str:
+    """Validate required inputs and create the run row.
+
+    Module-level so a hosted API process can create runs (synchronously,
+    preserving the run_id-in-202 contract) without assembling a full
+    engine — execution happens wherever the run is later claimed.
+    """
+    missing = [k for k in doc.trigger.required_inputs() if k not in trigger]
+    if missing:
+        raise WorkflowEngineError(
+            f"missing required trigger inputs: {missing} "
+            f"(workflow {doc.workflow!r})"
+        )
+    payload = {**doc.trigger.defaults(), **trigger}
+    run_id = uuid.uuid4().hex
+    await store.create_run(
+        run_id=run_id,
+        workflow_name=doc.workflow,
+        doc_json=doc.model_dump_json(by_alias=True),
+        trigger=payload,
+        created_at=created_at,
+    )
+    return run_id
+
+
 class WorkflowEngine:
     def __init__(
         self,
@@ -168,22 +199,7 @@ class WorkflowEngine:
     # ------------------------------------------------------------------
 
     async def start_run(self, doc: WorkflowDoc, trigger: dict[str, Any]) -> str:
-        missing = [k for k in doc.trigger.required_inputs() if k not in trigger]
-        if missing:
-            raise WorkflowEngineError(
-                f"missing required trigger inputs: {missing} "
-                f"(workflow {doc.workflow!r})"
-            )
-        payload = {**doc.trigger.defaults(), **trigger}
-        run_id = uuid.uuid4().hex
-        await self._store.create_run(
-            run_id=run_id,
-            workflow_name=doc.workflow,
-            doc_json=doc.model_dump_json(by_alias=True),
-            trigger=payload,
-            created_at=self._clock.now(),
-        )
-        return run_id
+        return await start_run(self._store, doc, trigger, created_at=self._clock.now())
 
     async def execute(self, run_id: str) -> RunHandle:
         """Drive a fresh run until terminal or parked."""

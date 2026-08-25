@@ -72,7 +72,11 @@ async def test_bearer_enforced(tmp_path: Path) -> None:
         ok = await client.get(
             "/api/me", headers={"Authorization": f"Bearer {TOKEN}"}
         )
-        assert ok.status_code == 200 and ok.json() == {"ok": True}
+        assert ok.status_code == 200
+        assert ok.json() == {
+            "ok": True,
+            "tenant": {"id": "default", "name": "default"},
+        }
 
 
 async def test_token_falls_back_to_state_file(tmp_path: Path) -> None:
