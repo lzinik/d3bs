@@ -126,10 +126,14 @@ def test_readme_env_vars_follow_doc_actions(tmp_path: Path) -> None:
 
 
 def test_no_secrets_in_pack(tmp_path: Path, monkeypatch) -> None:
+    # Deliberately NOT token-pattern-shaped (pattern-realistic strings
+    # belong only in the allowlisted scrubber-test file — they trip the
+    # repo's gitleaks scan). The no-secrets guarantee only needs values
+    # to grep for.
     fake = {
-        "GITHUB_TOKEN": "ghp_FAKESECRETVALUE123456789012345678901234",
-        "GITLAB_TOKEN": "glpat\x2dFAKESECRETVALUE12345",
-        "JIRA_TOKEN": "jira-fake-secret-value-xyz",
+        "GITHUB_TOKEN": "fake-github-secret-0123456789",
+        "GITLAB_TOKEN": "fake-gitlab-secret-0123456789",
+        "JIRA_TOKEN": "fake-jira-secret-0123456789",
     }
     for key, value in fake.items():
         monkeypatch.setenv(key, value)
