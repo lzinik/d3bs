@@ -68,7 +68,9 @@ ignore = ["B008"]
 "src/d3bs/core/sandbox/docker.py" = ["E501"]
 "src/d3bs/core/tools/__init__.py" = ["E501"]
 # Test files: long fixture strings are normal.
-"tests/**/*.py" = ["E501", "B017"]
+# E402: the requires_claude_sdk guard pattern (pytest.importorskip before
+# the poisoning d3bs import) necessarily places imports mid-file.
+"tests/**/*.py" = ["E501", "B017", "E402"]
 
 [tool.mypy]
 python_version = "3.12"
