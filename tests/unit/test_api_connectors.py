@@ -1,4 +1,4 @@
-"""Web API connector endpoints: status without secrets, keyring writes."""
+"""Web-mode connectors: catalog, keyring lifecycle, no-secret invariant."""
 
 from __future__ import annotations
 
@@ -38,6 +38,23 @@ def _mock_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("d3bs.core.credentials.keyring.delete_password", fake_delete)
 
 
+async def test_catalog_web_mode(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        body = (await client.get("/api/connectors/catalog", headers=AUTH)).json()
+        assert body["mode"] == "web"
+        by_id = {e["id"]: e for e in body["connectors"]}
+        # github is env-only in web mode; webhook entries are serve-only
+        assert by_id["github"]["available"] is False
+        assert "GITHUB_TOKEN" in by_id["github"]["notes"]
+        assert not any(i.startswith("webhook.") for i in by_id)
+        # llm in web mode = key only
+        assert [f["key"] for f in by_id["llm"]["fields"]] == ["api_key"]
+        jira_fields = {f["key"]: f for f in by_id["jira"]["fields"]}
+        assert jira_fields["token"]["required"] is True
+        assert jira_fields["email"]["required"] is False
+
+
 async def test_connector_lifecycle_never_leaks_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -46,44 +63,70 @@ async def test_connector_lifecycle_never_leaks_secrets(
     app = _app(tmp_path)
     async with app.router.lifespan_context(app), make_client(app) as client:
         body = (await client.get("/api/connectors", headers=AUTH)).json()
-        assert body["providers"] == {}
-        assert body["github"] == {"configured": False, "source": "environment"}
-        assert body["llm"]["provider"] == "anthropic"
-        assert body["llm"]["key_configured"] is False
-        assert "api_key" not in body["llm"]
+        assert body["mode"] == "web" and body["restart_required"] is True
+        assert [c["id"] for c in body["configured"]] == ["llm"]  # server config row
+        assert body["configured"][0]["configured"] is False
 
         resp = await client.put(
             "/api/connectors/jira",
             headers=AUTH,
-            json={"url": "https://jira.example.com", "token": secret, "email": "a@b.c"},
+            json={"values": {"url": "https://jira.example.com", "token": secret,
+                             "email": "a@b.c"}},
         )
         assert resp.json() == {"restart_required": True}
         resp = await client.put(
             "/api/connectors/gitlab",
             headers=AUTH,
-            json={"url": "https://gitlab.example.com", "token": secret},
+            json={"values": {"url": "https://gitlab.example.com", "token": secret}},
         )
         assert resp.json() == {"restart_required": True}
         resp = await client.put(
-            "/api/connectors/llm", headers=AUTH, json={"api_key": secret}
+            "/api/connectors/llm", headers=AUTH, json={"values": {"api_key": secret}}
         )
         assert resp.json() == {"restart_required": True}
 
         body = (await client.get("/api/connectors", headers=AUTH)).json()
-        assert body["providers"]["jira"]["has_token"] is True
-        assert body["providers"]["jira"]["auth_type"] == "basic"
-        assert body["providers"]["gitlab"]["has_token"] is True
-        assert body["llm"]["key_configured"] is True
+        by_id = {c["id"]: c for c in body["configured"]}
+        assert by_id["jira"]["details"]["auth_type"] == "basic"
+        assert by_id["llm"]["configured"] is True
         # the secret value never appears anywhere in any GET body
         assert secret not in json.dumps(body)
+        catalog = (await client.get("/api/connectors/catalog", headers=AUTH)).json()
+        assert secret not in json.dumps(catalog)
 
         resp = await client.delete("/api/connectors/jira", headers=AUTH)
         assert resp.json() == {"restart_required": True}
         body = (await client.get("/api/connectors", headers=AUTH)).json()
-        assert "jira" not in body["providers"]
+        assert "jira" not in {c["id"] for c in body["configured"]}
+
+
+async def test_put_validation(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        # unknown connector → 404
         assert (
-            await client.delete("/api/connectors/nope", headers=AUTH)
+            await client.put("/api/connectors/nope", headers=AUTH, json={"values": {}})
         ).status_code == 404
+        # unknown field → 422
+        resp = await client.put(
+            "/api/connectors/gitlab", headers=AUTH,
+            json={"values": {"url": "https://x", "token": "t" * 12, "bogus": "y"}},
+        )
+        assert resp.status_code == 422 and "bogus" in resp.json()["detail"]
+        # missing required → 422
+        resp = await client.put(
+            "/api/connectors/gitlab", headers=AUTH, json={"values": {"url": "https://x"}}
+        )
+        assert resp.status_code == 422 and "token" in resp.json()["detail"]
+        # github not settable in web mode → 422 with the env note
+        resp = await client.put(
+            "/api/connectors/github", headers=AUTH, json={"values": {}}
+        )
+        assert resp.status_code == 422 and "GITHUB_TOKEN" in resp.json()["detail"]
+        # github not removable in web mode either
+        assert (
+            await client.delete("/api/connectors/github", headers=AUTH)
+        ).status_code == 422
 
 
 async def test_github_env_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -91,5 +134,6 @@ async def test_github_env_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     app = _app(tmp_path)
     async with app.router.lifespan_context(app), make_client(app) as client:
         body = (await client.get("/api/connectors", headers=AUTH)).json()
-        assert body["github"]["configured"] is True
+        by_id = {c["id"]: c for c in body["configured"]}
+        assert by_id["github"]["details"] == {"source": "environment"}
         assert "fake-github-env-secret-0123456789" not in json.dumps(body)
