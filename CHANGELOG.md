@@ -8,6 +8,16 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Postgres store backend** (platform Phase 5, PR2): `d3bs[postgres]`
+  extra adds `PostgresWorkflowStore` (asyncpg) implementing the exact
+  `WorkflowStore` contract — global-sequence seq assignment (no lock),
+  single-statement wake refresh, TIMESTAMPTZ timestamps, and tenant
+  scoping via `scoped(tenant_id)` views. The journal exactly-once
+  invariant (pending row durable before the side effect) is pinned by a
+  second-connection CI test; the shared StoreContract mixin runs against
+  both backends every CI run (`test-postgres` leg with a service
+  container). `make_store()` selects the backend by `postgres://` DSN.
+
 - **Workflow CRUD + connectors + export over HTTP** (platform Phase
   4C): stored workflow documents (YAML text + visual-editor layout
   sidecar) in a new `workflows` table — schema v2 with a stepwise

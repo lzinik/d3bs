@@ -21,6 +21,7 @@ dependencies = [
 # The Claude-Agent-SDK driver. The generic OpenAI-compatible driver works
 # without it (D3BS_LLM_PROVIDER=openai-compatible).
 claude = ["claude-agent-sdk>=0.2.0"]
+postgres = ["asyncpg>=0.30", "cryptography>=43"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
@@ -53,6 +54,8 @@ markers = [
     "requires_claude_sdk: needs the optional claude-agent-sdk extra (d3bs[claude])",
     "requires_ollama: needs a local Ollama server at localhost:11434",
     "requires_claude_cli: needs the claude CLI + CLAUDE_LIVE=1 (spends the user's subscription tokens)",
+    "requires_postgres: needs a Postgres at $D3BS_TEST_POSTGRES_DSN (admin DSN; tests create scratch databases)",
+    "requires_docker: needs a running Docker daemon",
 ]
 
 [tool.ruff]

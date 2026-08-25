@@ -132,6 +132,47 @@ jobs:
             --durations=10
 
   # ─────────────────────────────────────────────────────────────────────────
+  #  Postgres leg — the hosted store backend against a real Postgres:
+  #  the shared StoreContract mixin plus pg-specific cases (journal
+  #  durability, seq concurrency, tenant scoping).
+  # ─────────────────────────────────────────────────────────────────────────
+
+  test-postgres:
+    name: test (postgres backend)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: d3bs
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      D3BS_TEST_POSTGRES_DSN: postgresql://postgres:d3bs@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package with the postgres extra
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,postgres]" httpx
+
+      - name: Run postgres integration tests
+        run: |
+          pytest tests/integration/ -q --tb=short --strict-markers --strict-config
+
+  # ─────────────────────────────────────────────────────────────────────────
   #  No-SDK leg — the vendor-neutrality gate: engine, workflow CLI, and the
   #  guarded test suite must work without the optional claude-agent-sdk.
   # ─────────────────────────────────────────────────────────────────────────
@@ -289,7 +330,7 @@ jobs:
     # to the matrix. This single aggregate check stays stable across matrix
     # changes. Mark it required in repo settings instead of the matrix jobs.
     name: ci-success
-    needs: [lint, hadolint, test, test-no-sdk, cli-smoke, build-sandbox]
+    needs: [lint, hadolint, test, test-postgres, test-no-sdk, cli-smoke, build-sandbox]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -298,12 +339,14 @@ jobs:
           echo "lint=${{ needs.lint.result }}"
           echo "hadolint=${{ needs.hadolint.result }}"
           echo "test=${{ needs.test.result }}"
+          echo "test-postgres=${{ needs.test-postgres.result }}"
           echo "test-no-sdk=${{ needs.test-no-sdk.result }}"
           echo "cli-smoke=${{ needs.cli-smoke.result }}"
           echo "build-sandbox=${{ needs.build-sandbox.result }}"
           if [[ "${{ needs.lint.result }}" != "success" ]] \
              || [[ "${{ needs.hadolint.result }}" != "success" ]] \
              || [[ "${{ needs.test.result }}" != "success" ]] \
+             || [[ "${{ needs.test-postgres.result }}" != "success" ]] \
              || [[ "${{ needs.test-no-sdk.result }}" != "success" ]] \
              || [[ "${{ needs.cli-smoke.result }}" != "success" ]] \
              || [[ "${{ needs.build-sandbox.result }}" != "success" ]]; then

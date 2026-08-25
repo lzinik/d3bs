@@ -1,0 +1,153 @@
+"""Hosted schema v1 — every Phase 5 table, created together.
+
+Timestamps are TIMESTAMPTZ; document/trigger payloads stay TEXT so the
+JSON round-trips byte-identically with the SQLite backend. Statements
+are idempotent (IF NOT EXISTS) and applied under an advisory lock.
+"""
+
+from __future__ import annotations
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_version (version INT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS tenants (
+    tenant_id     TEXT PRIMARY KEY,
+    display_name  TEXT NOT NULL,
+    webhook_token TEXT NOT NULL UNIQUE,
+    status        TEXT NOT NULL DEFAULT 'active',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS tenant_api_keys (
+    key_id     TEXT PRIMARY KEY,
+    tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
+    key_hash   TEXT NOT NULL,
+    name       TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    revoked_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON tenant_api_keys (tenant_id);
+
+CREATE SEQUENCE IF NOT EXISTS node_exec_seq;
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+    run_id           TEXT PRIMARY KEY,
+    tenant_id        TEXT NOT NULL REFERENCES tenants(tenant_id),
+    workflow_name    TEXT NOT NULL,
+    doc_json         TEXT NOT NULL,
+    trigger_json     TEXT NOT NULL DEFAULT '{}',
+    status           TEXT NOT NULL DEFAULT 'running',
+    status_reason    TEXT,
+    edge_fires_json  TEXT NOT NULL DEFAULT '{}',
+    wake_at          TIMESTAMPTZ,
+    owner_id         TEXT,
+    lease_expires_at TIMESTAMPTZ,
+    claimed_at       TIMESTAMPTZ,
+    created_at       TIMESTAMPTZ NOT NULL,
+    updated_at       TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runs_status ON workflow_runs (status);
+CREATE INDEX IF NOT EXISTS idx_runs_tenant ON workflow_runs (tenant_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_wake ON workflow_runs (wake_at) WHERE wake_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_runs_lease
+    ON workflow_runs (lease_expires_at) WHERE lease_expires_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS node_executions (
+    run_id           TEXT NOT NULL,
+    seq              BIGINT NOT NULL,
+    tenant_id        TEXT NOT NULL,
+    node_id          TEXT NOT NULL,
+    node_kind        TEXT NOT NULL,
+    attempt          INT NOT NULL DEFAULT 1,
+    status           TEXT NOT NULL,
+    wake_at          TIMESTAMPTZ,
+    started_at       TIMESTAMPTZ NOT NULL,
+    finished_at      TIMESTAMPTZ,
+    outputs_json     TEXT,
+    error            TEXT,
+    token_usage_json TEXT,
+    PRIMARY KEY (run_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_exec_run_node ON node_executions (run_id, node_id);
+
+CREATE TABLE IF NOT EXISTS action_journal (
+    run_id      TEXT NOT NULL,
+    idem_key    TEXT NOT NULL,
+    exec_seq    BIGINT NOT NULL,
+    action      TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    result_json TEXT,
+    created_at  TIMESTAMPTZ NOT NULL,
+    finished_at TIMESTAMPTZ,
+    PRIMARY KEY (run_id, idem_key)
+);
+
+CREATE TABLE IF NOT EXISTS workflows (
+    tenant_id   TEXT NOT NULL REFERENCES tenants(tenant_id),
+    name        TEXT NOT NULL,
+    yaml        TEXT NOT NULL,
+    layout_json TEXT,
+    created_at  TIMESTAMPTZ NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (tenant_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS queue_events (
+    event_seq        BIGSERIAL PRIMARY KEY,
+    tenant_id        TEXT NOT NULL REFERENCES tenants(tenant_id),
+    event_id         TEXT NOT NULL,
+    kind             TEXT NOT NULL,
+    payload_json     TEXT NOT NULL,
+    attempts         INT NOT NULL DEFAULT 0,
+    max_attempts     INT NOT NULL DEFAULT 5,
+    status           TEXT NOT NULL DEFAULT 'ready',
+    visible_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    claimed_by       TEXT,
+    claim_expires_at TIMESTAMPTZ,
+    last_error       TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_queue_ready
+    ON queue_events (visible_at) WHERE status IN ('ready', 'claimed');
+
+CREATE TABLE IF NOT EXISTS tenant_credentials (
+    tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
+    key        TEXT NOT NULL,
+    ciphertext BYTEA NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS credential_access_audit (
+    audit_id  BIGSERIAL PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    key       TEXT NOT NULL,
+    accessor  TEXT NOT NULL,
+    run_id    TEXT,
+    event     TEXT NOT NULL,
+    found     BOOLEAN NOT NULL DEFAULT true,
+    at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_audit_tenant_at ON credential_access_audit (tenant_id, at);
+CREATE INDEX IF NOT EXISTS idx_audit_run
+    ON credential_access_audit (run_id) WHERE run_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS webhook_bindings (
+    tenant_id     TEXT NOT NULL REFERENCES tenants(tenant_id),
+    provider      TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    events_json   TEXT NOT NULL DEFAULT '[]',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, provider, workflow_name)
+);
+"""
+
+DEFAULT_TENANT_SEED = """
+INSERT INTO tenants (tenant_id, display_name, webhook_token)
+VALUES ('default', 'Default', 'default-local')
+ON CONFLICT (tenant_id) DO NOTHING;
+"""

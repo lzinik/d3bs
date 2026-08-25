@@ -33,6 +33,17 @@ from .core.workflow.store import SqliteWorkflowStore, default_db_path
 from .core.workflow.store_protocol import WorkflowStore
 
 
+def make_store(db_ref: str | Path | None = None) -> WorkflowStore:
+    """Store factory: a ``postgres://`` DSN selects the hosted backend
+    (lazy import — the extra is optional); anything else is a SQLite
+    path, defaulting to the state-dir database."""
+    if isinstance(db_ref, str) and db_ref.startswith(("postgres://", "postgresql://")):
+        from .hosted.store import PostgresWorkflowStore
+
+        return PostgresWorkflowStore(db_ref)
+    return SqliteWorkflowStore(db_ref if db_ref is not None else default_db_path())
+
+
 def resolve_config_lenient(*, config_path: Path | None = None) -> DevflowConfig:
     """Config resolution for `d3bs workflow` commands.
 
@@ -171,7 +182,7 @@ def build_runtime(
     clock: Clock | None = None,
 ) -> WorkflowRuntime:
     """Assemble a ready WorkflowEngine. Every piece is injectable."""
-    store = SqliteWorkflowStore(db_path if db_path is not None else default_db_path())
+    store = make_store(db_path)
     if registry is None:
         registry = ActionRegistry()
         register_builtin_actions(registry)

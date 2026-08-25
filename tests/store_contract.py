@@ -42,12 +42,17 @@ class StoreContractMixin:
         assert run.edge_fires == {"validate->implement[12]": 2}
 
     async def test_seq_monotonic_per_run(self, store: WorkflowStore) -> None:
+        # The CONTRACT is monotonically-increasing per run — gaps are
+        # fine, reuse is not. (SQLite restarts each run at 1; Postgres
+        # draws from a global sequence. Both satisfy this.)
         await _mk_run(store, "r1")
         await _mk_run(store, "r2")
-        assert await store.begin_execution(run_id="r1", node_id="a", node_kind="action") == 1
-        assert await store.begin_execution(run_id="r1", node_id="b", node_kind="agent") == 2
-        # per-run independence
-        assert await store.begin_execution(run_id="r2", node_id="a", node_kind="action") == 1
+        a1 = await store.begin_execution(run_id="r1", node_id="a", node_kind="action")
+        a2 = await store.begin_execution(run_id="r1", node_id="b", node_kind="agent")
+        b1 = await store.begin_execution(run_id="r2", node_id="a", node_kind="action")
+        b2 = await store.begin_execution(run_id="r2", node_id="b", node_kind="action")
+        assert a2 > a1 >= 1
+        assert b2 > b1 >= 1
 
     async def test_frontier_and_channels_derivation(self, store: WorkflowStore) -> None:
         await _mk_run(store)
