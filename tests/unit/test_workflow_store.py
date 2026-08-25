@@ -250,3 +250,35 @@ async def test_busy_timeout_set(tmp_path: Path) -> None:
     await store.init()
     assert store._ensure_conn().execute("PRAGMA busy_timeout").fetchone()[0] == 5000
     await store.close()
+
+
+async def test_cancelled_op_holds_lock_until_thread_finishes(tmp_path: Path) -> None:
+    """Regression: cancelling a store op must not release the lock while
+    the worker thread is still inside sqlite3 — close() would then pull
+    the connection out from under C code (a segfault on CI, not an
+    exception)."""
+    import asyncio
+    import time
+
+    store = WorkflowStore(tmp_path / "wf.db")
+    await store.init()
+    entered = asyncio.Event()
+
+    loop = asyncio.get_running_loop()
+
+    def slow_op() -> None:
+        # Runs in a to_thread worker; cannot be interrupted.
+        store._ensure_conn().execute("SELECT 1").fetchone()
+        loop.call_soon_threadsafe(entered.set)
+        time.sleep(0.3)
+
+    task = asyncio.create_task(store._run_locked(slow_op))
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    start = time.monotonic()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # Cancellation completes only after the worker thread drained — the
+    # lifespan's gather() therefore can't reach close() mid-query.
+    assert time.monotonic() - start > 0.15
+    await store.close()

@@ -254,7 +254,17 @@ class WorkflowStore:
     async def _run_locked(self, fn: Any) -> Any:
         await self.init()
         async with self._lock:
-            return await asyncio.to_thread(fn)
+            inner = asyncio.ensure_future(asyncio.to_thread(fn))
+            try:
+                return await asyncio.shield(inner)
+            except asyncio.CancelledError:
+                # A worker thread cannot be interrupted. Hold the lock until
+                # it actually finishes, or a concurrent close() would yank
+                # the sqlite connection out from under C code mid-query —
+                # a segfault, not an exception (seen on CI: scheduler task
+                # cancelled during list_due, then store.close()).
+                await asyncio.wait({inner})
+                raise
 
     # ------------------------------------------------------------------
     #  Runs
