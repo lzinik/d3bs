@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator, Callable, Coroutine
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -63,7 +63,7 @@ _INSTRUCTIONS = (
 )
 
 
-def _tool_errors[_F: Callable[..., Coroutine[Any, Any, Any]]](fn: _F) -> _F:
+def _tool_errors[F: Callable[..., Coroutine[Any, Any, Any]]](fn: F) -> F:
     """Every tool body funnels errors through ToolError.
 
     mcp masks unhandled exceptions as 'Error executing tool X' with the
@@ -117,10 +117,8 @@ def build_server(
             for client in providers.values():
                 aclose = getattr(client, "aclose", None)
                 if aclose is not None:
-                    try:
+                    with suppress(Exception):  # best-effort shutdown
                         await aclose()
-                    except Exception:  # best-effort shutdown
-                        pass
 
     server = MCPServer(
         name="d3bs",
