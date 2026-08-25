@@ -55,7 +55,7 @@ from .schema import (
     WorkflowDoc,
     parse_duration,
 )
-from .store import ExecRow, NodeKind, RunRow, WorkflowStore
+from .store_protocol import ExecRow, NodeKind, RunRow, WorkflowStore
 
 _log = logging.getLogger(__name__)
 

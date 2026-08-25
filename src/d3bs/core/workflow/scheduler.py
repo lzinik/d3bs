@@ -16,7 +16,7 @@ import logging
 
 from ..log import log_event
 from .engine import WorkflowEngine, WorkflowEngineError
-from .store import WorkflowStore
+from .store_protocol import WorkflowStore
 
 _log = logging.getLogger(__name__)
 

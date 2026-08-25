@@ -14,7 +14,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from ..core.workflow.store import ExecRow, RunRow
+from ..core.workflow.store_protocol import ExecRow, RunRow
 
 
 class RunSummary(BaseModel):

@@ -31,7 +31,7 @@ from ..core.workflow.schema import (
     load_workflow,
     load_workflow_doc,
 )
-from ..core.workflow.store import WorkflowStore
+from ..core.workflow.store_protocol import WorkflowStore
 from ..export import export_pack
 from ..workflows import BUILTIN_WORKFLOWS
 from .auth import require_token

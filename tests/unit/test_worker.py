@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -164,3 +165,54 @@ async def test_status_counts(config, queue):
 
     assert pool.status_counts["completed"] == 3
     assert pool.status_counts["running"] == 0
+
+
+async def test_cancellation_calls_task_done_exactly_once() -> None:
+    """Regression: the cancel path used to call task_done() twice (once in
+    an except-branch, again in finally), raising ValueError from
+    asyncio.Queue during graceful shutdown with an in-flight event."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from d3bs.core.queue import AsyncioEventQueue
+    from d3bs.core.webhooks import PipelineEvent
+    from d3bs.core.worker import WorkerPool
+
+    queue = AsyncioEventQueue()
+    calls = 0
+    original = queue.task_done
+
+    def counting_task_done() -> None:
+        nonlocal calls
+        calls += 1
+        original()
+
+    queue.task_done = counting_task_done  # type: ignore[method-assign]
+
+    started = asyncio.Event()
+
+    pool = WorkerPool(queue=queue, config=AsyncMock(), concurrency=1)
+
+    async def hang(event: PipelineEvent) -> None:
+        started.set()
+        await asyncio.Event().wait()  # block until cancelled
+
+    pool._process_event = hang  # type: ignore[method-assign]
+
+    await queue.put(
+        PipelineEvent(
+            event_id="e1",
+            event_type="jira.ticket_triggered",
+            ticket_id="T-1",
+            mr_id=None,
+            repo_path="g/r",
+            repo_host="gitlab.example.com",
+            payload={},
+        )
+    )
+    task = asyncio.create_task(pool._worker(0))
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2)
+    assert calls == 1  # exactly once, no ValueError

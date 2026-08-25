@@ -1,0 +1,194 @@
+"""The workflow-store contract: row types + the backend Protocol.
+
+Typing and plain dataclasses only — zero I/O, zero driver imports. The
+SQLite backend (``store.py``, self-hosted default) and the Postgres
+backend (``d3bs.hosted.store``, multi-tenant) both implement this
+surface; a shared contract-test mixin runs against each.
+
+Tenancy enters through exactly one seam: ``scoped(tenant_id)`` returns
+a store view whose reads/writes are confined to that tenant. The
+single-tenant SQLite backend returns itself (tenant ``"default"``);
+the engine and API only ever see an already-scoped store.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Literal, Protocol, runtime_checkable
+
+RunStatus = Literal["running", "parked", "done", "failed", "escalated"]
+ExecStatus = Literal["started", "ok", "failed", "skipped", "escalated"]
+# agent = LLM-backed (counts toward max_llm_calls); runner = non-LLM
+# StageRunner ("builtin:*"); action / timer as in the schema.
+NodeKind = Literal["agent", "runner", "action", "timer"]
+
+DEFAULT_TENANT = "default"
+
+
+def parse_dt(value: datetime | str | None) -> datetime | None:
+    """Timestamps arrive as ISO text from SQLite and as ``datetime``
+    from Postgres drivers; normalize either."""
+    if value is None or isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(value) if value else None
+
+
+@dataclass
+class RunRow:
+    run_id: str
+    workflow_name: str
+    doc_json: str
+    trigger: dict[str, Any]
+    status: RunStatus
+    status_reason: str | None
+    edge_fires: dict[str, int]
+    wake_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    tenant_id: str = DEFAULT_TENANT
+
+
+@dataclass
+class ExecRow:
+    run_id: str
+    seq: int
+    node_id: str
+    node_kind: NodeKind
+    attempt: int
+    status: ExecStatus
+    wake_at: datetime | None
+    started_at: datetime
+    finished_at: datetime | None
+    outputs: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+    token_usage: dict[str, Any] | None = None
+
+
+@dataclass
+class WorkflowRow:
+    """A stored (user-authored) workflow document. ``yaml`` is the
+    source of truth; ``layout`` is the visual editor's position sidecar."""
+
+    name: str
+    yaml: str
+    layout: dict[str, Any] | None
+    created_at: datetime
+    updated_at: datetime
+    tenant_id: str = DEFAULT_TENANT
+
+
+@dataclass
+class JournalRow:
+    run_id: str
+    idem_key: str
+    exec_seq: int
+    action: str
+    status: Literal["pending", "done", "failed"]
+    result: dict[str, Any] | None
+
+
+@runtime_checkable
+class WorkflowStore(Protocol):
+    """The store surface the engine, scheduler, API, and CLI consume.
+
+    Correctness contract every backend must honor (the engine's
+    exactly-once design rests on it):
+
+    - Every method call is durably committed when it returns — no
+      implicit transactions batching calls together. In particular a
+      ``journal_begin`` row must be visible to other connections
+      BEFORE the caller performs the journaled side effect.
+    - ``begin_execution`` seqs are monotonically increasing per run
+      (gaps are fine; reuse is not).
+    - ``set_run_status`` clears ``wake_at`` unless the status is
+      ``parked``.
+    """
+
+    # -- lifecycle -----------------------------------------------------
+    async def init(self) -> None: ...
+    async def close(self) -> None: ...
+
+    # -- runs ----------------------------------------------------------
+    async def create_run(
+        self,
+        *,
+        run_id: str,
+        workflow_name: str,
+        doc_json: str,
+        trigger: dict[str, Any],
+        created_at: datetime | None = None,
+    ) -> None: ...
+    async def get_run(self, run_id: str) -> RunRow | None: ...
+    async def set_run_status(
+        self, run_id: str, status: RunStatus, *, reason: str | None = None
+    ) -> None: ...
+    async def set_edge_fires(self, run_id: str, fires: dict[str, int]) -> None: ...
+    async def refresh_run_wake(self, run_id: str) -> datetime | None: ...
+    async def list_runs(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        status: RunStatus | None = None,
+        workflow: str | None = None,
+    ) -> list[RunRow]: ...
+    async def run_status_counts(self) -> dict[str, int]: ...
+    async def list_due(self, *, now: datetime) -> list[RunRow]: ...
+    async def list_parked(self) -> list[RunRow]: ...
+
+    # -- node executions ----------------------------------------------
+    async def begin_execution(
+        self,
+        *,
+        run_id: str,
+        node_id: str,
+        node_kind: NodeKind,
+        attempt: int = 1,
+        wake_at: datetime | None = None,
+    ) -> int: ...
+    async def update_execution_attempt(
+        self, run_id: str, seq: int, attempt: int
+    ) -> None: ...
+    async def complete_execution(
+        self,
+        run_id: str,
+        seq: int,
+        *,
+        status: ExecStatus,
+        outputs: dict[str, Any] | None = None,
+        error: str | None = None,
+        token_usage: dict[str, Any] | None = None,
+    ) -> None: ...
+    async def list_executions(
+        self, run_id: str, *, limit: int | None = None
+    ) -> list[ExecRow]: ...
+    async def frontier(self, run_id: str) -> list[ExecRow]: ...
+    async def channels(self, run_id: str) -> dict[str, ExecRow]: ...
+    async def counts(self, run_id: str) -> dict[str, int]: ...
+
+    # -- action journal ------------------------------------------------
+    async def journal_begin(
+        self, *, run_id: str, idem_key: str, exec_seq: int, action: str
+    ) -> None: ...
+    async def journal_complete(
+        self,
+        *,
+        run_id: str,
+        idem_key: str,
+        status: Literal["done", "failed"],
+        result: dict[str, Any] | None = None,
+    ) -> None: ...
+    async def journal_get(self, run_id: str, idem_key: str) -> JournalRow | None: ...
+
+    # -- workflow documents (web CRUD) ---------------------------------
+    async def put_workflow(
+        self, name: str, yaml: str, *, layout: dict[str, Any] | None = None
+    ) -> None: ...
+    async def put_workflow_layout(self, name: str, layout: dict[str, Any]) -> bool: ...
+    async def get_workflow(self, name: str) -> WorkflowRow | None: ...
+    async def list_workflows(self) -> list[WorkflowRow]: ...
+    async def delete_workflow(self, name: str) -> bool: ...
+
+    # -- tenancy seam --------------------------------------------------
+    def scoped(self, tenant_id: str) -> WorkflowStore: ...
