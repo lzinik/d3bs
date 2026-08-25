@@ -59,6 +59,19 @@ Each tenant also gets isolated sandbox/cache roots
 (`$D3BS_TENANT_RUN_ROOT/<tenant>/…`, 0700), closing the shared
 clone-cache read surface.
 
+## Connectors API
+
+``GET /api/connectors/catalog`` describes the supported connectors
+(typed fields; webhook-secret entries are hosted-only) so clients
+render forms blindly. ``GET /api/connectors`` lists what the
+authenticated tenant has configured — derived from stored key NAMES
+only (no decrypts, no audit noise). ``PUT /api/connectors/{id}``
+``{"values": {...}}`` writes each value into the tenant credential
+store (audited, accessor ``serve:connectors``); changes apply from the
+next run — runtimes are built per run, so there is no restart. In
+self-hosted ``d3bs web`` the same endpoints back onto the OS keyring
+with the historical restart-required semantics.
+
 ## Environment references in stored documents
 
 Hosted stored documents may not read the server process environment:
