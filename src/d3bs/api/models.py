@@ -27,6 +27,8 @@ class RunSummary(BaseModel):
     updated_at: datetime
     #: An asyncio task is currently driving this run in the web process.
     live: bool = False
+    #: Hosted metering: driven on the platform LLM credential.
+    llm_managed: bool = False
 
     @classmethod
     def from_row(cls, row: RunRow, *, live: bool) -> RunSummary:
@@ -39,6 +41,7 @@ class RunSummary(BaseModel):
             created_at=row.created_at,
             updated_at=row.updated_at,
             live=live,
+            llm_managed=row.llm_managed,
         )
 
 

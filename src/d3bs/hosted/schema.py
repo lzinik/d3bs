@@ -138,6 +138,13 @@ CREATE INDEX IF NOT EXISTS idx_audit_tenant_at ON credential_access_audit (tenan
 CREATE INDEX IF NOT EXISTS idx_audit_run
     ON credential_access_audit (run_id) WHERE run_id IS NOT NULL;
 
+-- Managed-inference metering (idempotent appends; no version bump —
+-- init_pg re-applies this script under an advisory lock and the record
+-- mappers are explicit-key).
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS llm_managed BOOLEAN NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS idx_exec_tenant_started
+    ON node_executions (tenant_id, started_at);
+
 CREATE TABLE IF NOT EXISTS webhook_bindings (
     tenant_id     TEXT NOT NULL REFERENCES tenants(tenant_id),
     provider      TEXT NOT NULL,

@@ -68,6 +68,8 @@ class TenantRuntime:
     store: WorkflowStore
     providers: dict[str, Any]
     config: DevflowConfig
+    #: The run will bill against the platform LLM credential.
+    llm_managed: bool = False
 
     async def aclose(self) -> None:
         for client in self.providers.values():
@@ -83,11 +85,14 @@ async def resolve_tenant_config(
     accessor: str,
     run_id: str | None = None,
     base_run_root: str | None = None,
-) -> DevflowConfig:
+) -> tuple[DevflowConfig, bool]:
     """Build a DevflowConfig from the tenant's stored credentials.
 
-    Every ``resolve`` writes an audit row (hit or miss) tagged with the
-    accessor and, when driving, the run id.
+    Returns ``(config, llm_managed)`` — managed is True when the run
+    will use the platform LLM credential (no tenant llm.api_key or
+    llm.base_url, D3BS_PLATFORM_LLM_BASE_URL set). Every ``resolve``
+    writes an audit row (hit or miss) tagged with the accessor and,
+    when driving, the run id.
     """
 
     async def get(key: str) -> str | None:
@@ -127,12 +132,41 @@ async def resolve_tenant_config(
             "tenant llm.provider=anthropic is not supported in hosted "
             "mode (process-global key injection); see docs/hosted.md"
         )
-    llm = LLMConfig(
-        provider="openai-compatible",
-        model=(await get("llm.model")) or "gpt-4o-mini",
-        api_key=await get("llm.api_key"),
-        base_url=await get("llm.base_url"),
-    )
+    tenant_key = await get("llm.api_key")
+    tenant_base_url = await get("llm.base_url")
+    tenant_model = await get("llm.model")
+    llm_managed = False
+    if tenant_key or tenant_base_url:
+        # BYO: a key OR a base_url counts (keyless self-hosted endpoints
+        # like Ollama are legitimate). The platform credential is NEVER
+        # combined with a tenant-controlled base_url — mixing would ship
+        # the platform key to an arbitrary server (exfiltration guard).
+        llm = LLMConfig(
+            provider="openai-compatible",
+            model=tenant_model or "gpt-4o-mini",
+            api_key=tenant_key,
+            base_url=tenant_base_url,
+        )
+    elif os.environ.get("D3BS_PLATFORM_LLM_BASE_URL"):
+        # Managed fallback: the platform's endpoint + (optional) key.
+        # Triggered by the base_url, not the key, so a keyless platform
+        # endpoint (local Ollama) works. Flagged for future billing.
+        llm_managed = True
+        llm = LLMConfig(
+            provider="openai-compatible",
+            model=tenant_model
+            or os.environ.get("D3BS_PLATFORM_LLM_MODEL")
+            or "gpt-4o-mini",
+            api_key=os.environ.get("D3BS_PLATFORM_LLM_API_KEY"),
+            base_url=os.environ["D3BS_PLATFORM_LLM_BASE_URL"],
+        )
+    else:
+        llm = LLMConfig(
+            provider="openai-compatible",
+            model=tenant_model or "gpt-4o-mini",
+            api_key=None,
+            base_url=None,
+        )
 
     # Per-tenant sandbox + cache roots: closes the cross-tenant clone-
     # cache read surface (core/cache keys carry no tenant dimension).
@@ -143,7 +177,7 @@ async def resolve_tenant_config(
     cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     sandbox = SandboxConfig(run_root=str(run_root), cache_root=str(cache_root))
 
-    return DevflowConfig(providers=providers, llm=llm, sandbox=sandbox)
+    return DevflowConfig(providers=providers, llm=llm, sandbox=sandbox), llm_managed
 
 
 def _fake_providers_enabled() -> bool:
@@ -163,7 +197,7 @@ async def build_tenant_runtime(
     from .core.workflow.actions import ActionRegistry as _Registry
     from .core.workflow.builtin_actions import register_builtin_actions
 
-    config = await resolve_tenant_config(
+    config, llm_managed = await resolve_tenant_config(
         tenant_id, cred_store, accessor=accessor, run_id=run_id
     )
     if _fake_providers_enabled():
@@ -193,4 +227,5 @@ async def build_tenant_runtime(
         store=scoped,
         providers=providers,
         config=config,
+        llm_managed=llm_managed,
     )

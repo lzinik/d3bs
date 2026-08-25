@@ -81,6 +81,7 @@ def _run_from_record(r: asyncpg.Record) -> RunRow:
         created_at=r["created_at"],
         updated_at=r["updated_at"],
         tenant_id=r["tenant_id"],
+        llm_managed=bool(r["llm_managed"]) if "llm_managed" in r else False,
     )
 
 
@@ -311,6 +312,14 @@ class PostgresWorkflowStore:
             force,
         )
 
+    async def mark_llm_managed(self, run_id: str) -> None:
+        """Flag a run as driven on the platform LLM credential. Set-only
+        (never cleared): a run ever billed managed stays flagged."""
+        pool = await self._pool()
+        await pool.execute(
+            "UPDATE workflow_runs SET llm_managed = true WHERE run_id = $1", run_id
+        )
+
     async def run_is_leased(self, run_id: str) -> bool:
         """A live worker holds this run (serve-mode liveness/409 guard)."""
         pool = await self._pool()
@@ -321,6 +330,78 @@ class PostgresWorkflowStore:
                 run_id,
             )
         )
+
+
+    # -- usage metering ------------------------------------------------
+
+    async def usage_summary(
+        self, *, since: datetime, until: datetime
+    ) -> dict[str, Any]:
+        pool = await self._pool()
+        params: list[Any] = [since, until]
+        tenant_clause = ""
+        if self._tenant is not None:
+            params.append(self._tenant)
+            tenant_clause = " AND e.tenant_id = $3"
+        base = (
+            "FROM node_executions e JOIN workflow_runs r USING (run_id)"
+            " WHERE e.token_usage_json IS NOT NULL"
+            " AND e.started_at >= $1 AND e.started_at < $2" + tenant_clause
+        )
+
+        def col(key: str) -> str:
+            # Drivers differ on cache keys; guard odd payloads (typeof)
+            # so one weird row can never 500 the endpoint.
+            return (
+                "COALESCE(SUM(CASE WHEN jsonb_typeof(e.token_usage_json::jsonb"
+                f"->'{key}') = 'number' THEN (e.token_usage_json::jsonb"
+                f"->>'{key}')::bigint ELSE 0 END), 0)"
+            )
+
+        sums = (
+            f"{col('input_tokens')} AS input_tokens,"
+            f" {col('output_tokens')} AS output_tokens,"
+            f" {col('cache_read_input_tokens')} AS cache_read_input_tokens,"
+            f" {col('cache_creation_input_tokens')} AS cache_creation_input_tokens,"
+            " COUNT(*) AS llm_calls, COUNT(DISTINCT e.run_id) AS runs"
+        )
+        totals_row = await pool.fetchrow(f"SELECT {sums} {base}", *params)
+        managed_row = await pool.fetchrow(
+            f"SELECT {sums} {base} AND r.llm_managed", *params
+        )
+        by_workflow = await pool.fetch(
+            f"SELECT r.workflow_name, {sums} {base}"
+            " GROUP BY r.workflow_name"
+            " ORDER BY 2 + 3 DESC LIMIT 20",
+            *params,
+        )
+        by_day = await pool.fetch(
+            f"SELECT date_trunc('day', e.started_at) AS day, {sums} {base}"
+            " GROUP BY day ORDER BY day",
+            *params,
+        )
+        assert totals_row is not None and managed_row is not None
+
+        def row_dict(r: asyncpg.Record) -> dict[str, int]:
+            return {
+                "input_tokens": int(r["input_tokens"]),
+                "output_tokens": int(r["output_tokens"]),
+                "cache_read_input_tokens": int(r["cache_read_input_tokens"]),
+                "cache_creation_input_tokens": int(r["cache_creation_input_tokens"]),
+                "llm_calls": int(r["llm_calls"]),
+                "runs": int(r["runs"]),
+            }
+
+        return {
+            "totals": row_dict(totals_row),
+            "managed": row_dict(managed_row),
+            "by_workflow": [
+                {"workflow": r["workflow_name"], **row_dict(r)} for r in by_workflow
+            ],
+            "by_day": [
+                {"date": r["day"].date().isoformat(), **row_dict(r)} for r in by_day
+            ],
+        }
 
     # -- node executions ----------------------------------------------
 

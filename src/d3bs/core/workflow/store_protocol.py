@@ -47,6 +47,9 @@ class RunRow:
     created_at: datetime
     updated_at: datetime
     tenant_id: str = DEFAULT_TENANT
+    #: Hosted metering: the run was driven on the platform LLM
+    #: credential (always False on the single-tenant SQLite backend).
+    llm_managed: bool = False
 
 
 @dataclass
@@ -189,6 +192,14 @@ class WorkflowStore(Protocol):
     async def get_workflow(self, name: str) -> WorkflowRow | None: ...
     async def list_workflows(self) -> list[WorkflowRow]: ...
     async def delete_workflow(self, name: str) -> bool: ...
+
+    # -- usage metering ------------------------------------------------
+    async def usage_summary(
+        self, *, since: datetime, until: datetime
+    ) -> dict[str, Any]:
+        """Token totals + managed split + by_workflow + by_day over the
+        window (see the API's /api/usage for the exact shape)."""
+        ...
 
     # -- tenancy seam --------------------------------------------------
     def scoped(self, tenant_id: str) -> WorkflowStore: ...
