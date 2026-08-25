@@ -282,7 +282,10 @@ async def test_native_read_through_driver(tmp_path: Path) -> None:
 
 
 async def test_tool_results_are_scrubbed() -> None:
-    secret = "glpat\x2dSUPERSECRET1234567890"
+    # Deliberately NOT shaped like any real token pattern: this exercises the
+    # known-secrets exact-match pass, and a pattern-realistic string would
+    # (rightly) trip the repo's gitleaks scan.
+    secret = "super-sekret-provider-token-12345"
     driver, requests = _driver_with(
         [
             _resp(tool_calls=[_tc("Bash", {"command": "env"})]),
