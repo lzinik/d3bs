@@ -8,6 +8,18 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Phase 5 complete — hosted multi-tenant** (PR6): the exit harness
+  (`scripts/phase5_exit.py`, also nightly via `tests/e2e/`) proves the
+  adapted Iter-2 criterion 19/19 on 1 serve + 2 real workers: two
+  tenants, concurrent signed webhooks with the full dedup matrix,
+  credential isolation proven by the access audit + recording fakes,
+  per-tenant idempotency and single-winner resume locking, total API
+  scoping, and cross-process SSE with no secret leakage. The hosted
+  sandbox decision is recorded (`docs/sandbox-decision.md`: Fargate
+  task-per-run behind the existing Sandbox seam; local Docker stays the
+  reference); `docs/hosted.md` carries the runbook, lease semantics,
+  the residual double-driver window, and the SQS/Secrets-Manager/Redis
+  adapter mappings.
 - **`d3bs serve` + `d3bs worker`** (platform Phase 5, PR5): the hosted
   topology — N stateless API instances + N execution workers over one
   Postgres. Workers claim queue events and due runs with SKIP-LOCKED
