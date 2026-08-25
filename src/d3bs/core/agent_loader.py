@@ -275,24 +275,18 @@ def _overlay(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def load_agent(
+def load_agent_raw(
     name: str,
     *,
-    parameters: dict[str, Any],
     env: dict[str, str] | None = None,
     override_yaml: str | Path | None = None,
-) -> AgentSpec:
-    """Return an `AgentSpec` for the built-in agent `name`, optionally overlaid.
+) -> dict[str, Any]:
+    """The merged (builtin + overlay) agent dict, with the prompt UNRENDERED.
 
-    Zero-config path: `load_agent("implementer", parameters={...})` returns the
-    built-in implementer using the bundled default prompt/tools/hooks.
-
-    Override path: pass `override_yaml=Path("./config/agents/implementer.yaml")`.
-    The YAML's top-level keys replace the built-in's corresponding keys.
-    Any key not present in the YAML inherits the built-in value.
-
-    Both `prompt` (inline) and `prompt_file` are supported in the YAML; if
-    neither is given, the built-in prompt stays.
+    The dict's ``prompt`` key holds the raw Jinja template. Used by
+    `load_agent` (which renders it) and by the exporter (which must ship
+    the template verbatim — rendering with empty parameters would explode
+    on StrictUndefined).
     """
     # Local import avoids a cycle: d3bs.agents imports AgentSpec from here.
     import os as _os
@@ -392,6 +386,31 @@ def load_agent(
 
     merged = _overlay(base, override)
     merged.pop("prompt_file", None)  # only `prompt` lives in the final AgentSpec
+    merged["prompt"] = template_text  # UNRENDERED template
+    return merged
+
+
+def load_agent(
+    name: str,
+    *,
+    parameters: dict[str, Any],
+    env: dict[str, str] | None = None,
+    override_yaml: str | Path | None = None,
+) -> AgentSpec:
+    """Return an `AgentSpec` for the built-in agent `name`, optionally overlaid.
+
+    Zero-config path: `load_agent("implementer", parameters={...})` returns the
+    built-in implementer using the bundled default prompt/tools/hooks.
+
+    Override path: pass `override_yaml=Path("./config/agents/implementer.yaml")`.
+    The YAML's top-level keys replace the built-in's corresponding keys.
+    Any key not present in the YAML inherits the built-in value.
+
+    Both `prompt` (inline) and `prompt_file` are supported in the YAML; if
+    neither is given, the built-in prompt stays.
+    """
+    merged = load_agent_raw(name, env=env, override_yaml=override_yaml)
+    template_text = merged["prompt"]
     merged["prompt"] = _render_prompt(template_text, parameters)
     merged["prompt_template"] = template_text  # preserve for later re-render
 

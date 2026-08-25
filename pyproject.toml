@@ -68,6 +68,8 @@ ignore = ["B008"]
 # Pipeline definitions and CLI help strings are intentionally long for clarity.
 "src/d3bs/pipelines/__init__.py" = ["E501"]
 "src/d3bs/cli.py" = ["E501"]
+# Exporter renderers are prose builders — long instruction strings.
+"src/d3bs/export/*.py" = ["E501"]
 # Long inline comments documenting docker / SDK invariants.
 "src/d3bs/core/sandbox/docker.py" = ["E501"]
 "src/d3bs/core/tools/__init__.py" = ["E501"]
