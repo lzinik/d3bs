@@ -52,6 +52,7 @@ markers = [
     "slow: tests that take >10s (e.g. E2E against real services)",
     "requires_claude_sdk: needs the optional claude-agent-sdk extra (d3bs[claude])",
     "requires_ollama: needs a local Ollama server at localhost:11434",
+    "requires_claude_cli: needs the claude CLI + CLAUDE_LIVE=1 (spends the user's subscription tokens)",
 ]
 
 [tool.ruff]
