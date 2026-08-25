@@ -21,19 +21,10 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
-from claude_agent_sdk import (
-    AssistantMessage,
-    ClaudeAgentOptions,
-    HookMatcher,
-    Message,
-    ResultMessage,
-    TextBlock,
-)
-from claude_agent_sdk import (
-    query as sdk_query_default,
-)
+if TYPE_CHECKING:  # SDK types for annotations only — never imported at runtime
+    from claude_agent_sdk import Message, ResultMessage
 
 from .agent_loader import AgentSpec
 from .handler_registry import RuntimeContext, build_hooks
@@ -45,8 +36,9 @@ from .tool_server import ToolCallCapture, build_tool_server
 _log = logging.getLogger(__name__)
 
 
-# Type alias for the injectable SDK query function.
-SdkQueryFn = Callable[..., AsyncIterator[Message]]
+# Type alias for the injectable SDK query function. Quoted subscript so
+# the alias evaluates without the optional SDK installed.
+SdkQueryFn = Callable[..., AsyncIterator["Message"]]
 
 
 # ----------------------------------------------------------------------------
@@ -133,13 +125,18 @@ class DefaultStageRunner:
         *,
         default_model: str = "claude-sonnet-5",
         permission_mode: str = "bypassPermissions",
-        sdk_query: SdkQueryFn = sdk_query_default,
+        sdk_query: SdkQueryFn | None = None,
         include_assistant_text: bool = False,
         known_secrets: list[str] | None = None,
         preferred_test_command: str = "",
     ) -> None:
         self._default_model = default_model
         self._permission_mode = permission_mode
+        if sdk_query is None:
+            # The real SDK entry point — requires the `d3bs[claude]` extra.
+            from .drivers._sdk import require_claude_sdk
+
+            sdk_query = require_claude_sdk().query
         self._sdk_query = sdk_query
         # Including all assistant turn text in StageResult.outputs bloats logs
         # and isn't used by any current pipeline stage. Opt-in only.
@@ -206,11 +203,21 @@ class DefaultStageRunner:
         # Merge PreCompact and Stop hooks into the handler-registry-provided hooks.
         # cast: SDK requires a strict callback Literal-union signature for hooks,
         # but our internal helpers use plain `dict` inputs validated upstream.
+        # Runtime SDK classes — lazy so the module imports without the extra.
+        from .drivers._sdk import require_claude_sdk
+
+        sdk = require_claude_sdk()
+        HookMatcher = sdk.HookMatcher
+        ClaudeAgentOptions = sdk.ClaudeAgentOptions
+        _AssistantMessage = sdk.AssistantMessage
+        _ResultMessage = sdk.ResultMessage
+        _TextBlock = sdk.TextBlock
+
         precompact_matcher = HookMatcher(
             hooks=[cast(Any, _make_precompact_hook(stage.id))]
         )
         stop_matcher = HookMatcher(hooks=[cast(Any, _stop_hook)])
-        all_hooks: dict[str, list[HookMatcher]] = {
+        all_hooks: dict[str, list[Any]] = {
             **hooks,
             "PreCompact": [*hooks.get("PreCompact", []), precompact_matcher],
             "Stop": [*hooks.get("Stop", []), stop_matcher],
@@ -244,11 +251,11 @@ class DefaultStageRunner:
             assistant_texts: list[str] = []
             result_message: ResultMessage | None = None
             async for msg in self._sdk_query(prompt="Begin.", options=options):
-                if isinstance(msg, ResultMessage):
+                if isinstance(msg, _ResultMessage):
                     result_message = msg
-                elif collect_text and isinstance(msg, AssistantMessage):
+                elif collect_text and isinstance(msg, _AssistantMessage):
                     for block in msg.content:
-                        if isinstance(block, TextBlock):
+                        if isinstance(block, _TextBlock):
                             assistant_texts.append(block.text)
             return assistant_texts, result_message
 
@@ -327,3 +334,8 @@ class DefaultStageRunner:
 
 
 __all__ = ["DefaultStageRunner"]
+
+
+# Vendor-explicit alias: the Claude-Agent-SDK driver behind the neutral
+# `StageRunner` contract. `DefaultStageRunner` remains for back-compat.
+ClaudeSdkDriver = DefaultStageRunner
