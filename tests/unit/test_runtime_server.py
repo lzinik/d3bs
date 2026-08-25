@@ -1,0 +1,247 @@
+"""d3bs-runtime MCP server: in-memory Client round-trips for every tool family."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+from mcp import Client
+
+from d3bs.core.config import AuthConfig, DevflowConfig, ProviderConfig
+from d3bs.runtime.server import build_server
+from d3bs.runtime.state import RunStateFile
+
+# ---------------------------------------------------------------------------
+#  Helpers
+# ---------------------------------------------------------------------------
+
+
+def _config() -> DevflowConfig:
+    return DevflowConfig(
+        providers={
+            "github": ProviderConfig(
+                url="https://api.github.com",
+                auth=AuthConfig(type="bearer", token="gh-test"),
+            ),
+        }
+    )
+
+
+def _github_mock() -> Any:
+    gh = MagicMock()
+    gh.fetch_mr_state = AsyncMock(
+        return_value={"state": "merged", "has_conflicts": False,
+                      "merge_status": "clean", "approved": None}
+    )
+    gh.latest_pipeline_status = AsyncMock(return_value="success")
+    gh.post_mr_comment = AsyncMock(return_value=None)
+    return gh
+
+
+def _server(tmp_path: Path, providers: dict[str, Any] | None = None):
+    return build_server(
+        config=_config(),
+        providers=providers if providers is not None else {"github": _github_mock()},
+        state=RunStateFile(tmp_path / ".d3bs-run.json"),
+    )
+
+
+def _text(result: Any) -> str:
+    return "".join(b.text for b in result.content if getattr(b, "type", "") == "text")
+
+
+DIAG_ARGS = {
+    "summary": "CI is red because the branch has merge conflicts with main.",
+    "likely_cause": "conflicts",
+    "suggested_commands": [],
+    "confidence": "high",
+}
+
+
+# ---------------------------------------------------------------------------
+#  Surface + validate_output
+# ---------------------------------------------------------------------------
+
+
+async def test_tool_inventory(tmp_path: Path) -> None:
+    async with Client(_server(tmp_path)) as client:
+        tools = {t.name for t in (await client.list_tools()).tools}
+    assert {
+        "validate_output", "checkpoint_init", "checkpoint_node", "checkpoint_read",
+        "repo_check_mr", "repo_post_mr_comment", "jira_fetch_ticket",
+        "jira_post_comment", "jira_link_mr", "git_create_branch",
+        "git_commit_all", "gitlab_push_branch", "gitlab_create_mr", "run_action",
+    } <= tools
+
+
+async def test_validate_output_ok_and_exact_bounce(tmp_path: Path) -> None:
+    async with Client(_server(tmp_path)) as client:
+        ok = await client.call_tool("validate_output",
+                                    {"tool": "record_ci_diagnosis", "args": DIAG_ARGS})
+        assert _text(ok) == "Valid record_ci_diagnosis output. Persist it with checkpoint_node."
+        assert not ok.is_error
+
+        # full mcp__d3bs__ name equivalent
+        ok2 = await client.call_tool(
+            "validate_output",
+            {"tool": "mcp__d3bs__record_ci_diagnosis", "args": DIAG_ARGS},
+        )
+        assert not ok2.is_error
+
+        bounce = await client.call_tool(
+            "validate_output", {"tool": "record_ci_diagnosis", "args": {"summary": "x"}}
+        )
+        text = _text(bounce)
+        assert not bounce.is_error  # bounce is a RESULT the model retries against
+        assert text.startswith("Invalid arguments — fix these and retry:")
+        assert "Do NOT call with the same arguments again." in text
+
+        unknown = await client.call_tool(
+            "validate_output", {"tool": "record_nothing", "args": {}}
+        )
+        assert unknown.is_error
+        assert "unknown recorder" in _text(unknown)
+
+
+# ---------------------------------------------------------------------------
+#  Checkpoint protocol over MCP
+# ---------------------------------------------------------------------------
+
+
+async def test_checkpoint_cycle_over_mcp(tmp_path: Path) -> None:
+    server = _server(tmp_path)
+    async with Client(server) as client:
+        init = await client.call_tool(
+            "checkpoint_init",
+            {"workflow": "ci_babysitter", "inputs": {"mr_id": "7"},
+             "limits": {"max_node_executions": 2}},
+        )
+        state = init.structured_content
+        assert state["status"] == "running" and state["trigger"] == {"mr_id": "7"}
+
+        node = await client.call_tool(
+            "checkpoint_node",
+            {"node_id": "check", "status": "ok", "outputs": {"mr_state": "merged"}},
+        )
+        assert node.structured_content["recorded"] is True
+
+        node2 = await client.call_tool(
+            "checkpoint_node",
+            {"node_id": "check", "status": "ok", "run_status": "done"},
+        )
+        sc = node2.structured_content
+        assert sc["budget_exceeded"] is True and "stop now" in sc["warning"]
+        assert sc["run_status"] == "done"
+
+        view = await client.call_tool("checkpoint_read", {})
+        assert view.structured_content["nodes"]["check"]["executions"] == 2
+        assert view.structured_content["status"] == "done"
+
+
+async def test_checkpoint_errors_pass_through(tmp_path: Path) -> None:
+    async with Client(_server(tmp_path)) as client:
+        result = await client.call_tool(
+            "checkpoint_node", {"node_id": "check", "status": "ok"}
+        )
+        assert result.is_error
+        assert "checkpoint_init first" in _text(result)
+
+
+# ---------------------------------------------------------------------------
+#  Action wrappers
+# ---------------------------------------------------------------------------
+
+
+async def test_repo_check_mr_through_mcp(tmp_path: Path) -> None:
+    gh = _github_mock()
+    async with Client(_server(tmp_path, providers={"github": gh})) as client:
+        result = await client.call_tool(
+            "repo_check_mr",
+            {"repo_host": "github.com", "repo_path": "lzinik/d3bs", "mr_id": "7"},
+        )
+        sc = result.structured_content
+    assert sc["mr_state"] == "merged" and sc["ci_status"] == "success"
+    assert sc["provider"] == "github"
+    gh.fetch_mr_state.assert_awaited_once()
+
+
+async def test_missing_provider_clear_error(tmp_path: Path) -> None:
+    async with Client(_server(tmp_path)) as client:  # github-only providers
+        result = await client.call_tool("jira_fetch_ticket", {"ticket_id": "PROJ-1"})
+    assert result.is_error
+    assert "provider 'jira' is not configured" in _text(result)
+
+
+async def test_git_tools_against_real_repo(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    import subprocess
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    (repo / "f.txt").write_text("v1")
+    git("add", "-A")
+    git("commit", "-q", "-m", "init")
+
+    server = _server(tmp_path)
+    async with Client(server) as client:
+        await client.call_tool("checkpoint_init", {"workflow": "wf"})
+        run_id = (await client.call_tool("checkpoint_read", {})).structured_content["run_id"]
+
+        branch = await client.call_tool(
+            "git_create_branch", {"workspace": str(repo), "branch": "d3bs/x-1"}
+        )
+        assert branch.structured_content["branch"] == "d3bs/x-1"
+
+        (repo / "f.txt").write_text("v2")
+        commit = await client.call_tool(
+            "git_commit_all", {"workspace": str(repo), "message": "fix: x"}
+        )
+        assert commit.structured_content == {"committed": True, "already_committed": False}
+
+        log = subprocess.run(
+            ["git", "log", "-1", "--pretty=%B"], cwd=repo, capture_output=True, text=True
+        ).stdout
+        assert f"D3bs-Run-Id: {run_id}" in log  # trailer keys on the EXPORT run id
+
+        again = await client.call_tool(
+            "git_commit_all", {"workspace": str(repo), "message": "fix: x"}
+        )
+        assert again.structured_content["already_committed"] is True
+
+
+async def test_run_action_escape_hatch_and_workspace_refusal(tmp_path: Path) -> None:
+    gh = _github_mock()
+    async with Client(_server(tmp_path, providers={"github": gh})) as client:
+        ok = await client.call_tool(
+            "run_action",
+            {"action": "repo.post_mr_comment",
+             "args": {"repo_host": "github.com", "repo_path": "a/b",
+                      "mr_id": "1", "body": "hi"}},
+        )
+        assert ok.structured_content["posted"] is True
+
+        refused = await client.call_tool(
+            "run_action", {"action": "workspace.setup", "args": {}}
+        )
+        assert refused.is_error
+        assert "harness's own working copy" in _text(refused)
+
+        unknown = await client.call_tool("run_action", {"action": "no.such", "args": {}})
+        assert unknown.is_error
+        assert "unknown action" in _text(unknown)
+
+
+async def test_git_tool_bad_workspace_path(tmp_path: Path) -> None:
+    async with Client(_server(tmp_path)) as client:
+        result = await client.call_tool(
+            "git_create_branch",
+            {"workspace": str(tmp_path / "ghost"), "branch": "b"},
+        )
+    assert result.is_error
+    assert "not an existing directory" in _text(result)

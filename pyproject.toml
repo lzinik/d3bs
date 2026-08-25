@@ -5,6 +5,9 @@ description = "Multi-agent developer workflow automation (ticket → MR, YAML-co
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.27",
+    # The export-mode d3bs-runtime MCP sidecar (was transitive via the
+    # claude extra until Phase 2 made that optional).
+    "mcp>=2.1,<3",
     "fastapi>=0.115",
     "uvicorn>=0.30",
     "typer>=0.12",
@@ -28,6 +31,7 @@ dev = [
 
 [project.scripts]
 d3bs = "d3bs.cli:app"
+d3bs-runtime = "d3bs.runtime:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -48,6 +52,7 @@ markers = [
     "slow: tests that take >10s (e.g. E2E against real services)",
     "requires_claude_sdk: needs the optional claude-agent-sdk extra (d3bs[claude])",
     "requires_ollama: needs a local Ollama server at localhost:11434",
+    "requires_claude_cli: needs the claude CLI + CLAUDE_LIVE=1 (spends the user's subscription tokens)",
 ]
 
 [tool.ruff]
@@ -64,6 +69,8 @@ ignore = ["B008"]
 # Pipeline definitions and CLI help strings are intentionally long for clarity.
 "src/d3bs/pipelines/__init__.py" = ["E501"]
 "src/d3bs/cli.py" = ["E501"]
+# Exporter renderers are prose builders — long instruction strings.
+"src/d3bs/export/*.py" = ["E501"]
 # Long inline comments documenting docker / SDK invariants.
 "src/d3bs/core/sandbox/docker.py" = ["E501"]
 "src/d3bs/core/tools/__init__.py" = ["E501"]

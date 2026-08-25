@@ -20,4 +20,7 @@ paths = [
   # history (feat/driver-neutrality); the current fixture is deliberately
   # pattern-neutral, but commit scans still see the old blob.
   '''tests/unit/test_openai_compat_driver\.py''',
+  # Same story: pattern-shaped no-secrets fixtures existed in this file in
+  # branch history (feat/export-v1); the current fixtures are neutral.
+  '''tests/unit/test_export_pack\.py''',
 ]

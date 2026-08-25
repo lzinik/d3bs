@@ -1,0 +1,161 @@
+"""Exporter: renderers, pack assembly, no-secrets guarantee."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from d3bs.core.workflow.schema import load_workflow
+from d3bs.export import export_pack
+from d3bs.export.conditions_text import describe_condition
+from d3bs.export.runbook import build_runbook
+
+# ---------------------------------------------------------------------------
+#  describe_condition
+# ---------------------------------------------------------------------------
+
+
+def test_describe_condition_hints() -> None:
+    assert "did not succeed" in describe_condition("$nodes.validator.status != 'ok'")
+    assert "has not run yet" in describe_condition("$nodes.diagnose.status == 'pending'")
+    assert "recorded output `mr_state`" in describe_condition(
+        "$nodes.check.outputs.mr_state | default('') in ['merged', 'closed']"
+    )
+    assert "run input `skip_tests`" in describe_condition("$trigger.skip_tests")
+    out = describe_condition("1 + 1 > 0")
+    assert "`1 + 1 > 0`" in out and "checkpoint_read" in out
+    # the verbatim expression is ALWAYS present
+    expr = "$nodes.check.outputs.ci_status | default('') == 'failed'"
+    assert f"`{expr}`" in describe_condition(expr)
+
+
+# ---------------------------------------------------------------------------
+#  Runbook content
+# ---------------------------------------------------------------------------
+
+
+def test_babysitter_runbook_content() -> None:
+    doc = load_workflow("ci_babysitter")
+    text = build_runbook(doc)
+    # fidelity banner + protocol
+    assert "ENFORCED by code" in text and "INSTRUCTED" in text
+    assert "checkpoint_init" in text and "checkpoint_read" in text
+    # every node has a section
+    for node_id in ("check", "diagnose", "report", "nap"):
+        assert f"### Node `{node_id}`" in text
+    # curated tool + timer honesty + verbatim condition
+    assert "`repo_check_mr`" in text
+    assert "Wait 5m" in text and "not a daemon" in text
+    assert "$nodes.check.outputs.mr_state | default('') in ['merged', 'closed']" in text
+    # limits restated
+    assert "2000 node executions" in text and "14d" in text
+    # required inputs table
+    assert "| `mr_id` | **required** |" in text
+    # terminal routing uses run_status
+    assert 'run_status: "done"' in text
+
+
+def test_ticket_to_mr_runbook_content() -> None:
+    doc = load_workflow("ticket_to_mr")
+    text = build_runbook(doc)
+    # the feedback edge cap sentence
+    assert "at most 2× per run" in text
+    # runner nodes render manual procedures with fidelity notes
+    assert "Manual procedure" in text
+    assert "git diff HEAD" in text            # diff_capture
+    assert "test suite and linter" in text    # validator
+    # workspace-bound curated tools mention the workspace arg
+    assert "`git_create_branch`" in text and "working copy" in text
+    # escape hatch rendering for non-curated actions
+    assert 'run_action' in text and 'escalate.post_needs_human' in text
+    # agent nodes point at their cards
+    assert "agents/implementer.md" in text
+
+
+# ---------------------------------------------------------------------------
+#  Pack assembly
+# ---------------------------------------------------------------------------
+
+
+def test_pack_inventory_and_formats(tmp_path: Path) -> None:
+    doc = load_workflow("ci_babysitter")
+    written = export_pack(doc, tmp_path / "pack")
+    names = {p.relative_to(tmp_path / "pack").as_posix() for p in written}
+    assert names == {
+        "runbook.md",
+        "agents/ci_failure_analyst.md",
+        "workflow.json",
+        ".mcp.json",
+        "mcp.generic.json",
+        "README.md",
+    }
+
+    claude_only = export_pack(doc, tmp_path / "pack2", formats={"claude"})
+    names2 = {p.name for p in claude_only}
+    assert ".mcp.json" in names2 and "mcp.generic.json" not in names2
+
+
+def test_mcp_config_shape(tmp_path: Path) -> None:
+    export_pack(load_workflow("ci_babysitter"), tmp_path)
+    cfg = json.loads((tmp_path / ".mcp.json").read_text())
+    server = cfg["mcpServers"]["d3bs"]
+    assert server["command"] == "d3bs-runtime"
+    assert server["env"] == {}  # never any credentials
+    generic = json.loads((tmp_path / "mcp.generic.json").read_text())
+    assert generic["servers"][0]["transport"] == "stdio"
+
+
+def test_agent_card_ships_unrendered_template(tmp_path: Path) -> None:
+    export_pack(load_workflow("ci_babysitter"), tmp_path)
+    card = (tmp_path / "agents/ci_failure_analyst.md").read_text()
+    assert "{{ check }}" in card          # template NOT rendered
+    assert "{{ repo_path }}" in card
+    assert "validate_output" in card and "checkpoint_node" in card
+    assert "record_ci_diagnosis" in card
+
+
+def test_readme_env_vars_follow_doc_actions(tmp_path: Path) -> None:
+    export_pack(load_workflow("ci_babysitter"), tmp_path / "bs")
+    readme = (tmp_path / "bs/README.md").read_text()
+    assert "GITHUB_TOKEN" in readme
+    assert "JIRA_URL" not in readme  # babysitter has no jira actions
+
+    export_pack(load_workflow("ticket_to_mr"), tmp_path / "t2m")
+    readme = (tmp_path / "t2m/README.md").read_text()
+    assert "JIRA_URL" in readme and "GITLAB_TOKEN" in readme
+
+
+def test_no_secrets_in_pack(tmp_path: Path, monkeypatch) -> None:
+    # Deliberately NOT token-pattern-shaped (pattern-realistic strings
+    # belong only in the allowlisted scrubber-test file — they trip the
+    # repo's gitleaks scan). The no-secrets guarantee only needs values
+    # to grep for.
+    fake = {
+        "GITHUB_TOKEN": "fake-github-secret-0123456789",
+        "GITLAB_TOKEN": "fake-gitlab-secret-0123456789",
+        "JIRA_TOKEN": "fake-jira-secret-0123456789",
+    }
+    for key, value in fake.items():
+        monkeypatch.setenv(key, value)
+    for name in ("ci_babysitter", "ticket_to_mr"):
+        written = export_pack(load_workflow(name), tmp_path / name)
+        for path in written:
+            content = path.read_text()
+            for value in fake.values():
+                assert value not in content, f"secret leaked into {path.name}"
+
+
+def test_ticket_to_mr_pack_has_all_agent_cards(tmp_path: Path) -> None:
+    written = export_pack(load_workflow("ticket_to_mr"), tmp_path)
+    cards = {p.name for p in written if p.parent.name == "agents"}
+    assert cards == {
+        "ticket_reader.md", "context_gatherer.md", "implementer.md", "mr_author.md",
+    }
+
+
+def test_reexport_overwrites_cleanly(tmp_path: Path) -> None:
+    doc = load_workflow("ci_babysitter")
+    first = export_pack(doc, tmp_path)
+    second = export_pack(doc, tmp_path)
+    assert {p.name for p in first} == {p.name for p in second}
+    assert (tmp_path / "runbook.md").read_text().startswith("# Runbook")
