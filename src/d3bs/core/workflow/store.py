@@ -41,7 +41,7 @@ ExecStatus = Literal["started", "ok", "failed", "skipped", "escalated"]
 # StageRunner ("builtin:*"); action / timer as in the schema.
 NodeKind = Literal["agent", "runner", "action", "timer"]
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS workflow_runs (
@@ -87,6 +87,27 @@ CREATE TABLE IF NOT EXISTS action_journal (
     created_at  TEXT NOT NULL,
     finished_at TEXT,
     PRIMARY KEY (run_id, idem_key)
+);
+
+-- v2: user-authored workflow documents (web CRUD). YAML text is the
+-- stored source of truth; layout_json is the visual editor's position
+-- sidecar (never part of the document — NodeSpec is extra="forbid").
+CREATE TABLE IF NOT EXISTS workflows (
+    name        TEXT PRIMARY KEY,
+    yaml        TEXT NOT NULL,
+    layout_json TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+"""
+
+_MIGRATION_V2 = """
+CREATE TABLE IF NOT EXISTS workflows (
+    name        TEXT PRIMARY KEY,
+    yaml        TEXT NOT NULL,
+    layout_json TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
 );
 """
 
@@ -143,6 +164,18 @@ class ExecRow:
 
 
 @dataclass
+class WorkflowRow:
+    """A stored (user-authored) workflow document. ``yaml`` is the
+    source of truth; ``layout`` is the visual editor's position sidecar."""
+
+    name: str
+    yaml: str
+    layout: dict[str, Any] | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass
 class JournalRow:
     run_id: str
     idem_key: str
@@ -186,6 +219,16 @@ def _exec_from_row(row: sqlite3.Row) -> ExecRow:
         outputs=json.loads(row["outputs_json"]) if row["outputs_json"] else {},
         error=row["error"],
         token_usage=json.loads(row["token_usage_json"]) if row["token_usage_json"] else None,
+    )
+
+
+def _workflow_from_row(row: sqlite3.Row) -> WorkflowRow:
+    return WorkflowRow(
+        name=row["name"],
+        yaml=row["yaml"],
+        layout=json.loads(row["layout_json"]) if row["layout_json"] else None,
+        created_at=datetime.fromisoformat(row["created_at"]),
+        updated_at=datetime.fromisoformat(row["updated_at"]),
     )
 
 
@@ -233,9 +276,12 @@ class WorkflowStore:
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 if version == 0:
                     conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
-                elif version != _SCHEMA_VERSION:
-                    # Future migrations go here, stepwise:
-                    #   if version < n: migrate(); PRAGMA user_version = n
+                elif version < _SCHEMA_VERSION:
+                    # Stepwise migrations, each additive.
+                    if version < 2:
+                        conn.executescript(_MIGRATION_V2)
+                    conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+                elif version > _SCHEMA_VERSION:
                     raise RuntimeError(
                         f"workflow db schema version {version} is newer than "
                         f"supported {_SCHEMA_VERSION}"
@@ -639,5 +685,70 @@ class WorkflowStore:
                 status=row["status"],
                 result=json.loads(row["result_json"]) if row["result_json"] else None,
             )
+
+        return await self._run_locked(_do)
+
+    # ------------------------------------------------------------------
+    #  Workflow documents (web CRUD, schema v2)
+    # ------------------------------------------------------------------
+
+    async def put_workflow(
+        self, name: str, yaml: str, *, layout: dict[str, Any] | None = None
+    ) -> None:
+        """Upsert a stored document. ``layout=None`` keeps any existing
+        layout (saving YAML must not wipe editor positions)."""
+
+        def _do() -> None:
+            now = _now()
+            self._ensure_conn().execute(
+                "INSERT INTO workflows (name, yaml, layout_json, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(name) DO UPDATE SET"
+                "   yaml = excluded.yaml,"
+                "   layout_json = COALESCE(excluded.layout_json, workflows.layout_json),"
+                "   updated_at = excluded.updated_at",
+                (name, yaml, json.dumps(layout) if layout is not None else None, now, now),
+            )
+
+        await self._run_locked(_do)
+
+    async def put_workflow_layout(self, name: str, layout: dict[str, Any]) -> bool:
+        def _do() -> bool:
+            cur = self._ensure_conn().execute(
+                "UPDATE workflows SET layout_json = ?, updated_at = ? WHERE name = ?",
+                (json.dumps(layout), _now(), name),
+            )
+            return cur.rowcount > 0
+
+        return await self._run_locked(_do)
+
+    async def get_workflow(self, name: str) -> WorkflowRow | None:
+        def _do() -> WorkflowRow | None:
+            row = (
+                self._ensure_conn()
+                .execute("SELECT * FROM workflows WHERE name = ?", (name,))
+                .fetchone()
+            )
+            return _workflow_from_row(row) if row is not None else None
+
+        return await self._run_locked(_do)
+
+    async def list_workflows(self) -> list[WorkflowRow]:
+        def _do() -> list[WorkflowRow]:
+            rows = (
+                self._ensure_conn()
+                .execute("SELECT * FROM workflows ORDER BY name ASC")
+                .fetchall()
+            )
+            return [_workflow_from_row(r) for r in rows]
+
+        return await self._run_locked(_do)
+
+    async def delete_workflow(self, name: str) -> bool:
+        def _do() -> bool:
+            cur = self._ensure_conn().execute(
+                "DELETE FROM workflows WHERE name = ?", (name,)
+            )
+            return cur.rowcount > 0
 
         return await self._run_locked(_do)
