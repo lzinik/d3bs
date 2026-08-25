@@ -35,7 +35,7 @@ async def test_init_idempotent_and_user_version(tmp_path: Path) -> None:
     await store.init()
     await store.close()
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
     conn.close()
     # reopen: version already set, no error
     store2 = WorkflowStore(db)
@@ -282,3 +282,66 @@ async def test_cancelled_op_holds_lock_until_thread_finishes(tmp_path: Path) -> 
     # lifespan's gather() therefore can't reach close() mid-query.
     assert time.monotonic() - start > 0.15
     await store.close()
+
+
+# ---------------------------------------------------------------------------
+#  Workflow documents (schema v2)
+# ---------------------------------------------------------------------------
+
+
+async def test_workflows_crud_round_trip(store: WorkflowStore) -> None:
+    from d3bs.core.workflow.store import WorkflowRow
+
+    assert await store.get_workflow("wf") is None
+    assert await store.list_workflows() == []
+
+    await store.put_workflow("wf", "workflow: wf\n")
+    row = await store.get_workflow("wf")
+    assert isinstance(row, WorkflowRow)
+    assert row.yaml == "workflow: wf\n" and row.layout is None
+
+    # yaml-only upsert keeps the stored layout
+    assert await store.put_workflow_layout("wf", {"a": {"x": 1, "y": 2}})
+    await store.put_workflow("wf", "workflow: wf  # v2\n")
+    row = await store.get_workflow("wf")
+    assert row is not None
+    assert row.yaml == "workflow: wf  # v2\n"
+    assert row.layout == {"a": {"x": 1, "y": 2}}
+
+    # explicit layout on put replaces it
+    await store.put_workflow("wf", row.yaml, layout={"a": {"x": 9, "y": 9}})
+    row2 = await store.get_workflow("wf")
+    assert row2 is not None and row2.layout == {"a": {"x": 9, "y": 9}}
+
+    await store.put_workflow("other", "workflow: other\n")
+    assert [w.name for w in await store.list_workflows()] == ["other", "wf"]
+
+    assert await store.delete_workflow("wf") is True
+    assert await store.delete_workflow("wf") is False
+    assert await store.put_workflow_layout("ghost", {}) is False
+
+
+async def test_v1_db_migrates_to_v2(tmp_path: Path) -> None:
+    """A pre-4C database (user_version 1, no workflows table) upgrades
+    in place; newer-than-supported still refuses."""
+    db = tmp_path / "wf.db"
+    store = WorkflowStore(db)
+    await store.init()
+    await store.create_run(run_id="r1", workflow_name="wf", doc_json="{}", trigger={})
+    await store.close()
+
+    conn = sqlite3.connect(db)
+    conn.execute("DROP TABLE workflows")
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+
+    store2 = WorkflowStore(db)
+    await store2.init()
+    await store2.put_workflow("wf", "workflow: wf\n")  # table restored
+    run = await store2.get_run("r1")
+    assert run is not None  # existing data intact
+    await store2.close()
+    conn = sqlite3.connect(db)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    conn.close()

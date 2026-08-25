@@ -21,7 +21,7 @@ from fastapi import Depends, FastAPI, Request
 from ..core.log import log_event
 from ..core.workflow.scheduler import WakeScheduler
 from ..workflow_runtime import WorkflowRuntime, build_runtime, resolve_config_lenient
-from . import runs, workflows
+from . import connectors, runs, workflows
 from .auth import load_or_create_token, require_token
 from .events import EventBus, install_handler, remove_handler
 
@@ -123,4 +123,5 @@ def create_app(
 
     app.include_router(runs.router, prefix="/api")
     app.include_router(workflows.router, prefix="/api")
+    app.include_router(connectors.router, prefix="/api")
     return app
