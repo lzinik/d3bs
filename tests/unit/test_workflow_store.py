@@ -208,3 +208,45 @@ async def test_executions_listing_order_and_limit(store: WorkflowStore) -> None:
     rows = await store.list_executions("r1")
     assert [r.node_id for r in rows] == ["a", "b", "c"]
     assert len(await store.list_executions("r1", limit=2)) == 2
+
+
+# ---------------------------------------------------------------------------
+#  Web-API additions: filters, paging, counts, busy_timeout
+# ---------------------------------------------------------------------------
+
+
+async def test_list_runs_filters_and_offset(store: WorkflowStore) -> None:
+    for i, (wf, status) in enumerate(
+        [("alpha", "done"), ("alpha", "running"), ("beta", "done"), ("beta", "failed")]
+    ):
+        rid = f"r{i}"
+        await store.create_run(run_id=rid, workflow_name=wf, doc_json="{}", trigger={})
+        await store.set_run_status(rid, status)  # type: ignore[arg-type]
+
+    assert {r.run_id for r in await store.list_runs(status="done")} == {"r0", "r2"}
+    assert {r.run_id for r in await store.list_runs(workflow="beta")} == {"r2", "r3"}
+    assert [r.run_id for r in await store.list_runs(workflow="beta", status="failed")] == ["r3"]
+    assert await store.list_runs(workflow="ghost") == []
+
+    everything = await store.list_runs(limit=100)
+    assert len(everything) == 4
+    # offset pages through the same ordering
+    page1 = await store.list_runs(limit=2, offset=0)
+    page2 = await store.list_runs(limit=2, offset=2)
+    assert [r.run_id for r in page1 + page2] == [r.run_id for r in everything]
+
+
+async def test_run_status_counts(store: WorkflowStore) -> None:
+    assert await store.run_status_counts() == {}
+    for i, status in enumerate(["done", "done", "parked", "failed"]):
+        rid = f"c{i}"
+        await store.create_run(run_id=rid, workflow_name="wf", doc_json="{}", trigger={})
+        await store.set_run_status(rid, status)  # type: ignore[arg-type]
+    assert await store.run_status_counts() == {"done": 2, "parked": 1, "failed": 1}
+
+
+async def test_busy_timeout_set(tmp_path: Path) -> None:
+    store = WorkflowStore(tmp_path / "wf.db")
+    await store.init()
+    assert store._ensure_conn().execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    await store.close()
