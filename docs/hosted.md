@@ -1,8 +1,5 @@
 # d3bs hosted mode (Phase 5) — multi-tenant on Postgres
 
-*Skeleton — grows through the Phase 5 PRs; finalized with the exit
-harness (PR6).*
-
 Hosted mode splits d3bs into stateless API instances and execution
 workers over one Postgres:
 
@@ -11,7 +8,7 @@ d3bs serve  --db-url postgresql://…    # API + webhook ingress; drives nothing
 ```
 
 ```bash
-d3bs worker --db-url postgresql://…    # claims runs + queue events (PR5)
+d3bs worker --db-url postgresql://…    # claims runs + queue events; N instances
 ```
 
 `d3bs web` (SQLite, single-user, in-process engine) is unchanged — the
@@ -85,6 +82,60 @@ the per-tenant runtime injects them without ever entering a document.
 - Serve-mode API scrubbing is pattern-only; per-tenant known-literal
   scrubbing happens where events originate (the worker, which resolves
   the credentials — PR5).
-- Run liveness (`live` flag / resume 409) is lease-based and arrives
-  with the worker (PR5); until then serve-mode resume records intent on
-  the run row (`resume_requested_at`, `resume_force`).
+- The residual double-driver window: a worker stalled longer than
+  lease+grace is reaped and its run reclaimed; on waking it may
+  complete one more node before its next failed heartbeat cancels it.
+  The journal's per-`node_id:seq` idempotency and the global sequence
+  bound the blast radius to one non-idempotent action inside that
+  window; task-per-run sandboxing (docs/sandbox-decision.md) closes it
+  fully.
+- Global agent concurrency = workers × per-worker `--concurrency`.
+
+## Execution topology
+
+Workers tick (default 5s): reap expired leases → claim queue events
+(webhook triggers → dispatch → engine) → claim due runs (elapsed
+timers + resume requests; resume intent rides the claim and is
+consumed by it). Leases (60s default) renew via batched heartbeats
+(15s); a failed renewal cancels the local drive — another worker owns
+the run now. Run events fan out over Postgres LISTEN/NOTIFY into every
+serve instance's SSE bus (payloads scrubbed with the tenant's redactor
+before publish; >7.5KB slimmed with `truncated: true` — the SSE
+snapshot-on-connect reconciles).
+
+## Adapter mappings (documented, not built)
+
+| Local (verified) | Cloud adapter |
+| --- | --- |
+| `PostgresWorkQueue` (SKIP LOCKED, visible_at, attempts) | SQS: SendMessage / ReceiveMessage / DeleteMessage / ChangeMessageVisibility, DLQ redrive |
+| `PostgresCredentialStore` (Fernet + `D3BS_MASTER_KEY`) | Secrets Manager + KMS envelope; the audit table maps to CloudTrail data events |
+| LISTEN/NOTIFY relay | Redis pub/sub or SNS fan-out |
+| Postgres itself | RDS |
+
+## Exit criterion (verified 2026-08-26)
+
+`scripts/phase5_exit.py` (also `tests/e2e/test_phase5_exit.py`,
+nightly): two tenants provisioned via the admin CLI, **1 serve + 2 real
+worker processes** on a scratch database, then 19 checks — same-named
+tenant-scoped workflows; 8 interleaved HMAC-signed webhook deliveries;
+the dedup matrix (intra-tenant duplicate 409, the same delivery id
+running once per tenant, cross-signed 401, missing-secret 401 with an
+audited miss and no HMAC computed); all runs done with both workers in
+the claim history; **zero audit rows pairing a tenant with another
+tenant's run** and every recorded provider call using its own tenant's
+sentinel token; exactly-one-attempt queue accounting; two concurrent
+resumes producing exactly one drive; cross-tenant 404s everywhere;
+scoped stats; and worker-driven SSE frames arriving through the relay
+with no sentinel token in the raw bytes.
+
+**Adaptation, stated honestly:** synthetic signed payloads + injected
+recording provider fakes + the local `credential_access_audit` table
+stand in for real Jira/GitLab traffic and AWS Secrets Manager access
+auditing. The mechanics of Iter-2 are proven on the local substrate;
+cloud-service isolation is not claimed.
+
+## Legacy daemon
+
+`d3bs daemon` (webhook → WorkerPool → the legacy pipeline) remains
+functional but deprecated; it was not tenant-ported. The hosted path
+above is its successor.
