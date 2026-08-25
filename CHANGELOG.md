@@ -8,6 +8,37 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Generic OpenAI-compatible LLM driver** (`core/drivers/`, platform
+  Phase 2): any OpenAI-style endpoint — OpenAI, Ollama, DeepSeek,
+  OpenRouter, Groq, Gemini-compat, corporate gateways — over plain
+  httpx, zero new dependencies. Selected via
+  `D3BS_LLM_PROVIDER=openai-compatible` (+ `D3BS_LLM_BASE_URL`,
+  `D3BS_API_KEY`/`OPENAI_API_KEY`). Mirrors the Claude driver's
+  semantics (same shallow tool schemas + validator via the new
+  SDK-free `core/toolcore.py`; escalation-continues-loop; identical
+  terminal mapping) with documented improvements: redact-not-block
+  secret scrubbing on every tool result, an explicit default turn cap,
+  and native Read/Write/Edit/Glob/Grep/Bash implementations with the
+  workspace guard ported from the SDK hooks (symlink escapes included).
+  Verified live against a local Ollama qwen2.5:3b — mechanics-only
+  assertions (`tests/live/`, auto-skip without a server).
+
+### Changed
+
+- **`claude-agent-sdk` is now the optional `d3bs[claude]` extra.**
+  The engine, `d3bs workflow`, and the generic driver run without it;
+  `d3bs solve` / `agent run` / daemon raise a clear install hint when
+  the extra is missing on the anthropic provider. Install:
+  `pipx install "d3bs[claude] @ git+ssh://..."`. CI gained a
+  `test-no-sdk` leg (641 tests green SDK-less, including the
+  workflow/legacy parity soak).
+- `llm.provider` is validated (`anthropic` | `openai-compatible`) and
+  `llm.api_key`/`llm.base_url` are now live (previously dead fields);
+  the keyring `ANTHROPIC_API_KEY` env injection is gated on the
+  anthropic provider.
+
+### Added
+
 - **Graph workflow engine** (`core/workflow/`, platform Phase 1): durable
   graph execution — conditional edges evaluated natively (fixes the
   legacy skip_if string-truthiness class of bug), cycles bounded by
