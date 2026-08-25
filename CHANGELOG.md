@@ -8,6 +8,15 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Managed inference: metering + platform fallback** (Later bucket):
+  per-tenant token-usage aggregation (`GET /api/usage` — totals,
+  managed split, by-workflow, by-day; jsonb-guarded casts) over the
+  usage the engine already records; a platform LLM credential
+  (`D3BS_PLATFORM_LLM_*`) used when a tenant lacks one, with runs
+  flagged `llm_managed` for future billing and a strict no-mixing
+  guard (the platform key never pairs with a tenant base_url).
+  Verified live end-to-end with Ollama as the platform endpoint.
+
 - **Phase 5 complete — hosted multi-tenant** (PR6): the exit harness
   (`scripts/phase5_exit.py`, also nightly via `tests/e2e/`) proves the
   adapted Iter-2 criterion 19/19 on 1 serve + 2 real workers: two

@@ -675,6 +675,76 @@ class SqliteWorkflowStore:
         return await self._run_locked(_do)
 
     # ------------------------------------------------------------------
+    #  Usage metering (single-tenant: managed is always zeros)
+    # ------------------------------------------------------------------
+
+    async def usage_summary(
+        self, *, since: datetime, until: datetime
+    ) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            conn = self._ensure_conn()
+
+            def col(key: str) -> str:
+                return (
+                    "COALESCE(SUM(CAST(json_extract(e.token_usage_json,"
+                    f" '$.{key}') AS INTEGER)), 0)"
+                )
+
+            sums = (
+                f"{col('input_tokens')} AS input_tokens,"
+                f" {col('output_tokens')} AS output_tokens,"
+                f" {col('cache_read_input_tokens')} AS cache_read_input_tokens,"
+                f" {col('cache_creation_input_tokens')} AS cache_creation_input_tokens,"
+                " COUNT(*) AS llm_calls, COUNT(DISTINCT e.run_id) AS runs"
+            )
+            base = (
+                " FROM node_executions e JOIN workflow_runs r"
+                " ON r.run_id = e.run_id"
+                " WHERE e.token_usage_json IS NOT NULL"
+                " AND e.started_at >= ? AND e.started_at < ?"
+            )
+            window = (since.isoformat(), until.isoformat())
+
+            def row_dict(row: sqlite3.Row) -> dict[str, int]:
+                return {
+                    "input_tokens": int(row["input_tokens"]),
+                    "output_tokens": int(row["output_tokens"]),
+                    "cache_read_input_tokens": int(row["cache_read_input_tokens"]),
+                    "cache_creation_input_tokens": int(
+                        row["cache_creation_input_tokens"]
+                    ),
+                    "llm_calls": int(row["llm_calls"]),
+                    "runs": int(row["runs"]),
+                }
+
+            totals = row_dict(conn.execute(f"SELECT {sums}{base}", window).fetchone())
+            by_workflow = [
+                {"workflow": r["workflow_name"], **row_dict(r)}
+                for r in conn.execute(
+                    f"SELECT r.workflow_name, {sums}{base}"
+                    " GROUP BY r.workflow_name ORDER BY 2 + 3 DESC LIMIT 20",
+                    window,
+                ).fetchall()
+            ]
+            by_day = [
+                {"date": r["day"], **row_dict(r)}
+                for r in conn.execute(
+                    f"SELECT date(e.started_at) AS day, {sums}{base}"
+                    " GROUP BY day ORDER BY day",
+                    window,
+                ).fetchall()
+            ]
+            zeros = dict.fromkeys(totals, 0)
+            return {
+                "totals": totals,
+                "managed": zeros,  # no platform-credential concept here
+                "by_workflow": by_workflow,
+                "by_day": by_day,
+            }
+
+        return await self._run_locked(_do)
+
+    # ------------------------------------------------------------------
     #  Workflow documents (web CRUD, schema v2)
     # ------------------------------------------------------------------
 

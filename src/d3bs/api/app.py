@@ -199,6 +199,44 @@ def create_app(
         counts = await runs.store_for(request).run_status_counts()
         return {"runs_by_status": counts, "total": sum(counts.values())}
 
+    @app.get("/api/usage", dependencies=[Depends(require_token)])
+    async def usage(
+        request: Request, since: str | None = None, until: str | None = None
+    ) -> dict[str, object]:
+        from datetime import UTC, datetime, timedelta
+
+        from fastapi import HTTPException
+
+        try:
+            until_dt = (
+                datetime.fromisoformat(until) if until else datetime.now(UTC)
+            )
+            since_dt = (
+                datetime.fromisoformat(since)
+                if since
+                else until_dt - timedelta(days=30)
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422, detail=f"invalid timestamp: {exc}"
+            ) from exc
+        if since_dt.tzinfo is None or until_dt.tzinfo is None:
+            raise HTTPException(
+                status_code=422, detail="timestamps must carry a timezone"
+            )
+        if until_dt <= since_dt or (until_dt - since_dt).days > 366:
+            raise HTTPException(
+                status_code=422, detail="window must be positive and at most 366 days"
+            )
+        summary = await runs.store_for(request).usage_summary(
+            since=since_dt, until=until_dt
+        )
+        return {
+            "since": since_dt.isoformat(),
+            "until": until_dt.isoformat(),
+            **summary,
+        }
+
     app.include_router(runs.router, prefix="/api")
     app.include_router(workflows.router, prefix="/api")
     app.include_router(connectors.router, prefix="/api")

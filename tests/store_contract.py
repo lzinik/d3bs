@@ -204,3 +204,51 @@ class StoreContractMixin:
         assert await store.delete_workflow("wf") is True
         assert await store.delete_workflow("wf") is False
         assert await store.put_workflow_layout("ghost", {}) is False
+
+    async def test_usage_summary_contract(self, store: WorkflowStore) -> None:
+        from datetime import UTC as _UTC
+        from datetime import datetime as _dt2
+        from datetime import timedelta as _td
+
+        now = _dt2.now(_UTC)
+        await _mk_run(store, "u1")
+        await _mk_run(store, "u2")
+        s1 = await store.begin_execution(run_id="u1", node_id="a", node_kind="agent")
+        # claude-shape usage (both cache keys)
+        await store.complete_execution(
+            "u1", s1, status="ok",
+            token_usage={"input_tokens": 100, "output_tokens": 20,
+                         "cache_read_input_tokens": 5,
+                         "cache_creation_input_tokens": 7},
+        )
+        s2 = await store.begin_execution(run_id="u2", node_id="a", node_kind="agent")
+        # openai-shape usage (no cache_creation key)
+        await store.complete_execution(
+            "u2", s2, status="ok",
+            token_usage={"input_tokens": 40, "output_tokens": 10,
+                         "cache_read_input_tokens": 0},
+        )
+        # a usage-less action row must not contribute
+        s3 = await store.begin_execution(run_id="u2", node_id="b", node_kind="action")
+        await store.complete_execution("u2", s3, status="ok", outputs={})
+
+        summary = await store.usage_summary(
+            since=now - _td(hours=1), until=now + _td(hours=1)
+        )
+        totals = summary["totals"]
+        assert totals["input_tokens"] == 140
+        assert totals["output_tokens"] == 30
+        assert totals["cache_read_input_tokens"] == 5
+        assert totals["cache_creation_input_tokens"] == 7
+        assert totals["llm_calls"] == 2 and totals["runs"] == 2
+        assert summary["managed"]["runs"] in (0, totals["runs"])  # backend-dependent
+        assert summary["managed"]["input_tokens"] == 0  # nothing flagged
+        by_wf = {w["workflow"]: w for w in summary["by_workflow"]}
+        assert by_wf["wf"]["input_tokens"] == 140  # both runs share workflow "wf"
+        assert len(summary["by_day"]) == 1
+
+        # outside the window: empty
+        empty = await store.usage_summary(
+            since=now - _td(days=2), until=now - _td(days=1)
+        )
+        assert empty["totals"]["llm_calls"] == 0 and empty["by_workflow"] == []

@@ -122,6 +122,8 @@ class HostedWorker:
             current_run_id.set(run_id)
             self._register_redactor(event.tenant_id, runtime)
             await mark_running(self._pool, run_id, owner=self.owner, lease=self._lease)
+            if getattr(runtime, "llm_managed", False):
+                await self._store.mark_llm_managed(run_id)
             self._active[run_id] = asyncio.current_task()  # type: ignore[assignment]
 
         try:
@@ -177,6 +179,8 @@ class HostedWorker:
                 run_id=claimed.run_id,
             )
             self._register_redactor(claimed.tenant_id, runtime)
+            if runtime.llm_managed:
+                await self._store.mark_llm_managed(claimed.run_id)
             handle = await runtime.engine.resume(claimed.run_id, force=claimed.force)
             log_event(
                 _log, logging.INFO, "worker.resume_done",

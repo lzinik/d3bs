@@ -72,6 +72,25 @@ next run — runtimes are built per run, so there is no restart. In
 self-hosted ``d3bs web`` the same endpoints back onto the OS keyring
 with the historical restart-required semantics.
 
+## Managed inference (metering + platform fallback)
+
+When a tenant has neither `llm.api_key` nor `llm.base_url` stored and
+the worker environment sets `D3BS_PLATFORM_LLM_BASE_URL` (+ optional
+`D3BS_PLATFORM_LLM_API_KEY` / `D3BS_PLATFORM_LLM_MODEL`), runs are
+driven on the platform credential and flagged `llm_managed` — the
+future billing dimension. The platform key is **never** combined with
+a tenant-stored base_url (exfiltration guard), and it joins the event
+redactor automatically. `GET /api/usage?since&until` returns per-tenant
+token totals, the managed split, by-workflow and by-day rollups.
+
+Known limitations: the flag records credential source at runtime
+build, not tokens spent (an action-only managed run bills zero); the
+openai-compatible driver reports usage only on successful turns, so
+failed attempts are unmetered (follow-up); with no platform env set, a
+credless tenant falls through to the driver's process-env key chain
+unflagged — keep `OPENAI_API_KEY`/`D3BS_API_KEY` out of worker
+environments (operational check in the release walkthrough).
+
 ## Environment references in stored documents
 
 Hosted stored documents may not read the server process environment:

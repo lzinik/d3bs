@@ -198,3 +198,71 @@ async def test_poison_event_dead_letters(stack: dict[str, Any]) -> None:
         "SELECT status FROM queue_events WHERE event_id LIKE 'delivery-poison%'"
     )
     assert status == "dead"
+
+
+async def test_platform_fallback_flags_dispatched_run(
+    stack: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A credless-LLM tenant's webhook run under the platform env gets
+    llm_managed=true (credential-source-at-build semantics: an
+    action-only workflow still flags — it bills zero tokens)."""
+    monkeypatch.setenv("D3BS_PLATFORM_LLM_BASE_URL", "http://localhost:1/v1")
+    app = stack["app"]
+    auth = {"Authorization": f"Bearer {stack['token']}"}
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://t"
+    ) as client:
+        resp = await client.put(
+            "/api/workflows/pr_triage", headers=auth, json={"yaml": WF_YAML}
+        )
+        assert resp.status_code == 200
+        body = {"action": "opened", "pull_request": {"number": 7},
+                "repository": {"full_name": "acme/web"}}
+        raw, headers = _signed(body, "delivery-managed")
+        resp = await client.post(
+            f"/webhooks/github/{stack['webhook_token']}", content=raw, headers=headers
+        )
+        assert resp.status_code == 200
+
+    queue = PostgresWorkQueue(stack["pool"])
+    events = await queue.claim(owner="w-m", limit=1, lease=timedelta(seconds=60))
+    assert len(events) == 1
+
+    # mirror the worker's on_run_started stamping
+    async def on_run_started(run_id: str, runtime: Any) -> None:
+        if runtime.llm_managed:
+            await app.state.base_store.mark_llm_managed(run_id)
+
+    result = await dispatch_event(
+        events[0],
+        base_store=app.state.base_store,
+        cred_store=app.state.cred_store,
+        owner="w-m",
+        on_run_started=on_run_started,
+    )
+    assert result.status == "done"
+    run = await app.state.base_store.scoped("acme").get_run(result.run_id)
+    assert run is not None and run.llm_managed is True
+
+    # with a BYO base_url stored, a second run is unflagged
+    await app.state.cred_store.set(
+        "acme", "llm.base_url", "http://tenant:11434/v1", accessor="test"
+    )
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://t"
+    ) as client:
+        raw, headers = _signed(body, "delivery-byo")
+        resp = await client.post(
+            f"/webhooks/github/{stack['webhook_token']}", content=raw, headers=headers
+        )
+        assert resp.status_code == 200
+    events = await queue.claim(owner="w-m", limit=1, lease=timedelta(seconds=60))
+    result = await dispatch_event(
+        events[0],
+        base_store=app.state.base_store,
+        cred_store=app.state.cred_store,
+        owner="w-m",
+        on_run_started=on_run_started,
+    )
+    run = await app.state.base_store.scoped("acme").get_run(result.run_id)
+    assert run is not None and run.llm_managed is False
