@@ -203,10 +203,24 @@ contracts, scope-split escalation) is in
 
 ---
 
+## Export packs
+
+Any workflow can be exported to run inside **your own AI harness** —
+Claude Code or any MCP-capable client — with the `d3bs-runtime` sidecar
+performing the deterministic side effects on your machine:
+
+```bash
+d3bs workflow export ci_babysitter --out ./pack
+```
+
+See [`docs/export.md`](docs/export.md) for the pack anatomy, the
+fidelity ladder, and the verified harness matrix.
+
 ## Documentation
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — full system design, threat model, cache invariants.
 - [`docs/deployment.md`](docs/deployment.md) — running `d3bs daemon` in production: TLS, systemd, nginx, security checklist.
+- [`docs/export.md`](docs/export.md) — export packs: run workflows in your own AI harness.
 - [`docs/soak-methodology.md`](docs/soak-methodology.md) — five-tier methodology for measuring quality, cost, and latency on real work.
 - [`CHANGELOG.md`](CHANGELOG.md) — release notes.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — dev setup, tests, conventions.

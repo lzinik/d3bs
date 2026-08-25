@@ -8,6 +8,19 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Export v1** (platform Phase 3): `d3bs workflow export` compiles any
+  workflow into a harness-portable pack — runbook + agent cards (prompt
+  templates verbatim) + MCP configs + README — anchored by the new
+  **`d3bs-runtime` MCP sidecar** (`d3bs-runtime` console script /
+  `python -m d3bs.runtime`): deterministic action wrappers over the
+  existing registry, `validate_output` with the byte-exact recorder
+  bounce text, and the `.d3bs-run.json` checkpoint protocol with resume
+  and loud budget warnings. Packs contain no credentials (test-
+  enforced). Verified LIVE in two harnesses: Claude Code headless and a
+  generic MCP client driving qwen2.5:3b — both performed real GitHub
+  checks through the sidecar. `mcp>=2.1,<3` is now a core dependency.
+  See `docs/export.md`.
+
 - **Generic OpenAI-compatible LLM driver** (`core/drivers/`, platform
   Phase 2): any OpenAI-style endpoint — OpenAI, Ollama, DeepSeek,
   OpenRouter, Groq, Gemini-compat, corporate gateways — over plain
