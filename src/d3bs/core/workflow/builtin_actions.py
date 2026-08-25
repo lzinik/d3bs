@@ -312,6 +312,53 @@ async def escalate_post_needs_human(ctx: ActionContext, args: dict[str, Any]) ->
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+#  Context store (RAG v0) — hosted-only; backed by ctx.provider("retrieval")
+# ---------------------------------------------------------------------------
+
+_MAX_CONTEXT_BYTES = 262_144
+
+
+def _require_retrieval(ctx: ActionContext) -> Any:
+    if "retrieval" not in ctx.providers:
+        raise ActionError(
+            "context actions need the hosted context store (d3bs serve + "
+            "worker); not available in self-hosted web mode in v0"
+        )
+    return ctx.providers["retrieval"]
+
+
+async def context_add(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+    retrieval = _require_retrieval(ctx)
+    doc_id = args.get("doc_id")
+    title = args.get("title")
+    body = args.get("body")
+    if not doc_id or not isinstance(doc_id, str):
+        raise ActionError("context.add: doc_id is required")
+    if not title or not isinstance(title, str):
+        raise ActionError("context.add: title is required")
+    if not body or not isinstance(body, str):
+        raise ActionError("context.add: body is required")
+    if len(body.encode()) > _MAX_CONTEXT_BYTES:
+        raise ActionError(
+            f"context.add: body exceeds {_MAX_CONTEXT_BYTES} bytes"
+        )
+    created = await retrieval.add(doc_id, title, body)
+    return {"doc_id": doc_id, "created": bool(created)}
+
+
+async def context_search(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+    retrieval = _require_retrieval(ctx)
+    query = args.get("query")
+    if not query or not isinstance(query, str):
+        raise ActionError("context.search: query is required")
+    limit = args.get("limit", 5)
+    if not isinstance(limit, int) or not (1 <= limit <= 20):
+        raise ActionError("context.search: limit must be an integer 1..20")
+    results = await retrieval.search(query, limit=limit)
+    return {"results": results, "count": len(results)}
+
+
 def register_builtin_actions(registry: ActionRegistry) -> None:
     reg = registry.register
     reg("workspace.setup", workspace_setup, idempotent=True,
@@ -340,3 +387,7 @@ def register_builtin_actions(registry: ActionRegistry) -> None:
         description="post an MR/PR comment, provider-routed by host")
     reg("escalate.post_needs_human", escalate_post_needs_human, idempotent=True,
         description="best-effort needs-human comment (never fails the run)")
+    reg("context.add", context_add, idempotent=True,
+        description="upsert a context document (hosted context store)")
+    reg("context.search", context_search, idempotent=True,
+        description="full-text search the tenant's context store")

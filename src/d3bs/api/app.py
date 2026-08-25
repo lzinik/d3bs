@@ -22,7 +22,7 @@ from fastapi import Depends, FastAPI, Request
 from ..core.log import log_event
 from ..core.workflow.scheduler import WakeScheduler
 from ..workflow_runtime import WorkflowRuntime, build_runtime, resolve_config_lenient
-from . import connectors, runs, webhooks_tenant, workflows
+from . import connectors, context, runs, webhooks_tenant, workflows
 from .auth import Principal, load_or_create_token, require_token
 from .events import EventBus, install_handler, remove_handler
 
@@ -133,6 +133,9 @@ def create_app(
         from ..hosted.queue import PostgresWorkQueue
 
         app.state.queue = PostgresWorkQueue(pool)
+        from ..hosted.retrieval import PgContextStore
+
+        app.state.context_store = PgContextStore(pool)
         app.state.runtime = None  # no in-process engine: workers drive runs
         app.state.run_tasks = {}
         app.state.principal_cache = {}
@@ -240,6 +243,7 @@ def create_app(
     app.include_router(runs.router, prefix="/api")
     app.include_router(workflows.router, prefix="/api")
     app.include_router(connectors.router, prefix="/api")
+    app.include_router(context.router, prefix="/api")
     # Webhook ingress authenticates by tenant token + signature, not by
     # API key — mounted un-prefixed (providers POST /webhooks/...).
     app.include_router(webhooks_tenant.router)
