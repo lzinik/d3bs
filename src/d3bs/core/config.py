@@ -378,7 +378,7 @@ class LLMConfig(BaseModel):
         proxies). Leave ``None`` for direct Anthropic API access.
     """
 
-    provider: str = "anthropic"
+    provider: Literal["anthropic", "openai-compatible"] = "anthropic"
     model: str = "claude-sonnet-5"
     api_key: str | None = None
     base_url: str | None = None
@@ -578,13 +578,20 @@ def config_from_env(
     # backward-compat / convenience alias for the anthropic provider.
     llm_api_key = e.get("D3BS_API_KEY") or e.get("ANTHROPIC_API_KEY") or None
 
-    return DevflowConfig(
-        llm=LLMConfig(
-            provider=e.get("D3BS_LLM_PROVIDER", "anthropic"),
+    try:
+        llm = LLMConfig(
+            provider=e.get("D3BS_LLM_PROVIDER", "anthropic"),  # type: ignore[arg-type]
             model=llm_model,
             api_key=llm_api_key,
             base_url=e.get("D3BS_LLM_BASE_URL") or None,
-        ),
+        )
+    except ValidationError as exc:
+        raise ConfigError(
+            f"Invalid LLM configuration from environment: {exc}"
+        ) from exc
+
+    return DevflowConfig(
+        llm=llm,
         log_level=e.get("D3BS_LOG_LEVEL", "INFO"),  # type: ignore[arg-type]
         sandbox=SandboxConfig(
             image=e.get("D3BS_SANDBOX_IMAGE", "python:3.12-slim"),
@@ -624,9 +631,17 @@ def config_from_keyring() -> DevflowConfig:
         )
 
     # Inject the LLM key into env if stored and not already present.
-    # ANTHROPIC_API_KEY is the env var claude_agent_sdk looks for.
+    # ANTHROPIC_API_KEY is the env var claude_agent_sdk looks for — so this
+    # Anthropic-specific hack only applies when the anthropic provider is in
+    # play; a generic-driver setup reads config/env directly and must not
+    # have an unrelated keyring key planted into its environment.
     llm_key = load_llm_key()
-    if llm_key and not os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("D3BS_API_KEY"):
+    if (
+        llm_key
+        and os.environ.get("D3BS_LLM_PROVIDER", "anthropic") == "anthropic"
+        and not os.environ.get("ANTHROPIC_API_KEY")
+        and not os.environ.get("D3BS_API_KEY")
+    ):
         os.environ["ANTHROPIC_API_KEY"] = llm_key
 
     return DevflowConfig(providers=providers)

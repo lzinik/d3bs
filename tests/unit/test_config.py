@@ -132,3 +132,61 @@ def test_resolve_relative_path(tmp_path: Path) -> None:
     assert cfg.resolve("agents_dir") == tmp_path / "agents"
     # Absolute path → passed through unchanged.
     assert cfg.resolve("pipelines_dir") == Path("/abs/pipelines")
+
+
+# ---------------------------------------------------------------------------
+#  Phase 2: LLM provider becomes a validated, live field
+# ---------------------------------------------------------------------------
+
+
+def test_llm_provider_literal_accepts_known_values() -> None:
+    from d3bs.core.config import LLMConfig
+
+    assert LLMConfig(provider="anthropic").provider == "anthropic"
+    assert LLMConfig(provider="openai-compatible").provider == "openai-compatible"
+
+
+def test_llm_provider_rejects_unknown_value() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from d3bs.core.config import LLMConfig
+
+    with pytest.raises(ValidationError):
+        LLMConfig(provider="typo-provider")  # type: ignore[arg-type]
+
+
+def test_config_from_env_bad_provider_is_config_error() -> None:
+    import pytest
+
+    from d3bs.core.config import ConfigError, config_from_env
+
+    env = {
+        "JIRA_URL": "https://j.example.com",
+        "JIRA_TOKEN": "jt",
+        "GITLAB_URL": "https://gl.example.com",
+        "GITLAB_TOKEN": "glt",
+        "D3BS_LLM_PROVIDER": "typo-provider",
+    }
+    with pytest.raises(ConfigError, match="Invalid LLM configuration"):
+        config_from_env(env=env)
+
+
+def test_config_from_env_openai_compatible_round_trip() -> None:
+    from d3bs.core.config import config_from_env
+
+    env = {
+        "JIRA_URL": "https://j.example.com",
+        "JIRA_TOKEN": "jt",
+        "GITLAB_URL": "https://gl.example.com",
+        "GITLAB_TOKEN": "glt",
+        "D3BS_LLM_PROVIDER": "openai-compatible",
+        "D3BS_LLM_MODEL": "qwen2.5:3b",
+        "D3BS_LLM_BASE_URL": "http://localhost:11434/v1",
+        "D3BS_API_KEY": "dummy",
+    }
+    cfg = config_from_env(env=env)
+    assert cfg.llm.provider == "openai-compatible"
+    assert cfg.llm.model == "qwen2.5:3b"
+    assert cfg.llm.base_url == "http://localhost:11434/v1"
+    assert cfg.llm.api_key == "dummy"
