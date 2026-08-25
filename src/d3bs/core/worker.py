@@ -134,12 +134,10 @@ class WorkerPool:
 
             try:
                 await self._process_event(event)
-            except asyncio.CancelledError:
-                # Signal task_done so join() doesn't hang, then re-raise
-                if hasattr(self._queue, "task_done"):
-                    self._queue.task_done()
-                raise
             finally:
+                # Exactly once, on every exit path (including cancellation) —
+                # a second call raises ValueError from asyncio.Queue and
+                # under-counts join()-based drains.
                 if hasattr(self._queue, "task_done"):
                     self._queue.task_done()
 
