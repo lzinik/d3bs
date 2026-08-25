@@ -61,6 +61,43 @@ def test_ast_no_forbidden_imports_in_workflow_core() -> None:
     assert offenders == [], f"vendor-SDK imports leaked into the engine core: {offenders}"
 
 
+def test_no_module_level_sdk_import_in_entry_chain() -> None:
+    """The whole CLI/runtime chain must import without the claude extra.
+
+    Module-level scan only — these modules legitimately import the SDK
+    lazily inside functions (the driver layer), unlike core/workflow which
+    stays strict-anywhere.
+    """
+    import d3bs
+
+    root = Path(d3bs.__file__).parent
+    modules = [
+        root / "cli.py",
+        root / "workflow_runtime.py",
+        root / "orchestrator.py",
+        root / "agent_runner.py",
+        root / "core" / "worker.py",
+        root / "core" / "handler_registry.py",
+        root / "core" / "stage_runner.py",
+        root / "core" / "tool_server.py",
+        root / "core" / "toolcore.py",
+        root / "core" / "drivers" / "__init__.py",
+    ]
+    offenders: list[str] = []
+    for path in modules:
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in tree.body:  # TOP-LEVEL statements only
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module]
+            for name in names:
+                if name == "claude_agent_sdk" or name.startswith("claude_agent_sdk."):
+                    offenders.append(f"{path.name}:{node.lineno}")
+    assert offenders == [], f"module-level SDK imports crept back: {offenders}"
+
+
 def test_subprocess_import_leaves_sdk_out_of_sys_modules() -> None:
     code = (
         "import sys; "
@@ -68,6 +105,10 @@ def test_subprocess_import_leaves_sdk_out_of_sys_modules() -> None:
         "import d3bs.core.workflow.engine; "
         "import d3bs.core.workflow.builtin_actions; "
         "import d3bs.workflows; "
+        "import d3bs.cli; "
+        "import d3bs.workflow_runtime; "
+        "import d3bs.orchestrator; "
+        "import d3bs.daemon; "
         "bad = [m for m in sys.modules if m.startswith('claude_agent_sdk')]; "
         "sys.exit(1 if bad else 0)"
     )

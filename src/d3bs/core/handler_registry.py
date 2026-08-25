@@ -17,9 +17,10 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from claude_agent_sdk import HookMatcher
+if TYPE_CHECKING:  # annotation-only; runtime import is lazy in build_hooks
+    from claude_agent_sdk import HookMatcher
 
 from .agent_loader import AgentSpec
 from .config import ConfigError
@@ -154,9 +155,14 @@ def build_hooks(
     ctx: RuntimeContext,
 ) -> dict[str, list[HookMatcher]]:
     """Translate an `AgentSpec.hooks` (names) to SDK `HookMatcher` (callables)."""
-    result: dict[str, list[HookMatcher]] = {}
+    # Lazy: only the Claude-SDK driver calls this; the generic driver
+    # reimplements the guard/scrub semantics natively.
+    from .drivers._sdk import require_claude_sdk
+
+    HookMatcher = require_claude_sdk().HookMatcher
+    result: dict[str, list[Any]] = {}
     for event, refs in spec.hooks.items():
-        matchers: list[HookMatcher] = []
+        matchers: list[Any] = []
         for ref in refs:
             factory = HANDLER_REGISTRY.get(ref.handler)
             if factory is None:

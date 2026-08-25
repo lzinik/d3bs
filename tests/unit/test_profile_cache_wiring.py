@@ -26,6 +26,12 @@ from __future__ import annotations
 
 import pytest
 
+pytest.importorskip("claude_agent_sdk", reason="requires the d3bs[claude] extra")
+
+pytestmark = pytest.mark.requires_claude_sdk
+
+import pytest
+
 from d3bs.core.agent_loader import load_agent
 from d3bs.core.cache.profile_cache import ProjectProfile, TopLevelLayout
 from d3bs.core.pipeline import load_pipeline

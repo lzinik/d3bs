@@ -13,7 +13,7 @@
 
 ```bash
 # 1. Install (private repo — needs SSH access to lzinik/d3bs)
-pipx install "git+ssh://git@github.com/lzinik/d3bs"
+pipx install "d3bs[claude] @ git+ssh://git@github.com/lzinik/d3bs"
 
 # 2. One-shot bootstrap: prereq checks + auth + sandbox image build + smoke test
 d3bs init
@@ -220,7 +220,7 @@ git clone git@github.com:lzinik/d3bs.git
 cd d3bs
 python3.12 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev,claude]"
 
 # Lint + tests
 ruff check src tests

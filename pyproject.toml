@@ -4,7 +4,6 @@ version = "0.1.0"
 description = "Multi-agent developer workflow automation (ticket → MR, YAML-configured agents)"
 requires-python = ">=3.12"
 dependencies = [
-    "claude-agent-sdk>=0.2.0",
     "httpx>=0.27",
     "fastapi>=0.115",
     "uvicorn>=0.30",
@@ -16,6 +15,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# The Claude-Agent-SDK driver. The generic OpenAI-compatible driver works
+# without it (D3BS_LLM_PROVIDER=openai-compatible).
+claude = ["claude-agent-sdk>=0.2.0"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
@@ -44,6 +46,8 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 markers = [
     "slow: tests that take >10s (e.g. E2E against real services)",
+    "requires_claude_sdk: needs the optional claude-agent-sdk extra (d3bs[claude])",
+    "requires_ollama: needs a local Ollama server at localhost:11434",
 ]
 
 [tool.ruff]
@@ -64,7 +68,9 @@ ignore = ["B008"]
 "src/d3bs/core/sandbox/docker.py" = ["E501"]
 "src/d3bs/core/tools/__init__.py" = ["E501"]
 # Test files: long fixture strings are normal.
-"tests/**/*.py" = ["E501", "B017"]
+# E402: the requires_claude_sdk guard pattern (pytest.importorskip before
+# the poisoning d3bs import) necessarily places imports mid-file.
+"tests/**/*.py" = ["E501", "B017", "E402"]
 
 [tool.mypy]
 python_version = "3.12"
