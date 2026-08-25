@@ -29,7 +29,8 @@ from .core.sandbox import Sandbox
 from .core.workflow.actions import ActionRegistry
 from .core.workflow.builtin_actions import register_builtin_actions
 from .core.workflow.engine import Clock, WorkflowEngine
-from .core.workflow.store import WorkflowStore, default_db_path
+from .core.workflow.store import SqliteWorkflowStore, default_db_path
+from .core.workflow.store_protocol import WorkflowStore
 
 
 def resolve_config_lenient(*, config_path: Path | None = None) -> DevflowConfig:
@@ -170,7 +171,7 @@ def build_runtime(
     clock: Clock | None = None,
 ) -> WorkflowRuntime:
     """Assemble a ready WorkflowEngine. Every piece is injectable."""
-    store = WorkflowStore(db_path if db_path is not None else default_db_path())
+    store = SqliteWorkflowStore(db_path if db_path is not None else default_db_path())
     if registry is None:
         registry = ActionRegistry()
         register_builtin_actions(registry)

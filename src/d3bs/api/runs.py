@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from ..core.workflow.store import RunRow, RunStatus, WorkflowStore
+from ..core.workflow.store_protocol import RunRow, RunStatus, WorkflowStore
 from .auth import require_token
 from .events import EventBus, spawn_run_task
 from .models import Execution, ResumeRequest, RunDetail, RunSummary

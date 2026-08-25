@@ -28,18 +28,39 @@ import json
 import logging
 import os
 import sqlite3
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 _log = logging.getLogger(__name__)
 
-RunStatus = Literal["running", "parked", "done", "failed", "escalated"]
-ExecStatus = Literal["started", "ok", "failed", "skipped", "escalated"]
-# agent = LLM-backed (counts toward max_llm_calls); runner = non-LLM
-# StageRunner ("builtin:*"); action / timer as in the schema.
-NodeKind = Literal["agent", "runner", "action", "timer"]
+# Row types + status Literals live in store_protocol (shared with the
+# Postgres backend); re-exported here for compatibility.
+from .store_protocol import (  # noqa: E402
+    DEFAULT_TENANT,
+    ExecRow,
+    ExecStatus,
+    JournalRow,
+    NodeKind,
+    RunRow,
+    RunStatus,
+    WorkflowRow,
+    parse_dt,
+)
+
+__all__ = [
+    "DEFAULT_TENANT",
+    "ExecRow",
+    "ExecStatus",
+    "JournalRow",
+    "NodeKind",
+    "RunRow",
+    "RunStatus",
+    "SqliteWorkflowStore",
+    "WorkflowRow",
+    "WorkflowStore",
+    "default_db_path",
+]
 
 _SCHEMA_VERSION = 2
 
@@ -130,59 +151,7 @@ def _now() -> str:
 
 
 def _dt(text: str | None) -> datetime | None:
-    return datetime.fromisoformat(text) if text else None
-
-
-@dataclass
-class RunRow:
-    run_id: str
-    workflow_name: str
-    doc_json: str
-    trigger: dict[str, Any]
-    status: RunStatus
-    status_reason: str | None
-    edge_fires: dict[str, int]
-    wake_at: datetime | None
-    created_at: datetime
-    updated_at: datetime
-
-
-@dataclass
-class ExecRow:
-    run_id: str
-    seq: int
-    node_id: str
-    node_kind: NodeKind
-    attempt: int
-    status: ExecStatus
-    wake_at: datetime | None
-    started_at: datetime
-    finished_at: datetime | None
-    outputs: dict[str, Any] = field(default_factory=dict)
-    error: str | None = None
-    token_usage: dict[str, Any] | None = None
-
-
-@dataclass
-class WorkflowRow:
-    """A stored (user-authored) workflow document. ``yaml`` is the
-    source of truth; ``layout`` is the visual editor's position sidecar."""
-
-    name: str
-    yaml: str
-    layout: dict[str, Any] | None
-    created_at: datetime
-    updated_at: datetime
-
-
-@dataclass
-class JournalRow:
-    run_id: str
-    idem_key: str
-    exec_seq: int
-    action: str
-    status: Literal["pending", "done", "failed"]
-    result: dict[str, Any] | None
+    return parse_dt(text)
 
 
 def _run_from_row(row: sqlite3.Row) -> RunRow:
@@ -232,14 +201,22 @@ def _workflow_from_row(row: sqlite3.Row) -> WorkflowRow:
     )
 
 
-class WorkflowStore:
-    """SQLite-backed run/checkpoint store. All methods are async."""
+class SqliteWorkflowStore:
+    """SQLite-backed run/checkpoint store. All methods are async.
+
+    Single-tenant by design: every row belongs to tenant ``"default"``
+    and ``scoped()`` returns ``self`` — the self-hosted `d3bs web`
+    contract is untouched by hosted-mode tenancy.
+    """
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self._db_path = str(db_path)
         self._conn: sqlite3.Connection | None = None
         self._lock = asyncio.Lock()
         self._initialized = False
+
+    def scoped(self, tenant_id: str) -> SqliteWorkflowStore:
+        return self
 
     # ------------------------------------------------------------------
     #  Lifecycle
@@ -752,3 +729,8 @@ class WorkflowStore:
             return cur.rowcount > 0
 
         return await self._run_locked(_do)
+
+
+# Compatibility alias: existing imports keep working; new code
+# annotates with the Protocol from store_protocol instead.
+WorkflowStore = SqliteWorkflowStore
