@@ -1,0 +1,41 @@
+workflow: pr_triage_hook
+description: >-
+  Triage a pull request the moment it opens. Triggered by a GitHub
+  webhook (requires a stored webhook.github.secret in hosted mode);
+  posts an acknowledgement comment. A starting point for richer
+  auto-triage.
+trigger:
+  type: webhook
+  provider: github
+  events: ["pull_request.opened"]
+  map:
+    repo_path: $payload.repository.full_name
+    mr_id: $payload.pull_request.number
+  inputs:
+    repo_path: "!required"
+    mr_id: "!required"
+nodes:
+  - id: check
+    type: action
+    action: repo.check_mr
+    with:
+      repo_host: github.com
+      repo_path: $trigger.repo_path
+      mr_id: $trigger.mr_id
+  - id: ack
+    type: action
+    action: repo.post_mr_comment
+    with:
+      repo_host: github.com
+      repo_path: $trigger.repo_path
+      mr_id: $trigger.mr_id
+      body: "d3bs is watching this PR."
+edges:
+  - from: check
+    to: ack
+  - from: ack
+    to: done
+limits:
+  max_node_executions: 20
+  max_duration: 1h
+  max_llm_calls: 2

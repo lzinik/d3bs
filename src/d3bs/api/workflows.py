@@ -32,7 +32,8 @@ from ..core.workflow.schema import (
     load_workflow,
     load_workflow_doc,
 )
-from ..export import export_pack
+from ..export import DEFAULT_FORMATS, export_pack
+from ..export import SUPPORTED_FORMATS as EXPORT_FORMATS
 from ..workflows import BUILTIN_WORKFLOWS
 from .auth import require_token
 from .events import spawn_run_task
@@ -49,8 +50,6 @@ MAX_YAML_BYTES = 1_000_000
 #: the server process environment (that would let any tenant exfiltrate
 #: e.g. the master key).
 SECRET_REF = re.compile(r"\$\{secret:([A-Za-z0-9_.\-]+)\}")
-
-EXPORT_FORMATS = {"claude", "generic"}
 
 
 class PutWorkflowRequest(BaseModel):
@@ -209,6 +208,13 @@ async def list_workflows(request: Request) -> dict[str, list[dict[str, Any]]]:
     ]
     items.sort(key=lambda i: str(i["name"]))
     return {"workflows": items}
+
+
+@router.get("/templates")
+async def list_templates() -> dict[str, list[dict[str, str]]]:
+    from ..workflows import list_templates as _list
+
+    return {"templates": _list()}
 
 
 @router.get("/workflows/{name}")
@@ -407,7 +413,7 @@ async def trigger_workflow(
 async def export_workflow(
     request: Request, name: str, formats: str | None = None
 ) -> Response:
-    wanted = set(formats.split(",")) if formats else set(EXPORT_FORMATS)
+    wanted = set(formats.split(",")) if formats else set(DEFAULT_FORMATS)
     if not wanted <= EXPORT_FORMATS:
         raise HTTPException(
             status_code=422,

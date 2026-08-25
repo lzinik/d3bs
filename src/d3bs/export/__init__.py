@@ -9,4 +9,7 @@ free of claude_agent_sdk (vendor-neutral by construction).
 
 from .pack import export_pack
 
-__all__ = ["export_pack"]
+SUPPORTED_FORMATS = {"claude", "generic", "codex", "gemini"}
+DEFAULT_FORMATS = {"claude", "generic"}
+
+__all__ = ["DEFAULT_FORMATS", "SUPPORTED_FORMATS", "export_pack"]

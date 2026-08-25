@@ -65,6 +65,24 @@ def build_readme(doc: WorkflowDoc, *, formats: set[str]) -> str:
             "```",
             "",
         ]
+    if "codex" in formats:
+        parts += [
+            "### Codex CLI",
+            "",
+            "Append `mcp.codex.toml` to `~/.codex/config.toml`, then run "
+            "Codex in this directory and point it at `AGENTS.md` with your "
+            "run inputs.",
+            "",
+        ]
+    if "gemini" in formats:
+        parts += [
+            "### Gemini CLI",
+            "",
+            "This directory is a Gemini CLI extension (`gemini-extension."
+            "json`). Run the Gemini CLI here; it loads `GEMINI.md` and the "
+            "`d3bs-runtime` server automatically.",
+            "",
+        ]
     if "generic" in formats:
         parts += [
             "### Any other MCP-capable harness",

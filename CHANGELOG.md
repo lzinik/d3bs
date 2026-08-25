@@ -8,6 +8,18 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Codex + Gemini export renderers, template gallery backend** (Later
+  bucket): `d3bs workflow export --format` takes a comma list of
+  `claude,generic,codex,gemini` (`codex` → `AGENTS.md` + `mcp.codex.toml`,
+  `gemini` → `GEMINI.md` + `gemini-extension.json`; single self-contained
+  operating docs composed from the same runbook/agent-card renderers via
+  a fence-aware heading shift; `both` kept as a legacy alias). Four
+  curated workflow templates ship as YAML resources with `GET
+  /api/templates`; every template is validation-enforced (registered
+  actions + builtin agents, no `${VAR}`). Also fixed a pre-existing
+  wheel-build conflict (redundant force-includes double-adding package
+  data).
+
 - **Per-tenant context store (RAG v0)** (Later bucket): a Postgres
   full-text (`tsvector`/`websearch_to_tsquery`, no extension) context
   store — `context.add`/`context.search` workflow actions enrich agent

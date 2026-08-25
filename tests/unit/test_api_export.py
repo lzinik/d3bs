@@ -43,6 +43,15 @@ async def test_export_builtin_zip(tmp_path: Path) -> None:
             "/api/workflows/ci_babysitter/export?formats=bogus", headers=AUTH
         )
         assert resp.status_code == 422
+        assert "codex" in resp.json()["detail"]  # 422 lists the grown set
+
+        # codex+gemini produce their files
+        resp = await client.get(
+            "/api/workflows/ci_babysitter/export?formats=codex,gemini", headers=AUTH
+        )
+        names = _names(resp.content)
+        assert "AGENTS.md" in names and "gemini-extension.json" in names
+        assert ".mcp.json" not in names
 
         resp = await client.get("/api/workflows/ghost/export", headers=AUTH)
         assert resp.status_code == 404

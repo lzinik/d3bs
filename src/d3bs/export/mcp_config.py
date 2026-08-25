@@ -21,6 +21,35 @@ def build_claude_mcp_config() -> str:
     return json.dumps({"mcpServers": {"d3bs": dict(_SERVER_ENTRY)}}, indent=1) + "\n"
 
 
+def build_codex_mcp_toml() -> str:
+    """Codex reads ``~/.codex/config.toml``; ship the server entry as a
+    TOML snippet to append. ``env`` is intentionally omitted — the
+    sidecar inherits the harness environment, and packs carry no
+    credentials."""
+    args = ", ".join(f'"{a}"' for a in _SERVER_ENTRY["args"])
+    return (
+        "# Append to ~/.codex/config.toml — d3bs-runtime MCP sidecar.\n"
+        "# No env block by design: the pack contains no credentials.\n"
+        "[mcp_servers.d3bs]\n"
+        f'command = "{_SERVER_ENTRY["command"]}"\n'
+        f"args = [{args}]\n"
+    )
+
+
+def build_gemini_extension() -> str:
+    return (
+        json.dumps(
+            {
+                "name": "d3bs",
+                "version": "1.0.0",
+                "mcpServers": {"d3bs": dict(_SERVER_ENTRY)},
+            },
+            indent=1,
+        )
+        + "\n"
+    )
+
+
 def build_generic_mcp_config() -> str:
     return (
         json.dumps(
