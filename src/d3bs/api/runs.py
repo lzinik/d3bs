@@ -149,7 +149,9 @@ async def stream_events(request: Request, run_id: str) -> StreamingResponse:
         gen(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            # no-transform: proxies (incl. the Next dev server) must not
+            # gzip the stream — compression buffers small SSE frames.
+            "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
         },
     )
