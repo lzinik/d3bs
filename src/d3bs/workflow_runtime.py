@@ -86,20 +86,20 @@ def build_providers(config: DevflowConfig) -> dict[str, Any]:
 
 
 def build_stage_runner(config: DevflowConfig) -> StageRunner:
-    """The Claude-SDK driver + the non-LLM builtin runners, dispatched
-    exactly as the legacy orchestrator wires them."""
-    from .core.stage_runner import DefaultStageRunner
+    """The provider-selected LLM driver + the non-LLM builtin runners,
+    dispatched exactly as the legacy orchestrator wires them.
+
+    ``config.llm.provider`` picks the driver: ``anthropic`` (the Claude
+    SDK, requires the `d3bs[claude]` extra) or ``openai-compatible``
+    (the generic driver — any OpenAI-style endpoint, incl. Ollama)."""
+    from .core.drivers import build_driver
 
     known_secrets = [
         secret
         for p in config.providers.values()
         if (secret := (p.auth.token or p.auth.password))
     ]
-    llm_runner = DefaultStageRunner(
-        default_model=config.default_model,
-        known_secrets=known_secrets,
-        preferred_test_command="",
-    )
+    llm_runner = build_driver(config, known_secrets=known_secrets)
     return make_runner_dispatcher(
         llm_runner,
         non_llm_runners={
