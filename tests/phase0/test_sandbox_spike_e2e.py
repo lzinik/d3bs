@@ -35,10 +35,13 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.skipif(
+pytest.importorskip("claude_agent_sdk", reason="requires the d3bs[claude] extra")
+
+pytestmark = [pytest.mark.requires_claude_sdk, pytest.mark.skipif(
     os.environ.get("D3BS_E2E") != "1",
     reason="E2E spike is opt-in via D3BS_E2E=1 (consumes Claude tokens)",
-)
+)]
+
 
 # Imports only attempted when the test will actually run.
 from claude_agent_sdk import (  # noqa: E402

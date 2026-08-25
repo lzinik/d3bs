@@ -9,6 +9,12 @@ Covers:
 
 from __future__ import annotations
 
+import pytest
+
+pytest.importorskip("claude_agent_sdk", reason="requires the d3bs[claude] extra")
+
+pytestmark = pytest.mark.requires_claude_sdk
+
 import json
 
 from d3bs.core.agent_loader import AgentSpec, HookRef, _render_prompt, _truncate_diff

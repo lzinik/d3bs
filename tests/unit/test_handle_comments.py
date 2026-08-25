@@ -16,6 +16,12 @@ Covers:
 
 from __future__ import annotations
 
+import pytest
+
+pytest.importorskip("claude_agent_sdk", reason="requires the d3bs[claude] extra")
+
+pytestmark = pytest.mark.requires_claude_sdk
+
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
