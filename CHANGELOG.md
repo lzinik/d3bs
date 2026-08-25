@@ -8,6 +8,18 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Webhook triggers + work queue** (platform Phase 5, PR4): TriggerSpec
+  gains the webhook binding (provider, event filter, `$payload.<path>`
+  input mapping — every required input statically covered); per-tenant
+  ingress `POST /webhooks/{provider}/{tenant_token}` resolves the
+  tenant BEFORE verifying (fail-secure: no stored secret → 401 with no
+  HMAC computed) and enqueues one event per bound workflow;
+  `PostgresWorkQueue` behind the new vendor-clean `WorkQueue` Protocol
+  (SKIP LOCKED claims, visibility redelivery, dead-lettering,
+  per-tenant idempotency at the queue); `dispatch_event` fuses claimed
+  events into engine-driven runs through per-run tenant runtimes.
+  Workflow CRUD maintains the `webhook_bindings` projection and shows
+  each bound doc's webhook URL.
 - **Multi-tenant API + credentials** (platform Phase 5, PR3):
   `create_app(mode="serve")` — tenant API keys (`d3bs_<key_id>_<secret>`,
   hashed + constant-time, revocation/suspension fail closed) resolving
