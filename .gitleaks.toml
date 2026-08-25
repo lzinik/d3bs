@@ -16,4 +16,8 @@ useDefault = true
 description = "Synthetic secrets used as fixtures by the secret-scrubber tests"
 paths = [
   '''tests/unit/test_round3_high\.py''',
+  # A synthetic glpat\x2dshaped scrub fixture existed in this file in branch
+  # history (feat/driver-neutrality); the current fixture is deliberately
+  # pattern-neutral, but commit scans still see the old blob.
+  '''tests/unit/test_openai_compat_driver\.py''',
 ]
