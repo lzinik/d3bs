@@ -143,9 +143,16 @@ def create_app(
         app.state.redactor = SecretRedactor([])
         bus = EventBus()
         app.state.bus = bus
+        from ..hosted.notify import NotifyRelay
+
+        relay = NotifyRelay(db_url, bus)
+        app.state.relay = relay
+        relay_task = asyncio.create_task(relay.run())
         try:
             yield
         finally:
+            relay_task.cancel()
+            await asyncio.gather(relay_task, return_exceptions=True)
             await base_store.close()
 
     app = FastAPI(title="d3bs", version=_version(), lifespan=lifespan)
@@ -166,6 +173,14 @@ def create_app(
 
     @app.get("/api/health")
     async def health(request: Request) -> dict[str, str]:
+        if request.app.state.mode == "serve":
+            relay = getattr(request.app.state, "relay", None)
+            return {
+                "status": "ok",
+                "version": _version(),
+                "mode": "serve",
+                "relay": "connected" if relay is not None and relay.connected else "connecting",
+            }
         task: asyncio.Task[None] | None = getattr(
             request.app.state, "scheduler_task", None
         )

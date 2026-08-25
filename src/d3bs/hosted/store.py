@@ -311,6 +311,17 @@ class PostgresWorkflowStore:
             force,
         )
 
+    async def run_is_leased(self, run_id: str) -> bool:
+        """A live worker holds this run (serve-mode liveness/409 guard)."""
+        pool = await self._pool()
+        return bool(
+            await pool.fetchval(
+                "SELECT owner_id IS NOT NULL AND lease_expires_at > now()"
+                " FROM workflow_runs WHERE run_id = $1",
+                run_id,
+            )
+        )
+
     # -- node executions ----------------------------------------------
 
     async def begin_execution(

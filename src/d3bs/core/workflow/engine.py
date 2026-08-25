@@ -232,9 +232,18 @@ class WorkflowEngine:
         for row in frontier:
             scheduled_any |= await self._resume_frontier_row(rs, row, force=force)
         if not scheduled_any and rs.open_timers == 0 and rs.terminal is None:
-            # Crash window: a node completed but its successors were never
-            # scheduled. Replay unfired edges with a seq guard.
-            await self._replay_unfired_edges(rs)
+            counts = await self._store.counts(run_id)
+            if counts["node_executions"] == 0:
+                # Crash window zero: the driver died between creating the
+                # run and starting its first node (seen via the hosted
+                # reaper; `d3bs web` can hit it too). Begin from the top —
+                # nothing has happened, so this is exactly `execute`.
+                assert rs.doc.start is not None
+                self._schedule(rs, rs.doc.start)
+            else:
+                # Crash window: a node completed but its successors were
+                # never scheduled. Replay unfired edges with a seq guard.
+                await self._replay_unfired_edges(rs)
         return await self._drive(rs)
 
     # ------------------------------------------------------------------

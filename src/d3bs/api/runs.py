@@ -36,8 +36,21 @@ _store = store_for
 
 
 def _is_live(request: Request, run_id: str) -> bool:
+    if request.app.state.mode == "serve":
+        # populated per request by the async variant below
+        return bool(getattr(request.state, "_lease_live", {}).get(run_id, False))
     task = request.app.state.run_tasks.get(run_id)
     return task is not None and not task.done()
+
+
+async def _load_liveness(request: Request, run_ids: list[str]) -> None:
+    """Serve mode: liveness = an unexpired worker lease on the row."""
+    if request.app.state.mode != "serve" or not run_ids:
+        return
+    live: dict[str, bool] = {}
+    for run_id in run_ids:
+        live[run_id] = await request.app.state.base_store.run_is_leased(run_id)
+    request.state._lease_live = live
 
 
 async def _get_run_or_404(request: Request, run_id: str) -> RunRow:
@@ -58,6 +71,7 @@ async def list_runs(
     rows = await _store(request).list_runs(
         limit=limit, offset=offset, status=status, workflow=workflow
     )
+    await _load_liveness(request, [r.run_id for r in rows if r.status == "running"])
     return {
         "runs": [
             RunSummary.from_row(r, live=_is_live(request, r.run_id)) for r in rows
@@ -68,6 +82,8 @@ async def list_runs(
 @router.get("/runs/{run_id}")
 async def get_run(request: Request, run_id: str) -> RunDetail:
     run = await _get_run_or_404(request, run_id)
+    if run.status == "running":
+        await _load_liveness(request, [run_id])
     counts = await _store(request).counts(run_id)
     return RunDetail.from_row_detail(
         run, live=_is_live(request, run_id), counts=counts
@@ -106,8 +122,10 @@ async def resume_run(
         )
     force = body.force if body is not None else False
     if request.app.state.mode == "serve":
-        # Record resume intent on the row; a worker claims it. (Lease-
-        # based liveness/409 arrives with the worker in PR5.)
+        if await request.app.state.base_store.run_is_leased(run_id):
+            raise HTTPException(
+                status_code=409, detail="a worker is driving this run"
+            )
         await request.app.state.base_store.request_resume(run_id, force=force)
         return {"run_id": run_id, "status": "resume_requested"}
     if _is_live(request, run_id):
