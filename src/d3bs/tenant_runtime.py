@@ -207,6 +207,16 @@ async def build_tenant_runtime(
     else:
         providers = build_providers(config)
 
+    # Hosted context store: inject a per-tenant retrieval provider when
+    # the base store is Postgres (duck-typed via _pool). The router
+    # ignores non-repo providers, so this needs no engine change; the
+    # context.* actions reach it via ctx.provider("retrieval").
+    if hasattr(base_store, "_pool"):
+        from .hosted.retrieval import PgContextStore, TenantRetrieval
+
+        pool = await base_store._pool()
+        providers["retrieval"] = TenantRetrieval(PgContextStore(pool), tenant_id)
+
     if registry is None:
         registry = _Registry()
         register_builtin_actions(registry)

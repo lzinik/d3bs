@@ -88,6 +88,8 @@ REPO_ARGS = {"repo_host": "gitlab.example.com", "repo_path": "team/foo/app"}
 
 def test_all_builtins_registered(registry: ActionRegistry) -> None:
     assert registry.names() == [
+        "context.add",
+        "context.search",
         "escalate.post_needs_human",
         "git.commit_all",
         "git.create_branch",
@@ -281,3 +283,42 @@ async def test_repo_ref_parsing_errors(registry: ActionRegistry) -> None:
         await registry.execute(
             "repo.check_mr", ctx, {"repo_host": "gitlab.example.com", "repo_path": "solo", "mr_id": "1"}
         )
+
+
+async def test_context_actions_require_retrieval_provider(registry: ActionRegistry) -> None:
+    """Web mode has no retrieval provider — a tailored ActionError, not
+    a KeyError."""
+    ctx = _ctx({})
+    for action, args in (
+        ("context.add", {"doc_id": "d", "title": "t", "body": "b"}),
+        ("context.search", {"query": "hi"}),
+    ):
+        with pytest.raises(ActionError, match="hosted context store"):
+            await registry.get(action).fn(ctx, args)
+
+
+async def test_context_add_validation_and_search() -> None:
+    from unittest.mock import AsyncMock
+
+    from d3bs.core.workflow.builtin_actions import context_add, context_search
+
+    fake = AsyncMock()
+    fake.add = AsyncMock(return_value=True)
+    fake.search = AsyncMock(return_value=[{"doc_id": "d", "title": "t",
+                                           "snippet": "…", "rank": 0.5}])
+    ctx = _ctx({"retrieval": fake})
+    with pytest.raises(ActionError, match="doc_id is required"):
+        await context_add(ctx, {"title": "t", "body": "b"})
+    with pytest.raises(ActionError, match="body is required"):
+        await context_add(ctx, {"doc_id": "d", "title": "t"})
+    with pytest.raises(ActionError, match="exceeds"):
+        await context_add(ctx, {"doc_id": "d", "title": "t", "body": "x" * 300_000})
+    assert await context_add(ctx, {"doc_id": "d", "title": "t", "body": "b"}) == {
+        "doc_id": "d", "created": True
+    }
+    with pytest.raises(ActionError, match="query is required"):
+        await context_search(ctx, {})
+    with pytest.raises(ActionError, match="limit must be"):
+        await context_search(ctx, {"query": "x", "limit": 99})
+    out = await context_search(ctx, {"query": "hello"})
+    assert out["count"] == 1 and out["results"][0]["doc_id"] == "d"

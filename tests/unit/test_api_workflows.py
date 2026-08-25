@@ -242,3 +242,18 @@ limits:
         assert frames[-1][1]["status"] == "done"
         events = [d["event"] for e, d in frames if e == "log"]
         assert "node.complete" in events and "workflow.complete" in events
+
+
+async def test_context_endpoints_501_in_web_mode(tmp_path: Path) -> None:
+    """The context store is hosted-only; web mode answers 501 (route
+    exists, backend absent) rather than 404."""
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        assert (await client.get("/api/context", headers=AUTH)).status_code == 501
+        assert (
+            await client.put("/api/context/d", headers=AUTH,
+                             json={"title": "t", "body": "b"})
+        ).status_code == 501
+        assert (
+            await client.get("/api/context/search?q=x", headers=AUTH)
+        ).status_code == 501

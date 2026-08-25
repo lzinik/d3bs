@@ -145,6 +145,21 @@ ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS llm_managed BOOLEAN NOT NULL 
 CREATE INDEX IF NOT EXISTS idx_exec_tenant_started
     ON node_executions (tenant_id, started_at);
 
+-- Per-tenant context store (RAG v0 — Postgres full-text; no extension
+-- required. Embeddings/pgvector are a documented follow-up).
+CREATE TABLE IF NOT EXISTS context_documents (
+    tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
+    doc_id     TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    body       TEXT NOT NULL,
+    tsv        tsvector GENERATED ALWAYS AS
+                   (to_tsvector('english', title || ' ' || body)) STORED,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, doc_id)
+);
+CREATE INDEX IF NOT EXISTS idx_context_tsv ON context_documents USING GIN (tsv);
+
 CREATE TABLE IF NOT EXISTS webhook_bindings (
     tenant_id     TEXT NOT NULL REFERENCES tenants(tenant_id),
     provider      TEXT NOT NULL,

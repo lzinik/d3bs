@@ -8,6 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Per-tenant context store (RAG v0)** (Later bucket): a Postgres
+  full-text (`tsvector`/`websearch_to_tsquery`, no extension) context
+  store — `context.add`/`context.search` workflow actions enrich agent
+  inputs, plus `/api/context` CRUD + search. Hosted serve mode only
+  (web answers 501); embeddings/pgvector are a documented follow-up.
+
 - **Managed inference: metering + platform fallback** (Later bucket):
   per-tenant token-usage aggregation (`GET /api/usage` — totals,
   managed split, by-workflow, by-day; jsonb-guarded casts) over the
