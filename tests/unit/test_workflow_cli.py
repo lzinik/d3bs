@@ -221,3 +221,37 @@ def test_export_format_claude_only(tmp_path: Path) -> None:
         app, ["workflow", "export", "ci_babysitter", "--out", str(tmp_path / "y"), "--format", "nope"]
     )
     assert bad.exit_code == 2
+
+
+def test_export_comma_formats(tmp_path: Path) -> None:
+    out = tmp_path / "multi"
+    result = runner.invoke(
+        app,
+        ["workflow", "export", "ci_babysitter", "--out", str(out),
+         "--format", "claude,codex,gemini"],
+    )
+    assert result.exit_code == 0
+    assert (out / "AGENTS.md").exists()
+    assert (out / "gemini-extension.json").exists()
+    assert not (out / "mcp.generic.json").exists()  # generic not requested
+
+
+def test_export_both_alias(tmp_path: Path) -> None:
+    out = tmp_path / "both"
+    result = runner.invoke(
+        app, ["workflow", "export", "ci_babysitter", "--out", str(out), "--format", "both"]
+    )
+    assert result.exit_code == 0
+    names = {p.name for p in out.iterdir()}
+    assert ".mcp.json" in names and "mcp.generic.json" in names
+    assert "AGENTS.md" not in names  # 'both' = default pair only
+
+
+def test_export_bogus_format_exits_2(tmp_path: Path) -> None:
+    result = runner.invoke(
+        app,
+        ["workflow", "export", "ci_babysitter", "--out", str(tmp_path / "x"),
+         "--format", "claude,jenkins"],
+    )
+    assert result.exit_code == 2
+    assert "jenkins" in result.output or "must be from" in result.output

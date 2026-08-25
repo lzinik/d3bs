@@ -1,0 +1,67 @@
+workflow: ci_watch_diagnose
+description: >-
+  Babysit a merge request's CI: poll on a timer, and when the pipeline
+  goes red, wake the ci_failure_analyst agent once to diagnose and post
+  the diagnosis as a comment. The ownable-YAML form of the builtin
+  ci_babysitter.
+trigger:
+  type: manual
+  inputs:
+    repo_host: "!required"
+    repo_path: "!required"
+    mr_id: "!required"
+nodes:
+  - id: check
+    type: action
+    action: repo.check_mr
+    edge_mode: first
+    with:
+      repo_host: $trigger.repo_host
+      repo_path: $trigger.repo_path
+      mr_id: $trigger.mr_id
+    retry:
+      max: 2
+      backoff_seconds: 30
+  - id: diagnose
+    type: agent
+    agent: ci_failure_analyst
+    edge_mode: first
+    inputs:
+      repo_path: $trigger.repo_path
+      mr_id: $trigger.mr_id
+      check: $nodes.check.outputs
+  - id: report
+    type: action
+    action: repo.post_mr_comment
+    with:
+      repo_host: $trigger.repo_host
+      repo_path: $trigger.repo_path
+      mr_id: $trigger.mr_id
+      body: $nodes.diagnose.outputs.summary
+  - id: nap
+    type: timer
+    duration: 5m
+edges:
+  - from: check
+    to: done
+    if: $nodes.check.outputs.mr_state | default('') in ['merged', 'closed']
+  - from: check
+    to: diagnose
+    if: >-
+      $nodes.check.outputs.ci_status | default('') == 'failed'
+      and $nodes.diagnose.status == 'pending'
+  - from: check
+    to: nap
+  - from: diagnose
+    to: report
+    if: $nodes.diagnose.status == 'ok'
+  - from: diagnose
+    to: nap
+  - from: report
+    to: nap
+  - from: nap
+    to: check
+limits:
+  max_node_executions: 2000
+  max_duration: 14d
+  max_llm_calls: 20

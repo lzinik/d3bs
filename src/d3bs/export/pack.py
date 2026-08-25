@@ -27,7 +27,9 @@ def export_pack(
     itself is neutral; the formats only select which MCP-config rendering
     ships. NO credentials are ever written — env-var names only.
     """
-    formats = formats or {"claude", "generic"}
+    from . import DEFAULT_FORMATS
+
+    formats = formats or set(DEFAULT_FORMATS)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
@@ -43,6 +45,7 @@ def export_pack(
     agent_names = sorted(
         {n.agent for n in doc.nodes if n.type == "agent" and n.agent is not None}
     )
+    cards: dict[str, str] = {}
     for agent_name in agent_names:
         node = next(n for n in doc.nodes if n.agent == agent_name)
         overlay = (
@@ -54,15 +57,30 @@ def export_pack(
             agent_name,
             override_yaml=overlay if overlay is not None and overlay.exists() else None,
         )
-        _write(f"agents/{agent_name}.md", build_agent_card(node, raw))
+        card = build_agent_card(node, raw)
+        cards[agent_name] = card
+        _write(f"agents/{agent_name}.md", card)
 
     doc_json: dict[str, Any] = json.loads(doc.model_dump_json(by_alias=True))
     _write("workflow.json", json.dumps(doc_json, indent=1) + "\n")
 
+    runbook = build_runbook(doc)  # reuse for the inline single-file docs
     if "claude" in formats:
         _write(".mcp.json", build_claude_mcp_config())
     if "generic" in formats:
         _write("mcp.generic.json", build_generic_mcp_config())
+    if "codex" in formats:
+        from .inline_doc import build_agents_doc
+        from .mcp_config import build_codex_mcp_toml
+
+        _write("AGENTS.md", build_agents_doc(doc, runbook, cards, flavor="codex"))
+        _write("mcp.codex.toml", build_codex_mcp_toml())
+    if "gemini" in formats:
+        from .inline_doc import build_agents_doc
+        from .mcp_config import build_gemini_extension
+
+        _write("GEMINI.md", build_agents_doc(doc, runbook, cards, flavor="gemini"))
+        _write("gemini-extension.json", build_gemini_extension())
 
     _write("README.md", build_readme(doc, formats=formats))
     return written

@@ -42,9 +42,10 @@ build-backend = "hatchling.build"
 packages = ["src/d3bs"]
 
 # Include the bundled prompt markdown files inside the package.
-[tool.hatch.build.targets.wheel.force-include]
-"src/d3bs/agents/prompts" = "d3bs/agents/prompts"
-"src/d3bs/resources/Dockerfile.sandbox" = "d3bs/resources/Dockerfile.sandbox"
+# Non-.py data files under src/d3bs/ (agent prompts, the sandbox
+# Dockerfile, workflow templates) are collected automatically because
+# src/d3bs is the wheel package root — no force-include needed, and
+# listing them here double-adds and breaks the build.
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

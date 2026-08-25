@@ -299,4 +299,28 @@ BUILTIN_WORKFLOWS: dict[str, dict[str, Any]] = {
     "ticket_to_mr": _TICKET_TO_MR,
 }
 
-__all__ = ["BUILTIN_WORKFLOWS"]
+def list_templates() -> list[dict[str, str]]:
+    """Curated starter workflows shipped as YAML resources — browsable
+    in the web UI's New-workflow gallery. Each is a valid document
+    using only registered actions and builtin agents (test-enforced)."""
+    from importlib.resources import files
+
+    import yaml as _yaml
+
+    out: list[dict[str, str]] = []
+    for entry in files("d3bs.workflows.templates").iterdir():
+        if entry.name.endswith((".yaml", ".yml")):
+            text = entry.read_text(encoding="utf-8")
+            raw = _yaml.safe_load(text)
+            out.append(
+                {
+                    "name": str(raw.get("workflow", entry.name)),
+                    "description": str(raw.get("description", "")).strip(),
+                    "yaml": text,
+                }
+            )
+    out.sort(key=lambda t: t["name"])
+    return out
+
+
+__all__ = ["BUILTIN_WORKFLOWS", "list_templates"]

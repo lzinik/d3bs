@@ -138,7 +138,10 @@ def test_no_secrets_in_pack(tmp_path: Path, monkeypatch) -> None:
     for key, value in fake.items():
         monkeypatch.setenv(key, value)
     for name in ("ci_babysitter", "ticket_to_mr"):
-        written = export_pack(load_workflow(name), tmp_path / name)
+        written = export_pack(
+            load_workflow(name), tmp_path / name,
+            formats={"claude", "generic", "codex", "gemini"},
+        )
         for path in written:
             content = path.read_text()
             for value in fake.values():
@@ -159,3 +162,56 @@ def test_reexport_overwrites_cleanly(tmp_path: Path) -> None:
     second = export_pack(doc, tmp_path)
     assert {p.name for p in first} == {p.name for p in second}
     assert (tmp_path / "runbook.md").read_text().startswith("# Runbook")
+
+
+def test_all_formats_inventory(tmp_path: Path) -> None:
+    doc = load_workflow("ci_babysitter")
+    written = export_pack(
+        doc, tmp_path / "all", formats={"claude", "generic", "codex", "gemini"}
+    )
+    names = {p.relative_to(tmp_path / "all").as_posix() for p in written}
+    assert names == {
+        "runbook.md",
+        "agents/ci_failure_analyst.md",
+        "workflow.json",
+        ".mcp.json",
+        "mcp.generic.json",
+        "AGENTS.md",
+        "mcp.codex.toml",
+        "GEMINI.md",
+        "gemini-extension.json",
+        "README.md",
+    }
+
+
+def test_codex_gemini_configs_parse_and_carry_no_env(tmp_path: Path) -> None:
+    import json as _json
+    import tomllib
+
+    export_pack(
+        load_workflow("ci_babysitter"), tmp_path, formats={"codex", "gemini"}
+    )
+    toml = tomllib.loads((tmp_path / "mcp.codex.toml").read_text())
+    assert toml["mcp_servers"]["d3bs"]["command"] == "d3bs-runtime"
+    assert "env" not in toml["mcp_servers"]["d3bs"]  # no credentials
+    gem = _json.loads((tmp_path / "gemini-extension.json").read_text())
+    assert gem["mcpServers"]["d3bs"]["command"] == "d3bs-runtime"
+    assert gem["mcpServers"]["d3bs"]["env"] == {}
+
+
+def test_agents_doc_shifts_headings_but_not_fenced_prompts(tmp_path: Path) -> None:
+    from d3bs.export.inline_doc import shift_headings
+
+    export_pack(load_workflow("ci_babysitter"), tmp_path, formats={"codex"})
+    agents = (tmp_path / "AGENTS.md").read_text()
+    # the runbook's "## Procedure"/"### Node" shifted +1 under ## Runbook
+    assert "#### Node `check` (action)" in agents  # was ### Node
+    assert "## Agent cards" in agents
+    # the agent card's role-prompt template survived un-rendered
+    assert "{{ check }}" in agents
+
+    # unit: a # line INSIDE a fence is not shifted
+    md = "# Heading\n\n```\n# not a heading\n```\n"
+    shifted = shift_headings(md, 2)
+    assert "### Heading" in shifted
+    assert "# not a heading" in shifted and "### not a heading" not in shifted

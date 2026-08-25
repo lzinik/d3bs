@@ -2056,18 +2056,30 @@ def workflow_watch(
 def workflow_export(
     name_or_path: str = typer.Argument(..., help="Builtin workflow name or a YAML file path."),
     out: Path = typer.Option(..., "--out", "-o", help="Output directory for the pack."),
-    format: str = typer.Option("both", "--format", help="claude | generic | both"),
+    format: str = typer.Option(
+        "claude,generic", "--format",
+        help="comma list of claude,generic,codex,gemini ('both' = claude,generic)",
+    ),
     overrides_dir: Path | None = typer.Option(None, "--overrides", help="Directory with agents/*.yaml overlays."),
     force: bool = typer.Option(False, "--force", "-f", help="Write into a non-empty directory."),
 ) -> None:
     """Export a workflow as a harness-portable pack (runbook + agent cards +
     d3bs-runtime MCP config). Pure render — needs no credentials."""
     from .core.workflow.schema import WorkflowValidationError, load_workflow, load_workflow_yaml
+    from .export import DEFAULT_FORMATS, SUPPORTED_FORMATS
 
-    if format not in ("claude", "generic", "both"):
-        typer.secho(f"--format must be claude|generic|both, got {format!r}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=2)
-    formats = {"claude", "generic"} if format == "both" else {format}
+    if format == "both":  # legacy alias for the default pair
+        formats = set(DEFAULT_FORMATS)
+    else:
+        formats = {f.strip() for f in format.split(",") if f.strip()}
+        unknown = sorted(formats - SUPPORTED_FORMATS)
+        if unknown or not formats:
+            typer.secho(
+                f"--format members must be from {sorted(SUPPORTED_FORMATS)}; "
+                f"got {sorted(formats) or '[]'}",
+                fg=typer.colors.RED, err=True,
+            )
+            raise typer.Exit(code=2)
 
     try:
         candidate = Path(name_or_path)

@@ -1,0 +1,91 @@
+workflow: ticket_autofix
+description: >-
+  Read a Jira ticket, implement the change in a sandbox, and open a
+  merge request linked back to the ticket. The ownable-YAML form of the
+  builtin ticket_to_mr; requires Jira + GitLab connectors.
+trigger:
+  type: manual
+  inputs:
+    ticket_id: "!required"
+    repo_host: "!required"
+    repo_path: "!required"
+nodes:
+  - id: ticket
+    type: agent
+    agent: ticket_reader
+    inputs:
+      ticket_id: $trigger.ticket_id
+  - id: workspace
+    type: action
+    action: workspace.setup
+    with:
+      repo_host: $trigger.repo_host
+      repo_path: $trigger.repo_path
+  - id: branch
+    type: action
+    action: git.create_branch
+    with:
+      workspace: $nodes.workspace.outputs.workspace
+      branch: d3bs/$trigger.ticket_id
+  - id: implement
+    type: agent
+    agent: implementer
+    inputs:
+      ticket: $nodes.ticket.outputs
+      workspace: $nodes.workspace.outputs.workspace
+  - id: commit
+    type: action
+    action: git.commit_all
+    with:
+      workspace: $nodes.workspace.outputs.workspace
+      message: "$trigger.ticket_id: automated fix"
+  - id: push
+    type: action
+    action: gitlab.push_branch
+    with:
+      repo_host: $trigger.repo_host
+      repo_path: $trigger.repo_path
+      workspace: $nodes.workspace.outputs.workspace
+      branch: d3bs/$trigger.ticket_id
+  - id: open_mr
+    type: action
+    action: gitlab.create_mr
+    with:
+      repo_host: $trigger.repo_host
+      repo_path: $trigger.repo_path
+      source_branch: d3bs/$trigger.ticket_id
+      title: "$trigger.ticket_id: automated fix"
+  - id: linkback
+    type: action
+    action: jira.link_mr
+    with:
+      ticket_id: $trigger.ticket_id
+      mr_url: $nodes.open_mr.outputs.mr_url
+  - id: teardown
+    type: action
+    action: workspace.teardown
+    with:
+      workspace: $nodes.workspace.outputs.workspace
+edges:
+  - from: ticket
+    to: workspace
+  - from: workspace
+    to: branch
+  - from: branch
+    to: implement
+  - from: implement
+    to: commit
+  - from: commit
+    to: push
+  - from: push
+    to: open_mr
+  - from: open_mr
+    to: linkback
+  - from: linkback
+    to: teardown
+  - from: teardown
+    to: done
+limits:
+  max_node_executions: 40
+  max_duration: 2h
+  max_llm_calls: 25

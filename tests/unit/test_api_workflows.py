@@ -257,3 +257,13 @@ async def test_context_endpoints_501_in_web_mode(tmp_path: Path) -> None:
         assert (
             await client.get("/api/context/search?q=x", headers=AUTH)
         ).status_code == 501
+
+
+async def test_templates_endpoint(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        body = (await client.get("/api/templates", headers=AUTH)).json()
+        names = {t["name"] for t in body["templates"]}
+        assert "mr_watchdog" in names and "pr_triage_hook" in names
+        for template in body["templates"]:
+            assert template["yaml"] and template["description"]
