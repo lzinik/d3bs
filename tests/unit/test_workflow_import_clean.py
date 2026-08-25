@@ -45,9 +45,20 @@ def _imports_of(path: Path) -> list[str]:
     return found
 
 
+def _scan_dirs() -> list[Path]:
+    import d3bs
+
+    root = Path(d3bs.__file__).parent
+    dirs = [WORKFLOW_DIR, root / "runtime"]
+    export_dir = root / "export"
+    if export_dir.is_dir():
+        dirs.append(export_dir)
+    return dirs
+
+
 def test_ast_no_forbidden_imports_in_workflow_core() -> None:
     offenders: list[str] = []
-    for path in sorted(WORKFLOW_DIR.glob("*.py")):
+    for path in sorted(p for d in _scan_dirs() for p in d.glob("*.py")):
         for imported in _imports_of(path):
             for forbidden in FORBIDDEN:
                 if imported == forbidden or imported.startswith(forbidden + "."):
@@ -105,6 +116,8 @@ def test_subprocess_import_leaves_sdk_out_of_sys_modules() -> None:
         "import d3bs.core.workflow.engine; "
         "import d3bs.core.workflow.builtin_actions; "
         "import d3bs.workflows; "
+        "import d3bs.runtime; "
+        "import d3bs.runtime.server; "
         "import d3bs.cli; "
         "import d3bs.workflow_runtime; "
         "import d3bs.orchestrator; "
