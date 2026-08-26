@@ -268,7 +268,10 @@ async def put_workflow(
     try:
         doc, warnings = _validate_lenient(body.yaml, serve_mode=_serve_mode(request))
     except WorkflowValidationError as exc:
-        raise HTTPException(status_code=422, detail={"errors": [str(exc)]}) from exc
+        raise HTTPException(
+            status_code=422,
+            detail={"errors": [str(exc)], "errors_structured": exc.structured},
+        ) from exc
     if doc.workflow != name:
         raise HTTPException(
             status_code=422,
@@ -366,14 +369,32 @@ async def put_layout(request: Request, name: str, body: PutLayoutRequest) -> Res
 
 @router.post("/workflows/validate")
 async def validate_workflow(request: Request, body: ValidateRequest) -> dict[str, Any]:
+    # `errors_structured` is additive (anchored entries for the editor);
+    # `ok`/`errors`/`warnings`/`doc` keep their exact historical shape.
     try:
         doc, warnings = _validate_lenient(body.yaml, serve_mode=_serve_mode(request))
     except HTTPException as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {"errors": [str(exc.detail)]}
-        return {"ok": False, "errors": detail.get("errors", []), "warnings": []}
+        return {
+            "ok": False,
+            "errors": detail.get("errors", []),
+            "warnings": [],
+            "errors_structured": [],
+        }
     except WorkflowValidationError as exc:
-        return {"ok": False, "errors": [str(exc)], "warnings": []}
-    return {"ok": True, "errors": [], "warnings": warnings, "doc": _doc_json(doc)}
+        return {
+            "ok": False,
+            "errors": [str(exc)],
+            "warnings": [],
+            "errors_structured": exc.structured,
+        }
+    return {
+        "ok": True,
+        "errors": [],
+        "warnings": warnings,
+        "doc": _doc_json(doc),
+        "errors_structured": [],
+    }
 
 
 # ---------------------------------------------------------------------------
