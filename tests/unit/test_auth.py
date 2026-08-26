@@ -376,6 +376,47 @@ def test_config_from_keyring_injects_llm_key_as_anthropic_env(monkeypatch: pytes
     assert os.environ.get("ANTHROPIC_API_KEY") == "sk-ant-injected"
 
 
+def test_config_from_keyring_honors_env_llm_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: the keyring tier used to return the DEFAULT LLM
+    config, silently ignoring D3BS_LLM_* — `d3bs web` started with an
+    openai-compatible env setup still drove the Claude SDK driver."""
+    store_jira("https://jira.example.com", "bearer", "tok")
+    store_gitlab("https://gitlab.example.com", "glpat-kr")
+
+    monkeypatch.setenv("D3BS_LLM_PROVIDER", "openai-compatible")
+    monkeypatch.setenv("D3BS_LLM_BASE_URL", "http://127.0.0.1:11434/v1")
+    monkeypatch.setenv("D3BS_LLM_MODEL", "qwen2.5:3b")
+    monkeypatch.setenv("D3BS_API_KEY", "fake-ollama-0123456789")
+
+    config = resolve_config(env={})  # env tier fails -> keyring tier
+    assert config.llm.provider == "openai-compatible"
+    assert config.llm.base_url == "http://127.0.0.1:11434/v1"
+    assert config.llm.model == "qwen2.5:3b"
+    assert config.llm.api_key == "fake-ollama-0123456789"
+
+
+def test_resolve_config_lenient_honors_env_llm_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same rule on the lenient tier — the path `d3bs web` and the
+    builder endpoints actually run on."""
+    from d3bs.workflow_runtime import resolve_config_lenient
+
+    for var in ("JIRA_URL", "JIRA_TOKEN", "GITLAB_URL", "GITLAB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "fake-github-0123456789")
+    monkeypatch.setenv("D3BS_LLM_PROVIDER", "openai-compatible")
+    monkeypatch.setenv("D3BS_LLM_BASE_URL", "http://127.0.0.1:11434/v1")
+    monkeypatch.setenv("D3BS_API_KEY", "fake-ollama-0123456789")
+
+    config = resolve_config_lenient()
+    assert config.llm.provider == "openai-compatible"
+    assert config.llm.base_url == "http://127.0.0.1:11434/v1"
+    assert "github" in config.providers
+
+
 def test_config_from_keyring_does_not_overwrite_existing_anthropic_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
