@@ -93,6 +93,26 @@ async def test_scoped_view_isolates_tenants(pg_dsn) -> None:  # type: ignore[no-
     g = await globex.get_workflow("wf")
     assert a is not None and "acme" in a.yaml and a.tenant_id == "acme"
     assert g is not None and "globex" in g.yaml
+
+    # same agent name per tenant, isolated definitions — and invisible
+    # across the fence in both directions
+    await acme.put_agent(
+        "helper", description="acme helper", prompt_template="A {{ x }}",
+        model=None, tools=[], max_iterations=None, timeout_seconds=None, hooks={},
+    )
+    await globex.put_agent(
+        "helper", description="globex helper", prompt_template="G {{ y }}",
+        model="m2", tools=["Read"], max_iterations=3, timeout_seconds=30.0, hooks={},
+    )
+    aa = await acme.get_agent("helper")
+    gg = await globex.get_agent("helper")
+    assert aa is not None and aa.description == "acme helper" and aa.tenant_id == "acme"
+    assert gg is not None and gg.description == "globex helper" and gg.model == "m2"
+    assert [x.name for x in await acme.list_agents()] == ["helper"]
+    # deleting acme's row must not touch globex's
+    assert await acme.delete_agent("helper") is True
+    assert await acme.get_agent("helper") is None
+    assert await globex.get_agent("helper") is not None
     assert await acme.delete_workflow("wf") is True
     assert await globex.get_workflow("wf") is not None  # untouched
     await root.close()

@@ -226,7 +226,9 @@ async def build_tenant_runtime(
         store=scoped,
         registry=registry,
         stage_runner=build_stage_runner(config),
-        agent_resolver=build_agent_resolver(),
+        # Store-backed: hosted tenants customize agents through the
+        # per-tenant agents table (there is no overrides dir in serve).
+        agent_resolver=build_agent_resolver(store=scoped),
         sandbox_factory=build_sandbox_factory(config),
         providers=providers,
         config=config,

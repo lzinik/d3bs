@@ -38,6 +38,7 @@ _log = logging.getLogger(__name__)
 # Postgres backend); re-exported here for compatibility.
 from .store_protocol import (  # noqa: E402
     DEFAULT_TENANT,
+    AgentRow,
     ExecRow,
     ExecStatus,
     JournalRow,
@@ -62,7 +63,7 @@ __all__ = [
     "default_db_path",
 ]
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS workflow_runs (
@@ -120,6 +121,22 @@ CREATE TABLE IF NOT EXISTS workflows (
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
+
+-- v3: stored agent definitions (web CRUD). Complete specs, not sparse
+-- overlays; a row whose name matches a builtin shadows it. parameters
+-- are derived from the Jinja template at load time, never stored.
+CREATE TABLE IF NOT EXISTS agents (
+    name            TEXT PRIMARY KEY,
+    description     TEXT NOT NULL DEFAULT '',
+    prompt_template TEXT NOT NULL,
+    model           TEXT,
+    tools_json      TEXT NOT NULL DEFAULT '[]',
+    max_iterations  INTEGER,
+    timeout_seconds REAL,
+    hooks_json      TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
 """
 
 _MIGRATION_V2 = """
@@ -129,6 +146,24 @@ CREATE TABLE IF NOT EXISTS workflows (
     layout_json TEXT,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
+);
+"""
+
+_MIGRATION_V3 = """
+-- v3: stored agent definitions (web CRUD). Complete specs, not sparse
+-- overlays; a row whose name matches a builtin shadows it. parameters
+-- are derived from the Jinja template at load time, never stored.
+CREATE TABLE IF NOT EXISTS agents (
+    name            TEXT PRIMARY KEY,
+    description     TEXT NOT NULL DEFAULT '',
+    prompt_template TEXT NOT NULL,
+    model           TEXT,
+    tools_json      TEXT NOT NULL DEFAULT '[]',
+    max_iterations  INTEGER,
+    timeout_seconds REAL,
+    hooks_json      TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
 );
 """
 
@@ -201,6 +236,21 @@ def _workflow_from_row(row: sqlite3.Row) -> WorkflowRow:
     )
 
 
+def _agent_from_row(row: sqlite3.Row) -> AgentRow:
+    return AgentRow(
+        name=row["name"],
+        description=row["description"],
+        prompt_template=row["prompt_template"],
+        model=row["model"],
+        tools=json.loads(row["tools_json"]),
+        max_iterations=row["max_iterations"],
+        timeout_seconds=row["timeout_seconds"],
+        hooks=json.loads(row["hooks_json"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+        updated_at=datetime.fromisoformat(row["updated_at"]),
+    )
+
+
 class SqliteWorkflowStore:
     """SQLite-backed run/checkpoint store. All methods are async.
 
@@ -266,6 +316,8 @@ class SqliteWorkflowStore:
                     # Stepwise migrations, each additive.
                     if version < 2:
                         conn.executescript(_MIGRATION_V2)
+                    if version < 3:
+                        conn.executescript(_MIGRATION_V3)
                     conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
                 elif version > _SCHEMA_VERSION:
                     raise RuntimeError(
@@ -804,6 +856,85 @@ class SqliteWorkflowStore:
         def _do() -> bool:
             cur = self._ensure_conn().execute(
                 "DELETE FROM workflows WHERE name = ?", (name,)
+            )
+            return cur.rowcount > 0
+
+        return await self._run_locked(_do)
+
+    # ------------------------------------------------------------------
+    #  Stored agents (web CRUD, schema v3)
+    # ------------------------------------------------------------------
+
+    async def put_agent(
+        self,
+        name: str,
+        *,
+        description: str,
+        prompt_template: str,
+        model: str | None,
+        tools: list[str],
+        max_iterations: int | None,
+        timeout_seconds: float | None,
+        hooks: dict[str, Any],
+    ) -> None:
+        def _do() -> None:
+            now = _now()
+            self._ensure_conn().execute(
+                "INSERT INTO agents (name, description, prompt_template, model,"
+                "   tools_json, max_iterations, timeout_seconds, hooks_json,"
+                "   created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(name) DO UPDATE SET"
+                "   description = excluded.description,"
+                "   prompt_template = excluded.prompt_template,"
+                "   model = excluded.model,"
+                "   tools_json = excluded.tools_json,"
+                "   max_iterations = excluded.max_iterations,"
+                "   timeout_seconds = excluded.timeout_seconds,"
+                "   hooks_json = excluded.hooks_json,"
+                "   updated_at = excluded.updated_at",
+                (
+                    name,
+                    description,
+                    prompt_template,
+                    model,
+                    json.dumps(tools),
+                    max_iterations,
+                    timeout_seconds,
+                    json.dumps(hooks),
+                    now,
+                    now,
+                ),
+            )
+
+        await self._run_locked(_do)
+
+    async def get_agent(self, name: str) -> AgentRow | None:
+        def _do() -> AgentRow | None:
+            row = (
+                self._ensure_conn()
+                .execute("SELECT * FROM agents WHERE name = ?", (name,))
+                .fetchone()
+            )
+            return _agent_from_row(row) if row is not None else None
+
+        return await self._run_locked(_do)
+
+    async def list_agents(self) -> list[AgentRow]:
+        def _do() -> list[AgentRow]:
+            rows = (
+                self._ensure_conn()
+                .execute("SELECT * FROM agents ORDER BY name ASC")
+                .fetchall()
+            )
+            return [_agent_from_row(r) for r in rows]
+
+        return await self._run_locked(_do)
+
+    async def delete_agent(self, name: str) -> bool:
+        def _do() -> bool:
+            cur = self._ensure_conn().execute(
+                "DELETE FROM agents WHERE name = ?", (name,)
             )
             return cur.rowcount > 0
 

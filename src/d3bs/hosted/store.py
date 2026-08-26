@@ -28,6 +28,7 @@ import asyncpg
 
 from ..core.workflow.store_protocol import (
     DEFAULT_TENANT,
+    AgentRow,
     ExecRow,
     ExecStatus,
     JournalRow,
@@ -107,6 +108,22 @@ def _workflow_from_record(r: asyncpg.Record) -> WorkflowRow:
         name=r["name"],
         yaml=r["yaml"],
         layout=json.loads(r["layout_json"]) if r["layout_json"] else None,
+        created_at=r["created_at"],
+        updated_at=r["updated_at"],
+        tenant_id=r["tenant_id"],
+    )
+
+
+def _agent_from_record(r: asyncpg.Record) -> AgentRow:
+    return AgentRow(
+        name=r["name"],
+        description=r["description"],
+        prompt_template=r["prompt_template"],
+        model=r["model"],
+        tools=json.loads(r["tools_json"]),
+        max_iterations=r["max_iterations"],
+        timeout_seconds=r["timeout_seconds"],
+        hooks=json.loads(r["hooks_json"]),
         created_at=r["created_at"],
         updated_at=r["updated_at"],
         tenant_id=r["tenant_id"],
@@ -631,6 +648,74 @@ class PostgresWorkflowStore:
         pool = await self._pool()
         row = await pool.fetchval(
             "DELETE FROM workflows WHERE tenant_id = $1 AND name = $2 RETURNING name",
+            self._write_tenant(),
+            name,
+        )
+        return row is not None
+
+    # -- stored agents (web CRUD; shadow builtins by name) -------------
+
+    async def put_agent(
+        self,
+        name: str,
+        *,
+        description: str,
+        prompt_template: str,
+        model: str | None,
+        tools: list[str],
+        max_iterations: int | None,
+        timeout_seconds: float | None,
+        hooks: dict[str, Any],
+    ) -> None:
+        pool = await self._pool()
+        now = _now()
+        await pool.execute(
+            "INSERT INTO agents (tenant_id, name, description, prompt_template,"
+            " model, tools_json, max_iterations, timeout_seconds, hooks_json,"
+            " created_at, updated_at)"
+            " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)"
+            " ON CONFLICT (tenant_id, name) DO UPDATE SET"
+            "  description = excluded.description,"
+            "  prompt_template = excluded.prompt_template,"
+            "  model = excluded.model,"
+            "  tools_json = excluded.tools_json,"
+            "  max_iterations = excluded.max_iterations,"
+            "  timeout_seconds = excluded.timeout_seconds,"
+            "  hooks_json = excluded.hooks_json,"
+            "  updated_at = excluded.updated_at",
+            self._write_tenant(),
+            name,
+            description,
+            prompt_template,
+            model,
+            json.dumps(tools),
+            max_iterations,
+            timeout_seconds,
+            json.dumps(hooks),
+            now,
+        )
+
+    async def get_agent(self, name: str) -> AgentRow | None:
+        pool = await self._pool()
+        row = await pool.fetchrow(
+            "SELECT * FROM agents WHERE tenant_id = $1 AND name = $2",
+            self._write_tenant(),
+            name,
+        )
+        return _agent_from_record(row) if row else None
+
+    async def list_agents(self) -> list[AgentRow]:
+        pool = await self._pool()
+        rows = await pool.fetch(
+            "SELECT * FROM agents WHERE tenant_id = $1 ORDER BY name ASC",
+            self._write_tenant(),
+        )
+        return [_agent_from_record(r) for r in rows]
+
+    async def delete_agent(self, name: str) -> bool:
+        pool = await self._pool()
+        row = await pool.fetchval(
+            "DELETE FROM agents WHERE tenant_id = $1 AND name = $2 RETURNING name",
             self._write_tenant(),
             name,
         )

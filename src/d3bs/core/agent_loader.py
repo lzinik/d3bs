@@ -390,6 +390,63 @@ def load_agent_raw(
     return merged
 
 
+def derive_parameters(template_text: str) -> list[str]:
+    """The variable names a Jinja2 prompt template references, sorted.
+
+    This is the node-`inputs` contract for an agent: every derived name
+    must be supplied by the referencing node (StrictUndefined makes a
+    miss a hard error at render time). Parse errors raise ConfigError
+    with Jinja's line info.
+    """
+    from jinja2 import meta
+
+    try:
+        ast = _PROMPT_ENV.parse(template_text)
+    except TemplateError as e:
+        raise ConfigError(f"Prompt template parse failed: {e}") from e
+    return sorted(meta.find_undeclared_variables(ast))
+
+
+def agent_dict_from_row(row: Any) -> dict[str, Any]:
+    """A BUILTIN_AGENTS-shaped dict from a stored agent row.
+
+    ``row`` is an ``AgentRow`` (typed ``Any`` to keep this module free
+    of store imports). The prompt template is carried verbatim —
+    stored templates are deliberately NEVER env-expanded (no ``${VAR}``
+    channel into prompts); ``parameters`` are derived, never stored.
+    """
+    return {
+        "name": row.name,
+        "description": row.description,
+        "model": row.model,
+        "prompt": row.prompt_template,  # UNRENDERED template
+        "tools": list(row.tools),
+        "max_iterations": row.max_iterations,
+        "timeout_seconds": row.timeout_seconds,
+        "parameters": derive_parameters(row.prompt_template),
+        "hooks": row.hooks,
+    }
+
+
+def load_agent_from_dict(
+    agent_dict: dict[str, Any], *, parameters: dict[str, Any]
+) -> AgentSpec:
+    """Render + validate a BUILTIN_AGENTS-shaped dict into an AgentSpec.
+
+    The dict's ``prompt`` key holds the raw Jinja template (the
+    ``load_agent_raw`` / ``agent_dict_from_row`` contract)."""
+    merged = dict(agent_dict)
+    template_text = merged["prompt"]
+    merged["prompt"] = _render_prompt(template_text, parameters)
+    merged["prompt_template"] = template_text
+    try:
+        return AgentSpec.model_validate(merged)
+    except ValidationError as e:
+        raise ConfigError(
+            f"Agent {merged.get('name')!r} validation failed:\n{e}"
+        ) from e
+
+
 def load_agent(
     name: str,
     *,
