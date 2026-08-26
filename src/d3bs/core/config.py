@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -568,18 +569,37 @@ def config_from_env(
             auth=AuthConfig(type="bearer", token=github_token),
         )
 
-    # LLM config — D3BS_LLM_MODEL takes precedence over the old D3BS_DEFAULT_MODEL alias.
+    return DevflowConfig(
+        llm=llm_config_from_env(e),
+        log_level=e.get("D3BS_LOG_LEVEL", "INFO"),  # type: ignore[arg-type]
+        sandbox=SandboxConfig(
+            image=e.get("D3BS_SANDBOX_IMAGE", "python:3.12-slim"),
+            network_mode=e.get("D3BS_SANDBOX_NETWORK", "bridge"),
+        ),
+        providers=providers,
+    )
+
+
+def llm_config_from_env(e: Mapping[str, str]) -> LLMConfig:
+    """The LLM block from environment variables — shared by EVERY config
+    tier. The documented priority (config file > env > keyring) must
+    hold for the LLM regardless of which tier supplies the provider
+    credentials; before this helper, the keyring and lenient tiers
+    silently returned the default (anthropic) LLM even with
+    ``D3BS_LLM_*`` set.
+
+    ``D3BS_LLM_MODEL`` takes precedence over the old
+    ``D3BS_DEFAULT_MODEL`` alias; ``D3BS_API_KEY`` is the generic key
+    name with ``ANTHROPIC_API_KEY`` as the anthropic-convenience alias.
+    """
     llm_model = (
         e.get("D3BS_LLM_MODEL")
         or e.get("D3BS_DEFAULT_MODEL")
         or "claude-sonnet-5"
     )
-    # D3BS_API_KEY is the generic name; ANTHROPIC_API_KEY is accepted as a
-    # backward-compat / convenience alias for the anthropic provider.
     llm_api_key = e.get("D3BS_API_KEY") or e.get("ANTHROPIC_API_KEY") or None
-
     try:
-        llm = LLMConfig(
+        return LLMConfig(
             provider=e.get("D3BS_LLM_PROVIDER", "anthropic"),  # type: ignore[arg-type]
             model=llm_model,
             api_key=llm_api_key,
@@ -589,16 +609,6 @@ def config_from_env(
         raise ConfigError(
             f"Invalid LLM configuration from environment: {exc}"
         ) from exc
-
-    return DevflowConfig(
-        llm=llm,
-        log_level=e.get("D3BS_LOG_LEVEL", "INFO"),  # type: ignore[arg-type]
-        sandbox=SandboxConfig(
-            image=e.get("D3BS_SANDBOX_IMAGE", "python:3.12-slim"),
-            network_mode=e.get("D3BS_SANDBOX_NETWORK", "bridge"),
-        ),
-        providers=providers,
-    )
 
 
 def config_from_keyring() -> DevflowConfig:
@@ -610,9 +620,10 @@ def config_from_keyring() -> DevflowConfig:
     Side-effect: if an LLM API key is stored in the keyring and
     ``ANTHROPIC_API_KEY`` / ``D3BS_API_KEY`` is NOT already set in the
     process env, we inject it now so ``claude_agent_sdk`` picks it up
-    automatically at call time.  We don't expose it through
-    ``DevflowConfig.llm.api_key`` here because the keyring is the source
-    of truth; explicitly set env vars always win.
+    automatically at call time. The LLM block itself is still built
+    from the environment (``llm_config_from_env``) — the documented
+    priority (env over keyring) holds for ``D3BS_LLM_*`` even when the
+    provider credentials come from the keyring.
     """
     from .credentials import load_llm_key, load_provider_config
 
@@ -644,7 +655,11 @@ def config_from_keyring() -> DevflowConfig:
     ):
         os.environ["ANTHROPIC_API_KEY"] = llm_key
 
-    return DevflowConfig(providers=providers)
+    # The LLM block still honors the environment on this tier — the
+    # keyring only supplies provider credentials (and, above, the
+    # anthropic key alias). Built AFTER the injection so a stored key
+    # is visible to the helper.
+    return DevflowConfig(llm=llm_config_from_env(os.environ), providers=providers)
 
 
 def resolve_config(

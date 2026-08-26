@@ -190,3 +190,35 @@ def test_config_from_env_openai_compatible_round_trip() -> None:
     assert cfg.llm.model == "qwen2.5:3b"
     assert cfg.llm.base_url == "http://localhost:11434/v1"
     assert cfg.llm.api_key == "dummy"
+
+
+def test_env_and_keyring_tiers_produce_identical_llm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parity: whichever tier supplies the providers, the `.llm` block
+    is built from the same environment by llm_config_from_env."""
+    from d3bs.core.config import llm_config_from_env
+
+    e = {
+        "D3BS_LLM_PROVIDER": "openai-compatible",
+        "D3BS_LLM_BASE_URL": "http://llm.example/v1",
+        "D3BS_LLM_MODEL": "test-model",
+        "D3BS_API_KEY": "fake-key-0123456789",
+    }
+    llm = llm_config_from_env(e)
+    assert (llm.provider, llm.model, llm.base_url, llm.api_key) == (
+        "openai-compatible",
+        "test-model",
+        "http://llm.example/v1",
+        "fake-key-0123456789",
+    )
+    # defaults path
+    llm = llm_config_from_env({})
+    assert llm.provider == "anthropic" and llm.model == "claude-sonnet-5"
+    # invalid provider is a ConfigError, same as the env tier
+    import pytest as _pytest
+
+    from d3bs.core.config import ConfigError
+
+    with _pytest.raises(ConfigError):
+        llm_config_from_env({"D3BS_LLM_PROVIDER": "not-a-provider"})

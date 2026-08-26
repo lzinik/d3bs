@@ -20,6 +20,7 @@ from .core.config import (
     ConfigError,
     DevflowConfig,
     ProviderConfig,
+    llm_config_from_env,
     resolve_config,
 )
 from .core.pipeline import StageRunner, make_runner_dispatcher
@@ -76,7 +77,9 @@ def resolve_config_lenient(*, config_path: Path | None = None) -> DevflowConfig:
                 url=env.get("GITHUB_URL") or "https://api.github.com",
                 auth=AuthConfig(type="bearer", token=env["GITHUB_TOKEN"]),
             )
-        return DevflowConfig(providers=providers)
+        # Same rule as every tier: the LLM block honors D3BS_LLM_* env
+        # (this is the path `d3bs web` and the builder endpoints run on).
+        return DevflowConfig(llm=llm_config_from_env(env), providers=providers)
 
 
 def build_providers(config: DevflowConfig) -> dict[str, Any]:
