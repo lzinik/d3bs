@@ -135,6 +135,36 @@ async def test_linear_run_completes_done() -> None:
     assert [(r.node_id, r.status) for r in rows] == [("one", "ok"), ("two", "ok")]
 
 
+async def test_agent_outputs_flow_undeclared() -> None:
+    """Semantics pin: an agent node's StageResult.outputs are stored into
+    run state WHOLESALE — the declared `outputs:` list (empty here) is
+    informational scaffolding, never a runtime filter. Downstream
+    `$nodes.<id>.outputs.<key>` refs resolve against what the stage
+    actually produced (the ci_babysitter diagnose->report contract)."""
+    runner = ScriptedRunner(
+        {"diagnose": [_ok(summary="CI is red: flaky test.", confidence="high")]}
+    )
+    engine, _, registry, _, _ = _engine(runner=runner)
+    posts = _register_recorder(registry, "repo.post")
+    doc = {
+        "workflow": "undeclared",
+        "nodes": [
+            # NOTE: no `outputs:` declaration on the agent node.
+            {"id": "diagnose", "type": "agent", "agent": "analyst"},
+            {"id": "report", "type": "action", "action": "repo.post",
+             "with": {"body": "$nodes.diagnose.outputs.summary"}},
+        ],
+        "edges": [
+            {"from": "diagnose", "to": "report"},
+            {"from": "report", "to": "done"},
+        ],
+        "limits": _limits(),
+    }
+    _, handle = await _run(engine, doc)
+    assert handle.status == "done"
+    assert posts == [{"body": "CI is red: flaky test."}]
+
+
 async def test_conditional_routing_picks_true_edge() -> None:
     engine, _, registry, _, _ = _engine()
     left = _register_recorder(registry, "go.left")

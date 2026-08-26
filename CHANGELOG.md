@@ -8,6 +8,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Undeclared-output-reference warning**: workflow validation now logs
+  a warning (never an error) when an edge `if:` condition or a
+  `with:`/`inputs:` value references `$nodes.<id>.outputs.<key>` for a
+  key the producing node's `outputs:` list does not declare. Runtime is
+  unchanged — outputs always flowed and still flow undeclared
+  (declarations are informational scaffolding for editors); shipped
+  builtins and templates now declare every consumed key.
 - **Streaming copilot endpoint** (`POST /api/builder/chat/stream`):
   the same chat turn as SSE — `mutation` frames as the model edits,
   heartbeats during silence, then one `result` frame identical to the

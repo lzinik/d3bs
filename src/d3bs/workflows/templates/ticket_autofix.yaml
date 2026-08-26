@@ -21,6 +21,7 @@ nodes:
     with:
       repo_host: $trigger.repo_host
       repo_path: $trigger.repo_path
+    outputs: [workspace]
   - id: branch
     type: action
     action: git.create_branch
@@ -55,6 +56,7 @@ nodes:
       repo_path: $trigger.repo_path
       source_branch: d3bs/$trigger.ticket_id
       title: "$trigger.ticket_id: automated fix"
+    outputs: [mr_id, mr_url]
   - id: linkback
     type: action
     action: jira.link_mr
