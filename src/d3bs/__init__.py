@@ -1,3 +1,3 @@
-"""d3bs — multi-agent developer workflow automation."""
+"""d3bs — stateful graph workflows for AI dev automation."""
 
-__version__ = "0.0.1"
+__version__ = "0.1.0"

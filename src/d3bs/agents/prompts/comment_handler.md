@@ -2,10 +2,12 @@
 ================================================================================
  AGENT META — comment_handler                               (not shown to LLM)
 ================================================================================
- Position in pipeline
-   The single stage of the `handle_comments` pipeline — invoked by
-   `d3bs comments <mr-id>`. NOT part of solve_ticket. Processes
-   unresolved MR review comments on an existing MR.
+ Position
+   Agent node in graph workflows — referenced by name, parameterized via
+   node `inputs`. Legacy: the single stage of the `handle_comments`
+   pipeline — invoked by `d3bs comments <mr-id>`; not part of
+   solve_ticket. Processes unresolved MR review comments on an existing
+   MR.
 
  Inputs (resolved from pipeline refs)
    - $event.mr         : MR dataclass — fetched from GitLab by the

@@ -2,11 +2,12 @@
 ================================================================================
  AGENT META — mr_author                                     (not shown to LLM)
 ================================================================================
- Position in pipeline
-   Stage 6 of 6 (final stage) in `solve_ticket`. Also the single stage of
-   the `enrich_mr` preset pipeline. Turns the completed diff + validation
-   report + scope split into the full MR metadata that the orchestrator's
-   `_finalize_mr` consumes.
+ Position
+   Agent node in graph workflows — referenced by name, parameterized via
+   node `inputs`. Legacy: stage 6 of 6 (final) in `solve_ticket`; also the
+   single stage of the `enrich_mr` preset pipeline. Turns the completed
+   diff + validation report + scope split into the full MR metadata that
+   the orchestrator's `_finalize_mr` consumes.
 
  Inputs (resolved from pipeline refs)
    - $event.ticket                         : Ticket dataclass from Jira

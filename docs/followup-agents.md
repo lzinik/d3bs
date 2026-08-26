@@ -1,5 +1,11 @@
 # Followup agents — babysitting MRs to merge
 
+> **Superseded (2026-08):** this design doc predates the graph-workflow
+> engine. Its use case shipped as the durable `ci_babysitter` workflow
+> (timer parks, checkpoint/resume, budgets) — see
+> [`platform-roadmap.md`](platform-roadmap.md) and `src/d3bs/workflows/`.
+> Kept for the original problem analysis.
+
 ## The problem
 
 Today, `solve_ticket` runs the 6-stage pipeline, opens an MR, and stops.

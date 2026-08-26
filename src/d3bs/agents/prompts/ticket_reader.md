@@ -2,9 +2,10 @@
 ================================================================================
  AGENT META — ticket_reader                                 (not shown to LLM)
 ================================================================================
- Position in pipeline
-   Stage 1 of 6 in `solve_ticket`. Also the single stage of the `analyze`
-   preset pipeline. First agent to run — no upstream dependencies.
+ Position
+   Agent node in graph workflows — referenced by name, parameterized via
+   node `inputs`. Legacy: stage 1 of 6 in `solve_ticket`; also the single
+   stage of the `analyze` preset pipeline. No upstream dependencies.
 
  Inputs (resolved from pipeline refs)
    - $event.ticket : Ticket dataclass fetched from Jira by the orchestrator

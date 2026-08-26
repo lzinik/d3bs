@@ -1,5 +1,19 @@
 # d3bs deployment guide
 
+> **Era note (2026-08):** this guide covers the **legacy** `d3bs daemon`
+> (the fixed ticket→MR pipeline behind webhooks). For the current
+> platform, deploy one of:
+>
+> - **`d3bs web`** — single-user control plane on SQLite (see
+>   [`web.md`](web.md)); one process, single writer, bearer-token auth.
+> - **`d3bs serve` + N × `d3bs worker`** — hosted multi-tenant mode on
+>   Postgres (see [`hosted.md`](hosted.md)); API pods never execute,
+>   workers never serve HTTP, both share only Postgres. The TLS/systemd/
+>   reverse-proxy patterns below apply to `serve` unchanged (it is also a
+>   FastAPI/uvicorn process).
+>
+> The daemon remains supported for the legacy `solve_ticket` path.
+
 This document covers running `d3bs daemon` in production: TLS termination,
 systemd, reverse proxies, and the security knobs the daemon exposes.
 

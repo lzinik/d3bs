@@ -2,11 +2,12 @@
 ================================================================================
  AGENT META — context_gatherer                              (not shown to LLM)
 ================================================================================
- Position in pipeline
-   Stage 2 of 6 in `solve_ticket`. Also the second stage of the `explore`
-   preset pipeline. Reads the ticket analysis, explores the repo, and
-   returns the enriched spec + scope split the implementer + mr_author
-   consume.
+ Position
+   Agent node in graph workflows — referenced by name, parameterized via
+   node `inputs`. Legacy: stage 2 of 6 in `solve_ticket`; also the second
+   stage of the `explore` preset pipeline. Reads the ticket analysis,
+   explores the repo, and returns the enriched spec + scope split the
+   implementer + mr_author consume.
 
  Inputs (resolved from pipeline refs)
    - $stages.ticket_reader.outputs : dict  — the previous stage's full

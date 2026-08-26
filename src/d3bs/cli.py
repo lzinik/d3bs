@@ -1,4 +1,5 @@
-"""d3bs CLI — `d3bs solve PROJ-123 --repo team/foo/app`.
+"""d3bs CLI — graph workflows (`d3bs web`, `d3bs workflow run ...`) plus
+the legacy one-shot pipeline (`d3bs solve PROJ-123 --repo team/foo/app`).
 
 Zero-YAML bootstrap: env vars are the minimum required input. A local
 `./config/` directory (or any path via `--overrides`) can overlay any
@@ -22,7 +23,7 @@ from .core.providers import RepoRef
 from .orchestrator import handle_comments, solve_ticket
 
 app = typer.Typer(
-    help="d3bs — multi-agent developer workflow automation.",
+    help="d3bs — stateful graph workflows for AI dev automation.",
     add_completion=False,
     pretty_exceptions_enable=False,
 )

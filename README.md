@@ -1,6 +1,7 @@
 # d3bs
 
-> Multi-agent CLI that turns a Jira ticket into a reviewed merge request — automatically.
+> Stateful graph workflows for AI dev automation — build cyclical multi-agent
+> graphs in a visual editor, run them durably, bring any model (or none).
 
 [![ci](https://github.com/lzinik/d3bs/actions/workflows/ci.yml/badge.svg)](https://github.com/lzinik/d3bs/actions/workflows/ci.yml)
 [![security](https://github.com/lzinik/d3bs/actions/workflows/security.yml/badge.svg)](https://github.com/lzinik/d3bs/actions/workflows/security.yml)
@@ -9,90 +10,112 @@
 
 ---
 
-## Quick install
+## What it is
+
+d3bs is a **vendor-neutral platform for stateful developer-automation
+workflows**. You describe a workflow as a graph — LLM **agent** nodes,
+deterministic **action** nodes, **timer** nodes, conditional edges, cycles —
+and the engine runs it **durably**: every node execution is checkpointed,
+timers park the run and survive restarts, budgets cap runaway loops, and a
+crashed process resumes exactly where it stopped.
+
+- **Model-agnostic.** Agents run on any OpenAI-compatible endpoint (OpenAI,
+  Gemini, DeepSeek, local Ollama, …) or the Claude driver. No core feature
+  depends on one vendor; the engine imports no AI SDK.
+- **Or no model at all.** Export any workflow as a pack that runs inside
+  **your own AI harness** — Claude Code, Codex, Gemini CLI, or any
+  MCP-capable client — with the `d3bs-runtime` sidecar doing the
+  deterministic side effects. No d3bs API key involved.
+- **Visual editor.** `d3bs web` serves a control plane with a React Flow
+  graph editor, run monitor with live event streams, template gallery, and
+  connector management.
+- **Connects to your tools.** Jira, GitHub, and GitLab providers; webhook
+  triggers map provider payloads into workflow inputs.
+- **Self-hosted or hosted.** Single-user on SQLite (`d3bs web`), or
+  multi-tenant on Postgres (`d3bs serve` + `d3bs worker`) with per-tenant
+  API keys, encrypted credentials, webhook ingress, usage metering, and a
+  context store.
+
+The design spine is **LLM decides, orchestrator acts**: agents return
+Pydantic-validated structured data via recorder tools; deterministic Python
+performs every side effect that leaves the process (git ops, MR/PR calls,
+comments, secret scrubbing).
+
+The original d3bs — a one-shot pipeline that turns a Jira ticket into a
+reviewed GitLab MR inside a Docker sandbox — is still here, as **one example
+workflow** (and the `d3bs solve` CLI). Its babysitter successor watches CI
+on an open PR for days, across restarts, and that is the shape the platform
+generalizes.
+
+---
+
+## Quick start
 
 ```bash
 # 1. Install (private repo — needs SSH access to lzinik/d3bs)
 pipx install "d3bs[claude] @ git+ssh://git@github.com/lzinik/d3bs"
 
-# 2. One-shot bootstrap: prereq checks + auth + sandbox image build + smoke test
+# 2. One-shot bootstrap: prereq checks + auth + optional sandbox build
 d3bs init
 
-# 3. Solve a ticket
-cd ~/work/my-project
-d3bs solve PROJ-123
+# 3. Start the control plane and open the editor
+d3bs web
+# → http://127.0.0.1:8787  (prints the API token to log in with)
 ```
 
-`d3bs init` is re-runnable and idempotent — finished steps (existing
-keyring entries, existing image tag) are detected and skipped.
-
----
-
-## What it does
-
-`d3bs` reads a Jira ticket, runs a **6-stage agent pipeline** inside a
-throwaway Docker sandbox, and opens a merge request on GitLab. The
-stages are: **ticket_reader → context_gatherer → implementer →
-validator → diff_capture → mr_author**. A run on a 60k-file monorepo
-takes ~5–10 min fresh, ~3–5 min warm (clone + profile cache hit).
-
-The core design principle is **LLM decides, orchestrator acts**. Agents
-return Pydantic-validated structured data via recorder tools
-(`record_ticket_analysis`, `record_context`, `record_mr_metadata`, …).
-Deterministic Python performs every action that leaves the process —
-`git push`, MR creation, Jira comments, secret scrubbing. Each ticket
-gets its own sandbox container; the LLM never has direct network
-access to the outside world.
-
----
-
-## Example invocation
+From the web app: create a workflow from the template gallery (or from
+scratch), edit the graph visually, trigger a run, and watch the live event
+stream. The same workflows run headless:
 
 ```bash
-$ d3bs solve PROJ-123 --repo team/app
-  using repo: gitlab.example.com:team/app (auto-detected from origin)
-  ✓ MR opened: https://gitlab.example.com/team/app/-/merge_requests/142
+d3bs workflow list
+d3bs workflow run ci_babysitter --input repo_path=team/app --input mr_id=142
+d3bs workflow status <run-id>
+d3bs workflow export ci_babysitter --out ./pack   # run it in your own AI harness
 ```
 
-With `D3BS_LOG_FORMAT=json` (recommended for daemon mode), each stage
-emits a structured log line:
-
-```
-event=stage.complete   stage=implementer  duration_ms=18420  token_input=12100  token_output=380   status=ok
-event=solve.cache      tier=context       status=hit         ticket_id=PROJ-42  repo=team/app
-event=solve.complete   ticket_id=PROJ-42  repo=team/app      status=ok          duration_ms=24180
-```
-
-Ship those to your log aggregator for cost + latency dashboards. See
-[`docs/soak-methodology.md`](docs/soak-methodology.md) for the
-fixture-based regression suite that turns these into trend lines.
+`d3bs init` is re-runnable and idempotent — finished steps (existing keyring
+entries, existing image tag) are detected and skipped.
 
 ---
 
 ## CLI commands at a glance
 
+### Platform
+
 | Command | Purpose |
 |---|---|
-| `d3bs init` | One-shot bootstrap: prereq checks, auth login, sandbox build, smoke test. |
-| `d3bs solve <ticket>` | Run the full 6-stage pipeline; open an MR. |
+| `d3bs init` | One-shot bootstrap: prereq checks, auth login, optional sandbox build. |
+| `d3bs web` | Serve the web API + editor (engine + scheduler in-process, SQLite, single writer). |
+| `d3bs serve` | Hosted-mode API server (Postgres, multi-tenant; pair with workers). |
+| `d3bs worker` | Hosted-mode execution worker (leases, heartbeats, crash reaping). |
+| `d3bs workflow list` | List built-in + stored workflows. |
+| `d3bs workflow run <name>` | Trigger a run with `--input k=v` pairs. |
+| `d3bs workflow status <run>` | Show run state, node executions, counters. |
+| `d3bs workflow resume <run>` | Resume a parked/interrupted run. |
+| `d3bs workflow watch` | Run the wake scheduler loop (headless mode only — `d3bs web` embeds it). |
+| `d3bs workflow export <name>` | Export a pack (`--formats claude,generic,codex,gemini`). |
+| `d3bs tenant create/list` | Hosted-mode tenant administration. |
+| `d3bs tenant key-issue/key-revoke` | Issue/revoke per-tenant API keys. |
+| `d3bs tenant cred-set/cred-list/cred-delete` | Manage per-tenant encrypted credentials. |
+| `d3bs tenant webhook-url <tenant>` | Print a tenant's webhook ingress URL. |
+| `d3bs auth login/status/logout` | Manage provider credentials in the OS keyring. |
+| `d3bs config-check` | Validate configuration without running anything. |
+
+### Legacy pipeline (the ticket → MR example, still supported)
+
+| Command | Purpose |
+|---|---|
+| `d3bs solve <ticket>` | Run the 6-stage ticket→MR pipeline; open an MR. |
 | `d3bs comments <mr>` | Process unresolved review comments on an MR. |
 | `d3bs run <preset> <target>` | Named mini-pipeline: `analyze`, `explore`, or `enrich-mr`. |
 | `d3bs agent run <agent>` | Invoke one built-in agent in isolation. |
-| `d3bs agents` | List built-in agents. |
-| `d3bs pipelines` | List built-in pipelines + their stages. |
-| `d3bs auth login` | Store Jira / GitLab / Anthropic credentials in OS keyring. |
-| `d3bs auth status` | Show which providers are configured. |
-| `d3bs auth logout` | Remove stored credentials. |
-| `d3bs cache status` | Show cache size + entry counts per tier (clones/profiles/contexts). |
-| `d3bs cache clean` | Reclaim disk; supports `--older-than 30d`, `--dry-run`, `--tiers`. |
-| `d3bs daemon start` | Run as a webhook server (FastAPI + asyncio queue + worker pool). |
-| `d3bs daemon status` | Query a running daemon's `/status` endpoint. |
-| `d3bs config-check` | Validate configuration without running anything. |
+| `d3bs agents` / `d3bs pipelines` | List built-in agents / pipelines. |
+| `d3bs cache status/clean` | Inspect and reclaim the clone/profile/context caches. |
+| `d3bs daemon start/status` | Legacy webhook server (superseded by `d3bs serve`). |
 
-All commands accept `--repo <ns/name>` to override auto-detection from
-`git remote get-url origin`, `--config <path>` to point at a YAML, and
-`-v/--verbose` for DEBUG logs. Use `d3bs <cmd> --help` for the full
-flag set.
+All commands accept `--config <path>` to point at a YAML and `-v/--verbose`
+for DEBUG logs. Use `d3bs <cmd> --help` for the full flag set.
 
 ---
 
@@ -104,124 +127,116 @@ Three config tiers, evaluated in this order:
 2. **Environment variables** — zero-YAML startup, suitable for CI / Docker.
 3. **OS keyring** — populated by `d3bs auth login`, the developer-laptop default.
 
-### Minimum required
+### What you actually need
 
-For `d3bs solve` to work, exactly one of these must be true:
-
-- You ran `d3bs auth login` (Jira + GitLab + Anthropic credentials in keyring), **or**
-- These env vars are set: `JIRA_URL`, `JIRA_TOKEN`, `JIRA_EMAIL` (Cloud), `GITLAB_URL`, `GITLAB_TOKEN`, plus `ANTHROPIC_API_KEY`.
+- **To edit and export workflows:** nothing. No credentials at all.
+- **To run agent nodes:** one LLM credential — `ANTHROPIC_API_KEY`, or
+  `D3BS_LLM_PROVIDER=openai-compat` + `D3BS_LLM_BASE_URL` (+ key) for any
+  OpenAI-compatible endpoint, local models included.
+- **To touch Jira / GitHub / GitLab:** that provider's credential — a
+  *connector*, configurable in the web app or via `d3bs auth login`.
+- **Hosted mode:** a Postgres DSN (`--db-url` or `D3BS_DATABASE_URL`);
+  tenants bring their own per-tenant credentials via the API.
 
 ### Environment variables
 
-**Required (env-vars path):**
-
-| Var | Purpose |
-|---|---|
-| `ANTHROPIC_API_KEY` | LLM API key. `D3BS_API_KEY` accepted as alias. |
-| `JIRA_URL` | Jira base URL, e.g. `https://you.atlassian.net`. |
-| `JIRA_EMAIL` | Jira email (Cloud, basic auth). Omit for Server/DC bearer auth. |
-| `JIRA_TOKEN` | Jira API token. |
-| `GITLAB_URL` | GitLab base URL. |
-| `GITLAB_TOKEN` | GitLab PAT with `api`, `read_repository`, `write_repository`. |
-
-**Optional:**
-
 | Var | Default | Purpose |
 |---|---|---|
-| `D3BS_DEFAULT_REPO` | — | Default `--repo` argument when not auto-detected. |
+| `ANTHROPIC_API_KEY` | — | LLM key for the Claude driver. `D3BS_API_KEY` accepted as alias. |
+| `D3BS_LLM_PROVIDER` | `anthropic` | LLM backend: `anthropic` or `openai-compat`. |
+| `D3BS_LLM_BASE_URL` | — | OpenAI-compatible base URL (Ollama, Azure, proxies, …). |
 | `D3BS_LLM_MODEL` | `claude-sonnet-5` | Model for agents without their own override. |
-| `D3BS_LLM_PROVIDER` | `anthropic` | LLM backend. |
-| `D3BS_LLM_BASE_URL` | — | Base-URL override (Azure, proxies). |
-| `D3BS_LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR`. |
-| `D3BS_LOG_FORMAT` | `text` | `text` or `json`. JSON recommended for daemon. |
-| `D3BS_SANDBOX_IMAGE` | `python:3.12-slim` | Sandbox Docker image. Set to `d3bs-sandbox:latest` after `d3bs init`. |
+| `D3BS_WEB_PORT` | `8787` | `d3bs web` port. |
+| `D3BS_DATABASE_URL` | — | Postgres DSN for `serve` / `worker` / `tenant` commands. |
+| `D3BS_PLATFORM_LLM_BASE_URL` | — | Hosted mode: platform-managed inference fallback endpoint. |
+| `JIRA_URL` / `JIRA_EMAIL` / `JIRA_TOKEN` | — | Jira connector (optional). |
+| `GITLAB_URL` / `GITLAB_TOKEN` | — | GitLab connector (optional). |
+| `D3BS_LOG_LEVEL` / `D3BS_LOG_FORMAT` | `INFO` / `text` | Logging; `json` recommended for servers. |
+| `D3BS_SANDBOX_IMAGE` | `python:3.12-slim` | Docker image for workspace-using workflows. |
 | `D3BS_SANDBOX_IMAGE_DIGEST` | — | Pin sandbox image to a `sha256:…` digest (supply-chain). |
 | `D3BS_SANDBOX_NETWORK` | `bridge` | `none` to block container network access (hardened). |
 | `D3BS_CACHE_ROOT` | `~/.cache/d3bs` | Override cache directory. |
-| `D3BS_DAEMON_PORT` | `8080` | Daemon TCP port. |
-| `D3BS_DAEMON_WORKERS` | `3` | Daemon worker count. |
-| `D3BS_DAEMON_API_TOKEN` | — | Bearer token gating the daemon's `/status` endpoint. |
 
-Webhook secrets (used in daemon mode) are configured per-provider in
-the YAML config under `providers.<jira|gitlab>.webhook_secret`. They
-support `${VAR}` env expansion — see
-[`docs/deployment.md`](docs/deployment.md) for the full daemon
-configuration.
-
----
-
-## Sandbox image
-
-Each pipeline run executes inside a Docker sandbox. The bundled
-`Dockerfile.sandbox` produces a polyglot image with Python, Node, and
-git pre-installed.
-
-```bash
-# Build manually:
-docker build -f Dockerfile.sandbox -t d3bs-sandbox:latest .
-
-# Or let `d3bs init` do it for you (extracts the bundled Dockerfile,
-# runs the build, smoke-tests the result):
-d3bs init
-```
-
-In production, pin the image digest:
-
-```bash
-export D3BS_SANDBOX_IMAGE="d3bs-sandbox:latest"
-export D3BS_SANDBOX_IMAGE_DIGEST="sha256:<digest from `docker image inspect`>"
-export D3BS_SANDBOX_NETWORK="none"   # if your repos don't fetch deps at test time
-```
+Stored workflow documents support `${VAR}` env expansion, and — in hosted
+mode — `${secret:KEY}` references resolved from the tenant credential store
+at trigger time. Webhook secrets live per-provider under
+`providers.<name>.webhook_secret`.
 
 ---
 
 ## Architecture
 
 ```
-            ┌────────────────────────────────────────────────────┐
-            │                   d3bs orchestrator                │
-            │           (deterministic Python; no LLM calls)     │
-            └────────────────────────────────────────────────────┘
-                              │                    │
-                              ▼                    ▼
-   Jira ticket ─►  ┌───────────────┐    ┌───────────────────┐  ─► GitLab MR
-                   │  6-stage      │    │  Docker sandbox    │
-                   │  agent        │    │  (per-run, --rm,   │
-                   │  pipeline     │    │   no host network) │
-                   └───────────────┘    └───────────────────┘
-                          │
-       ┌──────────────────┼──────────────────┬──────────────┐
-       ▼                  ▼                  ▼              ▼
- ticket_reader   context_gatherer    implementer        validator
-       │                  │                  │              │
-       └──► diff_capture ──► mr_author ──► push + open MR ──┘
+                 ┌──────────────────────────────────────────────────┐
+                 │              d3bs orchestrator                   │
+                 │  (deterministic Python; engine imports no AI SDK)│
+                 └──────────────────────────────────────────────────┘
+                        │                │                 │
+   webhook / manual ────┤                │                 │
+                        ▼                ▼                 ▼
+                ┌──────────────┐  ┌──────────────┐  ┌─────────────────┐
+   trigger ──►  │ durable graph│  │ LLM drivers  │  │ providers        │
+                │ engine       │  │ (Claude SDK  │  │ (Jira / GitHub / │
+                │ agent/action/│  │  or any      │  │  GitLab) +       │
+                │ timer nodes, │  │  OpenAI-     │  │  Docker workspace│
+                │ cycles,      │  │  compatible) │  │                  │
+                │ checkpoints, │  └──────────────┘  └─────────────────┘
+                │ timer parks, │
+                │ budgets      │──► SQLite (web) / Postgres (hosted)
+                └──────────────┘
+                        │
+                        └──► export packs (claude / generic / codex / gemini)
 ```
 
-The full design (security boundary, three-tier cache, recorder-tool
-contracts, scope-split escalation) is in
-[`ARCHITECTURE.md`](ARCHITECTURE.md).
+The full design — durable-execution model, security boundary, vendor-
+neutrality invariants, hosted topology — is in
+[`ARCHITECTURE.md`](ARCHITECTURE.md). The legacy 6-stage pipeline engine is
+documented in [`docs/legacy-pipeline.md`](docs/legacy-pipeline.md).
 
 ---
 
 ## Export packs
 
-Any workflow can be exported to run inside **your own AI harness** —
-Claude Code or any MCP-capable client — with the `d3bs-runtime` sidecar
-performing the deterministic side effects on your machine:
+Any workflow can be exported to run inside **your own AI harness** — Claude
+Code, Codex, Gemini CLI, or any MCP-capable client — with the `d3bs-runtime`
+sidecar performing the deterministic side effects on your machine:
 
 ```bash
 d3bs workflow export ci_babysitter --out ./pack
 ```
 
-See [`docs/export.md`](docs/export.md) for the pack anatomy, the
-fidelity ladder, and the verified harness matrix.
+See [`docs/export.md`](docs/export.md) for the pack anatomy, the fidelity
+ladder, and the verified harness matrix.
+
+---
+
+## Sandbox image
+
+Workflows that use a git workspace execute repo work inside a Docker
+sandbox. The bundled `Dockerfile.sandbox` produces a polyglot image with
+Python, Node, and git pre-installed.
+
+```bash
+docker build -f Dockerfile.sandbox -t d3bs-sandbox:latest .
+# or let `d3bs init` build + smoke-test it for you
+```
+
+In production, pin the image digest and consider `D3BS_SANDBOX_NETWORK=none`
+(see the Configuration table above).
+
+---
 
 ## Documentation
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — full system design, threat model, cache invariants.
-- [`docs/deployment.md`](docs/deployment.md) — running `d3bs daemon` in production: TLS, systemd, nginx, security checklist.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — platform system design, durable-execution model, security boundary.
+- [`docs/platform-roadmap.md`](docs/platform-roadmap.md) — the platform definition + phased roadmap (all phases shipped).
+- [`docs/web.md`](docs/web.md) — the `d3bs web` control plane.
+- [`docs/hosted.md`](docs/hosted.md) — hosted multi-tenant mode: tenancy, credentials, workers, metering.
 - [`docs/export.md`](docs/export.md) — export packs: run workflows in your own AI harness.
-- [`docs/soak-methodology.md`](docs/soak-methodology.md) — five-tier methodology for measuring quality, cost, and latency on real work.
+- [`docs/sandbox-decision.md`](docs/sandbox-decision.md) — hosted sandbox architecture decision.
+- [`docs/legacy-pipeline.md`](docs/legacy-pipeline.md) — the original 6-stage ticket→MR engine.
+- [`docs/deployment.md`](docs/deployment.md) — deployment notes (web / serve / worker; legacy daemon).
+- [`docs/soak-methodology.md`](docs/soak-methodology.md) — five-tier methodology for measuring quality, cost, and latency.
 - [`CHANGELOG.md`](CHANGELOG.md) — release notes.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — dev setup, tests, conventions.
 
