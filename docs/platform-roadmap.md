@@ -276,10 +276,13 @@ read-heavy first, editor last:
    run detail with live per-node events. Cheap: the engine already emits
    structured stage events with correlation IDs; this is a rendering exercise.
 3. **Workflow CRUD** — YAML/form editing of the document, agent library
-   management, connector setup, export button.
+   management, connector setup, export button. *(✅ shipped — including
+   full agent management: stored agents shadow builtins with revert.)*
 4. **Visual graph editor** (React Flow) — the headline view, built **only
    after Phase 1 freezes the semantics** it manipulates. An editor that
-   precedes its semantics lies about what runs.
+   precedes its semantics lies about what runs. *(✅ shipped — and since
+   extended with typed per-node inspectors, budget/trigger editors,
+   anchored validation, the AI builder, and the canvas copilot.)*
 
 ---
 
@@ -322,6 +325,7 @@ criteria are the contract.
 | **4** | Web v0 | Auth + backend; dashboard/run monitor; workflow CRUD; **then** React Flow visual editor | Create, trigger, and watch a run entirely from the browser; edit a graph visually and see the engine honor it |
 | **5** ✅ | Hosted multi-tenant | Postgres, SQS/Redis via the `EventQueue` Protocol, per-tenant Secrets Manager creds + webhook routing (imported from the June doc §7); hosted-sandbox decision (Fargate task-per-run) *made here, not before* | Two isolated tenants run concurrently, no cross-tenant leakage (June doc's Iter-2 criteria) |
 | **Later** ✅ | Options, not pillars | Managed inference ("no key? rent ours") as a billing feature; RAG as per-tenant context-enrichment nodes; more Layer-2 renderers; template gallery | — |
+| **AI authoring** ✅ | Post-roadmap pillar | Builder v1 (describe → plan gate → generate with validate/repair on ANY driver) + canvas copilot (conversational graph edits, per-turn revert) + AI-drafted agent instructions | Live: a valid workflow generated on a local 3B model in one round; copilot edit + explain turns verified in the browser |
 
 Sequencing rationale: the engine must exist before anything user-facing is
 honest (1); neutrality is the strategic bet, so prove it early and cheaply at
@@ -358,3 +362,11 @@ unmerged, green, for three months.
   (engine CLI → agnostic engine → export pack → web → hosted).
 - **Deferred, flagged before GA:** data residency / SOC2 (hosted mode),
   billing/metering, RAG effectiveness evals.
+
+- **LLM-authored graphs** (new with AI authoring): hallucinated
+  agents/actions, malformed structures, runaway repair cost.
+  Mitigations shipped: catalog-grounded prompts whose errors name
+  valid alternatives; the plan gate before generation; the compiler's
+  deterministic repairs + a hard 3-round repair cap; per-turn revert in
+  the copilot; `${VAR}`/`${secret:}` rejection so generated documents
+  can never carry credentials.

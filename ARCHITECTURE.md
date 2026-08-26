@@ -69,13 +69,15 @@ Four pillars:
 |---|---|
 | `src/d3bs/core/workflow/` | The platform core: `schema.py` (document models), `engine.py` (execution), `store.py` / `store_protocol.py` (SQLite backend + the store contract), `conditions.py` (edge-condition language), `refs.py` (`$trigger` / `$nodes` resolution), `trigger_map.py` (`$payload` webhook mapping), `actions.py` + `builtin_actions.py` (action registry), `scheduler.py` (wake scheduler), `work_queue.py` (queue seam). |
 | `src/d3bs/core/drivers/` | LLM drivers: `_sdk.py` (Claude SDK driver — the only place the SDK is imported), `openai_compat.py` (any OpenAI-style endpoint), `native_tools.py` (driver-side tool schemas). |
-| `src/d3bs/core/toolcore.py`, `core/tools/` | Recorder-tool tables shared by both drivers: shallow advertised schemas, deep Pydantic validation. |
-| `src/d3bs/core/pipeline.py` | `StageSpec` / `StageResult` / the `StageRunner` callable type — the seam between orchestration and LLM execution. |
-| `src/d3bs/agents/` | Built-in agent registry (`BUILTIN_AGENTS`) + Jinja2 prompt templates in `prompts/*.md`. |
+| `src/d3bs/core/toolcore.py`, `core/tools/` | Recorder-tool tables shared by both drivers: shallow advertised schemas, deep Pydantic validation. Also `SessionTool` — caller-injected per-drive tools (the copilot's canvas-editing seam; never agent-selectable). |
+| `src/d3bs/core/pipeline.py` | `StageSpec` / `StageResult` / the `StageRunner` callable type — the seam between orchestration and LLM execution. Drivers additionally accept constructor-injected `extra_tools` (SessionTools) for the builder path. |
+| `src/d3bs/agents/` | Built-in agent registry (`BUILTIN_AGENTS`) + Jinja2 prompt templates in `prompts/*.md`. Users edit agents in the web app: stored rows (per-tenant in hosted) shadow builtins by name; the resolver chain is stored → file overlay → builtin. |
+| `src/d3bs/core/builder.py` | AI builder v1: the flat LLM-facing IR + compiler, generate/repair loop (≤3 rounds, errors name valid alternatives), needs-setup derivation, prompt grounding. SDK-free; drives any provider through the recorder doctrine. |
+| `src/d3bs/core/builder_chat.py` | The canvas copilot: `GraphSession` + the 10-tool mutation vocabulary (SessionTools closing over the session), one-turn `chat_turn` with driver-divergence normalization (edits survive timeout/exhaustion). |
 | `src/d3bs/workflows/` | Built-in workflow documents (`ticket_to_mr`, `ci_babysitter`, …) + `templates/*.yaml` (the gallery). |
 | `src/d3bs/workflow_runtime.py` | Wires ONE process-global runtime: config → providers, stage runner, agent resolver, engine over the local store. |
 | `src/d3bs/tenant_runtime.py` | Hosted mode: per-run, per-tenant runtime assembly — resolves tenant credentials (audited), builds providers/stage-runner/engine over a tenant-scoped store. |
-| `src/d3bs/api/` | FastAPI control plane (`create_app(mode="web"|"serve")`): workflows, runs (+SSE), connectors, context, tenant webhooks, auth, event bus. Imports no vendor SDK and no `d3bs.hosted` at module level. |
+| `src/d3bs/api/` | FastAPI control plane (`create_app(mode="web"|"serve")`): workflows, runs (+SSE), **agents (CRUD + catalogs)**, **builder (plan/generate/instructions/chat)**, connectors, context, tenant webhooks, auth, event bus. Imports no vendor SDK and no `d3bs.hosted` at module level. |
 | `src/d3bs/hosted/` | Multi-tenant substrate on Postgres: `schema.py` (DDL), `store.py` (PostgresWorkflowStore), `tenants.py` (tenants + hashed API keys), `secrets.py` (Fernet credential store + access audit), `queue.py` (SKIP LOCKED work queue), `lease.py` (worker leases/heartbeats/reaper), `worker.py` (execution worker), `notify.py` (LISTEN/NOTIFY event relay), `dispatch.py`, `retrieval.py` (context store), `fakes.py` (recording fakes). |
 | `src/d3bs/export/` | Export packs: `pack.py` (assembly), `inline_doc.py`, `mcp_config.py`, `agent_cards.py`, `runbook.py`, `readme.py`, `conditions_text.py`. |
 | `src/d3bs/core/providers/` | Jira / GitHub / GitLab clients + `RepoRef`; `core/sandbox/` Docker workspace. |
@@ -140,10 +142,15 @@ edges:
   resolution, condition compilation, at-least-one-terminal-edge, and full
   reachability from `start`.
 
-Agents themselves are **named, reusable entities** (`BUILTIN_AGENTS` +
-overlays): description, Jinja2 instruction template, optional model
-override, tool whitelist, iteration/timeout caps, hooks. A node *references*
-an agent and parameterizes it via `inputs`.
+Agents themselves are **named, reusable entities**: description, Jinja2
+instruction template, optional model override, tool whitelist,
+iteration/timeout caps, hooks. Builtins ship in `BUILTIN_AGENTS`; users
+edit agents in the app — a stored row (per-tenant in hosted mode)
+**shadows** the builtin of the same name (delete = revert), and custom
+agents are created the same way. Resolution order at node execution:
+stored → file overlay → builtin. A node *references* an agent and
+parameterizes it via `inputs` (the template's variables, derived from
+the Jinja source).
 
 ---
 
@@ -190,8 +197,9 @@ re-reads doc files, so an edited workflow never changes a run mid-flight.
 One contract, two backends, one shared test suite.
 
 - **Contract:** `core/workflow/store_protocol.py` — runs, node executions,
-  the action journal, edge fires, wake scheduling, workflow CRUD, usage
-  rollups. A contract-test mixin runs identically against both backends.
+  the action journal, edge fires, wake scheduling, workflow CRUD, **agent
+  CRUD**, usage rollups. A contract-test mixin runs identically against
+  both backends.
 - **SQLite** (`core/workflow/store.py`) — the `d3bs web` / CLI backend. A
   single lazily-opened persistent connection in autocommit mode
   (`isolation_level=None` — every statement is a durable checkpoint), WAL,
@@ -291,9 +299,18 @@ The invariants, in one place (the legacy doc details their origin):
   authenticates tenant API keys). Secret *values* are never returned over
   HTTP — connector reads expose presence/metadata only.
 - **Workflows:** list/get/put/delete (builtins fork-only), YAML validation
-  (`POST /workflows/validate`), layout sidecar (canvas positions live next
-  to, never inside, the document), template gallery, export download,
-  manual trigger.
+  (`POST /workflows/validate` — errors also arrive **structured and
+  anchored** to node ids/edge indices/fields, which the editor renders as
+  canvas badges), layout sidecar (canvas positions live next to, never
+  inside, the document), template gallery, export download, manual
+  trigger.
+- **Agents:** `/api/agents` CRUD — merged builtin+stored listing,
+  customize-a-builtin (shadow row; DELETE reverts), derived template
+  parameters, tool/handler/action catalogs for the editor UIs.
+- **Builder:** `/api/builder/{plan,generate,instructions,chat}` — the AI
+  builder and the canvas copilot. Mode-aware LLM resolution (web runtime
+  config; serve = tenant credential with the managed fallback); metered
+  as `builder.llm_complete` events.
 - **Runs:** list/detail/executions, resume, and **SSE live tail** — an
   `EventBus` implemented as a `logging.Handler` relays engine events;
   hosted mode bridges workers to API pods via Postgres LISTEN/NOTIFY.
@@ -316,6 +333,12 @@ this API.
   `key-issue`; keys are `d3bs_<key_id>_<secret>` with only a hash stored.
 - **Credentials** (`hosted/secrets.py`): Fernet-encrypted per-tenant
   values + `credential_access_audit` rows on every resolve.
+- **Agents** are tenant-scoped rows in the same store — a tenant's
+  customizations and custom agents are invisible to every other tenant
+  (and to the builder's grounding catalogs).
+- **Builder/copilot in serve mode** resolve the tenant's LLM credential
+  (`accessor="serve:builder"`, audited) with the platform-managed
+  fallback; calls are metered as `builder.llm_complete`.
 - **Work queue** (`hosted/queue.py`): `FOR UPDATE SKIP LOCKED` claim with
   per-tenant idempotency keys — triggers, webhook deliveries, and timer
   wakes all enqueue work items.
@@ -384,8 +407,12 @@ and anything vendor-specific lives behind `core/drivers/`.
 
 - **A new action:** register in `core/workflow/builtin_actions.py`
   (idempotency declared per action; journaled automatically).
-- **A new agent:** add to `agents/__init__.py` + a Jinja2 prompt in
-  `agents/prompts/` (or overlay an existing one via the overrides dir).
+- **A new agent:** create it in the web app (Agents → New agent) — or,
+  for a new *builtin*, add to `agents/__init__.py` + a Jinja2 prompt in
+  `agents/prompts/` (file overlays via the overrides dir remain for
+  CLI/file-based setups).
+- **A new copilot canvas tool:** an arg model + a `GraphSession` method +
+  an entry in `build_graph_tools` (`core/builder_chat.py`).
 - **A new connector/provider:** `core/providers/` + a catalog entry in
   `api/connectors.py` (the UI form renders from the catalog descriptor).
 - **A new LLM driver:** implement the `StageRunner` contract in

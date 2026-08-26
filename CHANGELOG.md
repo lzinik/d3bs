@@ -8,6 +8,41 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Conversational canvas copilot** (#29, #30, web #14): a Copilot chat
+  panel in the workflow editor edits the CURRENT draft through a
+  10-tool canvas vocabulary (`POST /api/builder/chat`) and answers
+  questions in prose. Caller-injected `SessionTool`s thread through
+  both drivers (constructor injection via `build_stage_runner`);
+  the session is endpoint-owned so applied mutations survive driver
+  timeout/failure; turn-based atomic apply with per-turn revert in the
+  UI. Fix: empty values from shallow schemas treated as not-provided.
+- **AI builder v1** (#27, web #13): describe → plan (user-approved) →
+  generate with a ≤3-round validate/repair loop whose errors name valid
+  alternatives; flat LLM-facing IR compiled server-side (limits
+  defaults, back-edge capping, secret-ref rejection); needs-setup
+  checklist; "Generate with AI" agent-instructions assist. Runs on any
+  driver via the recorder doctrine — verified live on a local 3B model.
+- **First-class editable agents** (#24, #26, web #9): DB-stored agents
+  (SQLite v3 / per-tenant Postgres) shadow builtins by name with
+  revert; resolver chain stored → file overlay → builtin (the engine
+  awaits store-backed resolvers); `/api/agents` CRUD + tool/handler/
+  action catalogs; the web Agents section with instructions-as-hero
+  editing and live template-parameter detection. Fixes the hosted-mode
+  gap where agents could not be customized at all.
+- **Structured validation errors** (#25): `/workflows/validate` and PUT
+  422s carry `errors_structured` entries anchored to node ids / edge
+  indices / fields (additive; flat strings unchanged) — the editor
+  badges offending nodes on the canvas.
+- **Hosted builder coverage** (#32): per-tenant grounding isolation,
+  `serve:builder` credential-audit assertions, and the generated-doc
+  lifecycle over Postgres.
+
+### Fixed
+
+- **`D3BS_LLM_*` env honored on every config tier** (#31): the keyring
+  and lenient tiers silently returned the default (Anthropic) LLM
+  config; one shared `llm_config_from_env()` now serves all tiers.
+
 - **Codex + Gemini export renderers, template gallery backend** (Later
   bucket): `d3bs workflow export --format` takes a comma list of
   `claude,generic,codex,gemini` (`codex` → `AGENTS.md` + `mcp.codex.toml`,

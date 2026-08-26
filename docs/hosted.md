@@ -17,8 +17,10 @@ flowing through the same code paths.
 
 ## Tenancy model
 
-- A **tenant** owns its runs, stored workflows, credentials, and
-  webhook endpoint. Tables carry `tenant_id`; workflow names are
+- A **tenant** owns its runs, stored workflows, **stored agents**
+  (customized builtins + custom agents — invisible to every other
+  tenant, including in the AI builder's grounding catalogs),
+  credentials, and webhook endpoint. Tables carry `tenant_id`; workflow names are
   namespaced per tenant (`PRIMARY KEY (tenant_id, name)`).
 - **API keys**: `d3bs_<key_id>_<secret>`. Lookup by public `key_id`,
   sha256(secret) compared constant-time; revocation and tenant
@@ -90,6 +92,20 @@ failed attempts are unmetered (follow-up); with no platform env set, a
 credless tenant falls through to the driver's process-env key chain
 unflagged — keep `OPENAI_API_KEY`/`D3BS_API_KEY` out of worker
 environments (operational check in the release walkthrough).
+
+## Agents + AI builder in serve mode
+
+Stored agents are tenant-scoped rows (`PRIMARY KEY (tenant_id, name)`)
+edited through `/api/agents`; the engine's resolver consults the
+tenant's rows first, so a customized `ci_failure_analyst` applies only
+to that tenant's runs. The AI builder and canvas copilot
+(`/api/builder/{plan,generate,instructions,chat}`) resolve the
+tenant's own `llm.*` credential (audited, accessor `serve:builder`)
+with the platform-managed fallback when none is stored, and meter as
+`builder.llm_complete` events. Coverage:
+`tests/integration/test_api_builder_pg.py` (grounding isolation,
+audit, generated-doc lifecycle) +
+`tests/integration/test_api_agents_pg.py` (CRUD isolation).
 
 ## Environment references in stored documents
 
