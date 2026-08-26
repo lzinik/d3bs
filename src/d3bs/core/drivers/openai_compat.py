@@ -62,7 +62,7 @@ from .native_tools import NATIVE_TOOL_NAMES, NATIVE_TOOL_SCHEMAS, NativeToolbox
 
 _log = logging.getLogger(__name__)
 
-_PY_TO_JSON = {str: "string", list: "array", bool: "boolean", float: "number", int: "integer"}
+_PY_TO_JSON = {str: "string", list: "array", bool: "boolean", float: "number", int: "integer", dict: "object"}
 
 #: short recorder name ("record_context") -> full mcp__d3bs__ name.
 _SHORT_TO_FULL = {short_tool_name(full): full for full in TOOL_MODELS}
