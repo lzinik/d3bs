@@ -8,6 +8,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Streaming copilot endpoint** (`POST /api/builder/chat/stream`):
+  the same chat turn as SSE — `mutation` frames as the model edits,
+  heartbeats during silence, then one `result` frame identical to the
+  non-streaming response (which is unchanged). Client disconnect
+  cancels the turn; completed turns meter even if undelivered.
+- `/api/stats` now includes `agents` — the merged roster count
+  (builtins ∪ stored, tenant-scoped in serve mode).
 - **Per-node model override**: agent nodes (with `agent:`) may set
   `model:` to override that agent's model for just that node — same
   configured provider/driver; the engine applies it to the resolved

@@ -20,10 +20,14 @@ is derived from run executions, and builder calls have no run.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
+from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..agents import BUILTIN_AGENTS
@@ -260,3 +264,63 @@ async def builder_chat(request: Request, body: ChatRequest) -> dict[str, Any]:
     )
     _meter("chat", llm_managed, result.get("token_usage"))
     return result
+
+
+_HEARTBEAT_SECONDS = 15.0  # module-level so tests can shrink it
+
+
+def _sse_frame(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+
+@router.post("/builder/chat/stream")
+async def builder_chat_stream(request: Request, body: ChatRequest) -> StreamingResponse:
+    """The chat turn as SSE: ``mutation`` frames while the model edits,
+    then one ``result`` frame carrying the exact non-streaming response
+    body — or an ``error`` frame if the turn machinery itself crashed.
+    Pre-stream failures (auth, config) still raise real status codes."""
+    factory, llm_managed = await _runner_factory_for(request)
+    ctx = await _context_for(request)
+    queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+
+    async def run_turn() -> None:
+        try:
+            out = await chat_turn(
+                factory,
+                ctx,
+                body.doc,
+                [m.model_dump() for m in body.messages],
+                on_mutation=lambda m: queue.put_nowait(("mutation", m)),
+            )
+        except Exception as exc:  # chat_turn contract says never; belt+braces
+            _log.exception("chat stream turn crashed")
+            queue.put_nowait(("error", {"detail": str(exc)}))
+            return
+        # metered on completion even if the client vanished before the
+        # frame flushed; a cancelled turn (disconnect) is not metered.
+        _meter("chat", llm_managed, out.get("token_usage"))
+        queue.put_nowait(("result", out))
+
+    async def gen() -> AsyncIterator[str]:
+        # created here so an unconsumed response never starts an LLM turn
+        task = asyncio.create_task(run_turn())
+        try:
+            while True:
+                try:
+                    kind, payload = await asyncio.wait_for(
+                        queue.get(), _HEARTBEAT_SECONDS
+                    )
+                except TimeoutError:
+                    yield ": hb\n\n"
+                    continue
+                yield _sse_frame(kind, payload)
+                if kind in ("result", "error"):
+                    return
+        finally:
+            task.cancel()  # disconnect stops the turn; no-op when done
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+    )

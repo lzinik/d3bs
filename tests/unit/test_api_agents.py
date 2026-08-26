@@ -209,3 +209,23 @@ async def test_agents_endpoints_require_auth(tmp_path: Path) -> None:
         ]:
             resp = await client.request(method, url)
             assert resp.status_code == 401, (method, url)
+
+
+async def test_stats_agents_count(tmp_path: Path) -> None:
+    """/api/stats carries the merged roster count: builtins, +1 per new
+    custom agent, unchanged when a stored row shadows a builtin."""
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        base = (await client.get("/api/stats", headers=AUTH)).json()
+        assert base["agents"] == len(BUILTIN_AGENTS)
+
+        resp = await client.put("/api/agents/my_helper", headers=AUTH, json=PUT_BODY)
+        assert resp.status_code == 200
+        stats = (await client.get("/api/stats", headers=AUTH)).json()
+        assert stats["agents"] == len(BUILTIN_AGENTS) + 1
+
+        builtin = next(iter(BUILTIN_AGENTS))
+        resp = await client.put(f"/api/agents/{builtin}", headers=AUTH, json=PUT_BODY)
+        assert resp.status_code == 200
+        stats = (await client.get("/api/stats", headers=AUTH)).json()
+        assert stats["agents"] == len(BUILTIN_AGENTS) + 1  # shadow: no double-count

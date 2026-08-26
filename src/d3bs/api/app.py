@@ -19,6 +19,7 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, Request
 
+from ..agents import BUILTIN_AGENTS
 from ..core.log import log_event
 from ..core.workflow.scheduler import WakeScheduler
 from ..workflow_runtime import WorkflowRuntime, build_runtime, resolve_config_lenient
@@ -199,8 +200,17 @@ def create_app(
 
     @app.get("/api/stats", dependencies=[Depends(require_token)])
     async def stats(request: Request) -> dict[str, object]:
-        counts = await runs.store_for(request).run_status_counts()
-        return {"runs_by_status": counts, "total": sum(counts.values())}
+        store = runs.store_for(request)
+        counts = await store.run_status_counts()
+        stored = await store.list_agents()
+        # roster semantics, matching /api/agents: stored ∪ builtins,
+        # an overriding stored agent counted once.
+        agents = len({row.name for row in stored} | set(BUILTIN_AGENTS))
+        return {
+            "runs_by_status": counts,
+            "total": sum(counts.values()),
+            "agents": agents,
+        }
 
     @app.get("/api/usage", dependencies=[Depends(require_token)])
     async def usage(

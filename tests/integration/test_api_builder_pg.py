@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from ..unit.test_api_events import _read_frames
 from ..unit.test_builder import ScriptedBuilderRunner, _ir_dump
 from ..unit.test_builder_chat import DOC as CHAT_DOC
 from .conftest import _auth, _client
@@ -185,3 +186,31 @@ async def test_generated_doc_lifecycle_is_tenant_scoped(
             assert a["source"] == "stored" and g["source"] == "stored"
     finally:
         del serve_app.state.builder_stage_runner
+
+
+async def test_chat_stream_endpoint_over_serve(
+    serve_app: Any, two_tenants: dict[str, str]
+) -> None:
+    """The streaming chat endpoint works under serve-mode tenancy: the
+    scripted factory's tool calls hit real GraphSession verbs, so
+    mutation frames flow before the result frame."""
+    acme = _auth(two_tenants["acme"])
+    factory = CapturingChatFactory(
+        script=[("add_node", {"id": "wait", "kind": "timer", "duration": "5m"})]
+    )
+    serve_app.state.builder_runner_factory = factory
+    try:
+        async with _client(serve_app) as client:
+            body = {"messages": [{"role": "user", "content": "add a timer"}], "doc": CHAT_DOC}
+            async with client.stream(
+                "POST", "/api/builder/chat/stream", headers=acme, json=body
+            ) as resp:
+                assert resp.status_code == 200
+                frames = await _read_frames(resp.aiter_lines(), until="result")
+    finally:
+        del serve_app.state.builder_runner_factory
+    kinds = [k for k, _ in frames if k != "heartbeat"]
+    assert kinds == ["mutation", "result"]
+    result = frames[-1][1]
+    assert result["changed"] is True
+    assert result["mutations"] == [{"tool": "add_node", "summary": "added timer node wait"}]

@@ -81,3 +81,26 @@ async def test_actions_catalog_in_serve_mode(
         ).json()
         names = {a["name"] for a in body["actions"]}
         assert "workspace.setup" in names  # builtin registry, no runtime object
+
+
+async def test_stats_agents_tenant_scoped(
+    serve_app: Any, two_tenants: dict[str, str]
+) -> None:
+    """The /api/stats agents count is the calling tenant's roster only
+    (delta-asserted so residue from sibling tests cannot skew it)."""
+    from d3bs.agents import BUILTIN_AGENTS
+
+    acme, globex = _auth(two_tenants["acme"]), _auth(two_tenants["globex"])
+    async with _client(serve_app) as client:
+        before_acme = (await client.get("/api/stats", headers=acme)).json()["agents"]
+        before_globex = (await client.get("/api/stats", headers=globex)).json()["agents"]
+        assert before_acme >= len(BUILTIN_AGENTS)  # builtins ground every roster
+
+        resp = await client.put(
+            "/api/agents/stats_counter_probe", headers=acme, json=PUT_BODY
+        )
+        assert resp.status_code == 200
+        after_acme = (await client.get("/api/stats", headers=acme)).json()["agents"]
+        after_globex = (await client.get("/api/stats", headers=globex)).json()["agents"]
+    assert after_acme == before_acme + 1
+    assert after_globex == before_globex  # invisible across the fence
