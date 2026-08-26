@@ -94,7 +94,7 @@ entries, existing image tag) are detected and skipped.
 | `d3bs workflow status <run>` | Show run state, node executions, counters. |
 | `d3bs workflow resume <run>` | Resume a parked/interrupted run. |
 | `d3bs workflow watch` | Run the wake scheduler loop (headless mode only — `d3bs web` embeds it). |
-| `d3bs workflow export <name>` | Export a pack (`--formats claude,generic,codex,gemini`). |
+| `d3bs workflow export <name>` | Export a pack (`--format claude,generic,codex,gemini`). |
 | `d3bs tenant create/list` | Hosted-mode tenant administration. |
 | `d3bs tenant key-issue/key-revoke` | Issue/revoke per-tenant API keys. |
 | `d3bs tenant cred-set/cred-list/cred-delete` | Manage per-tenant encrypted credentials. |
