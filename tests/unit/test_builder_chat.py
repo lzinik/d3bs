@@ -19,6 +19,7 @@ from d3bs.core.pipeline import StageResult
 from d3bs.core.toolcore import SessionTool
 
 from .test_api_auth import TOKEN, make_client, make_runtime_builder  # noqa: F401
+from .test_api_events import _read_frames
 from .test_api_runs import AUTH, _registry
 from .test_openai_compat_driver import _driver_with, _resp, _spec, _stage, _tc
 
@@ -451,3 +452,115 @@ async def test_sdk_tool_server_registers_extra_tools() -> None:
     assert {"add_node", "connect_edge", "validate_graph"} <= names
     # whitelist-empty: no recorders registered, ONLY the session tools
     assert len(names) == 10
+
+
+# ---------------------------------------------------------------------------
+#  Streaming: on_mutation hook + /api/builder/chat/stream
+# ---------------------------------------------------------------------------
+
+
+def test_record_invokes_on_mutation_and_survives_observer_errors() -> None:
+    from d3bs.core.builder_chat import AddNodeArgs
+
+    seen: list[dict[str, str]] = []
+    s = GraphSession(DOC, CTX, on_mutation=seen.append)
+    s.add_node(AddNodeArgs(id="wait", kind="timer", duration="5m"))
+    assert seen == [{"tool": "add_node", "summary": "added timer node wait"}]
+    seen[0]["tool"] = "hacked"  # the observer gets a copy
+    assert s.mutations[0]["tool"] == "add_node"
+
+    def boom(m: dict[str, str]) -> None:
+        raise RuntimeError("observer crashed")
+
+    s2 = GraphSession(DOC, CTX, on_mutation=boom)
+    msg = s2.add_node(AddNodeArgs(id="wait", kind="timer", duration="5m"))
+    assert "Added timer node" in msg and s2.changed  # verb unaffected
+
+
+async def test_chat_turn_streams_mutations_in_order() -> None:
+    runner = ScriptedChatRunner(
+        [
+            ("add_node", {"id": "wait", "kind": "timer", "duration": "5m"}),
+            ("connect_edge", {"from": "check", "to": "wait"}),
+        ],
+        reply="Added a polling loop.",
+    )
+    seen: list[dict[str, str]] = []
+    result = await chat_turn(
+        runner.factory,
+        CTX,
+        DOC,
+        [{"role": "user", "content": "poll"}],
+        on_mutation=seen.append,
+    )
+    assert len(seen) == 2 and seen == result["mutations"]
+
+
+async def test_chat_stream_endpoint_frames(tmp_path: Path) -> None:
+    runner = ScriptedChatRunner(
+        [
+            ("add_node", {"id": "wait", "kind": "timer", "duration": "5m"}),
+            ("connect_edge", {"from": "check", "to": "wait"}),
+        ],
+        reply="Added a polling loop.",
+    )
+    app = _app(tmp_path, runner.factory)
+    body = {"messages": [{"role": "user", "content": "poll"}], "doc": DOC}
+    async with app.router.lifespan_context(app), make_client(app) as client, client.stream(
+        "POST", "/api/builder/chat/stream", headers=AUTH, json=body
+    ) as resp:
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        frames = await _read_frames(resp.aiter_lines(), until="result")
+    kinds = [k for k, _ in frames if k != "heartbeat"]
+    assert kinds == ["mutation", "mutation", "result"]
+    assert frames[0][1] == {"tool": "add_node", "summary": "added timer node wait"}
+    result = frames[-1][1]
+    assert result["changed"] is True and result["reply"] == "Added a polling loop."
+    assert [m["tool"] for m in result["mutations"]] == ["add_node", "connect_edge"]
+    assert result["token_usage"] == {"input_tokens": 10, "output_tokens": 5}
+
+
+async def test_chat_stream_error_frame(tmp_path: Path, monkeypatch: Any) -> None:
+    async def crash(*a: Any, **kw: Any) -> dict[str, Any]:
+        raise RuntimeError("machinery broke")
+
+    monkeypatch.setattr("d3bs.api.builder.chat_turn", crash)
+    app = _app(tmp_path, ScriptedChatRunner([]).factory)
+    body = {"messages": [{"role": "user", "content": "x"}], "doc": DOC}
+    async with app.router.lifespan_context(app), make_client(app) as client, client.stream(
+        "POST", "/api/builder/chat/stream", headers=AUTH, json=body
+    ) as resp:
+        assert resp.status_code == 200  # already streaming; error rides a frame
+        frames = await _read_frames(resp.aiter_lines(), until="error")
+    assert frames[-1] == ("error", {"detail": "machinery broke"})
+
+
+async def test_chat_stream_heartbeat(tmp_path: Path, monkeypatch: Any) -> None:
+    import asyncio
+
+    class SlowChatRunner(ScriptedChatRunner):
+        async def __call__(self, stage: Any, spec: Any, inputs: Any, sandbox: Any) -> Any:
+            await asyncio.sleep(0.1)
+            return await super().__call__(stage, spec, inputs, sandbox)
+
+    monkeypatch.setattr("d3bs.api.builder._HEARTBEAT_SECONDS", 0.02)
+    runner = SlowChatRunner([], reply="Slow thoughts.")
+    app = _app(tmp_path, runner.factory)
+    body = {"messages": [{"role": "user", "content": "x"}], "doc": DOC}
+    async with app.router.lifespan_context(app), make_client(app) as client, client.stream(
+        "POST", "/api/builder/chat/stream", headers=AUTH, json=body
+    ) as resp:
+        frames = await _read_frames(resp.aiter_lines(), until="result")
+    assert ("heartbeat", None) in frames  # kept alive during model silence
+    assert frames[-1][1]["reply"] == "Slow thoughts."
+
+
+async def test_chat_stream_requires_token(tmp_path: Path) -> None:
+    app = _app(tmp_path, ScriptedChatRunner([]).factory)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        resp = await client.post(
+            "/api/builder/chat/stream",
+            json={"messages": [{"role": "user", "content": "x"}], "doc": DOC},
+        )
+        assert resp.status_code == 401

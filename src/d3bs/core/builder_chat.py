@@ -130,10 +130,16 @@ class EmptyArgs(BaseModel):
 class GraphSession:
     """The caller-owned working document for one chat turn."""
 
-    def __init__(self, doc: dict[str, Any], ctx: BuilderContext) -> None:
+    def __init__(
+        self,
+        doc: dict[str, Any],
+        ctx: BuilderContext,
+        on_mutation: Callable[[dict[str, str]], None] | None = None,
+    ) -> None:
         self.doc: dict[str, Any] = copy.deepcopy(doc)
         self.ctx = ctx
         self.mutations: list[dict[str, str]] = []
+        self._on_mutation = on_mutation
 
     # -- helpers -------------------------------------------------------
 
@@ -154,7 +160,13 @@ class GraphSession:
         return None
 
     def _record(self, tool: str, summary: str) -> None:
-        self.mutations.append({"tool": tool, "summary": summary})
+        mutation = {"tool": tool, "summary": summary}
+        self.mutations.append(mutation)
+        if self._on_mutation is not None:
+            try:
+                self._on_mutation(dict(mutation))
+            except Exception:  # an observer must never corrupt the turn
+                _log.exception("on_mutation observer failed")
 
     def _error_count_line(self) -> str:
         errors, structured = validate_generated(self.doc, self.ctx)
@@ -637,10 +649,13 @@ async def chat_turn(
     ctx: BuilderContext,
     doc: dict[str, Any],
     messages: list[dict[str, str]],
+    *,
+    on_mutation: Callable[[dict[str, str]], None] | None = None,
 ) -> dict[str, Any]:
     """Run one copilot turn; never raises for model/driver failures —
-    applied mutations always survive into the response."""
-    session = GraphSession(doc, ctx)
+    applied mutations always survive into the response. ``on_mutation``
+    observes each recorded mutation as it happens (the streaming hook)."""
+    session = GraphSession(doc, ctx, on_mutation)
     tools = build_graph_tools(session)
     runner = runner_factory(tools)
     stage = StageSpec(id="builder_chat", agent="__copilot__", outputs=[])

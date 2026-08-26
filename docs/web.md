@@ -107,4 +107,8 @@ generate → needs-setup; `/api/builder/*`), and the canvas copilot
 (`/api/builder/chat`, per-turn revert). All verified live in the
 browser against real models; hosted-mode isolation covered by
 `tests/integration/test_api_agents_pg.py` and
-`tests/integration/test_api_builder_pg.py`.
+`tests/integration/test_api_builder_pg.py`. The copilot turn also
+streams (`POST /api/builder/chat/stream`: `mutation` frames live, then
+one `result` frame identical to the non-streaming body), and
+`/api/stats` carries the merged agents-roster count for the Overview
+tile.
