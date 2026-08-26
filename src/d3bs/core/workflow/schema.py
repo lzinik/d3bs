@@ -43,7 +43,18 @@ REQUIRED_INPUT = "!required"
 
 
 class WorkflowValidationError(ConfigError):
-    """A workflow document failed schema or graph validation."""
+    """A workflow document failed schema or graph validation.
+
+    ``structured`` carries anchored entries for UI consumption:
+    ``{loc, msg, type, node_id?, edge_index?, field?}`` — additive
+    alongside the flat message (which stays the canonical str form).
+    """
+
+    def __init__(
+        self, message: str, *, structured: list[dict[str, Any]] | None = None
+    ) -> None:
+        super().__init__(message)
+        self.structured: list[dict[str, Any]] = structured or []
 
 
 def parse_duration(text: str) -> float:
@@ -333,6 +344,95 @@ class WorkflowDoc(BaseModel):
 
 
 # ----------------------------------------------------------------------
+#  Structured validation errors (anchored for the editor UI)
+# ----------------------------------------------------------------------
+
+#: Graph-validator messages -> anchors. These regexes live NEXT TO the
+#: message strings they parse (raised in ``_validate_graph`` above) so
+#: they evolve together; an unmatched message degrades to an entry with
+#: all anchors None — never an error.
+_EDGE_MSG_RE = re.compile(r"edge\[(\d+)\]")
+_START_MSG_RE = re.compile(r"start node '([a-z][a-z0-9_]*)'")
+_NAME_LIST_RE = re.compile(r"'([a-z][a-z0-9_]*)'")
+
+
+def _expand_graph_message(
+    msg: str, *, loc: tuple[Any, ...], typ: str
+) -> list[dict[str, Any]]:
+    """Anchor one model-level (graph) error message; list-shaped
+    messages (duplicate/unreachable ids) expand to one entry per id."""
+
+    def entry(**over: Any) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "loc": list(loc),
+            "msg": msg,
+            "type": typ,
+            "node_id": None,
+            "edge_index": None,
+            "field": None,
+        }
+        base.update(over)
+        return base
+
+    m = _EDGE_MSG_RE.search(msg)
+    if m:
+        return [entry(edge_index=int(m.group(1)))]
+    m = _START_MSG_RE.search(msg)
+    if m:
+        return [entry(field="start")]
+    for marker in ("duplicate node ids:", "unreachable nodes:"):
+        if marker in msg:
+            names = _NAME_LIST_RE.findall(msg.split(marker, 1)[1])
+            if names:
+                return [entry(node_id=n) for n in names]
+    return [entry()]
+
+
+def structured_errors(
+    exc: ValidationError, raw: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Map a pydantic ``ValidationError`` over ``raw`` (the pre-
+    validation dict) to anchored entries. Never raises."""
+    nodes = raw.get("nodes") if isinstance(raw, dict) else None
+    out: list[dict[str, Any]] = []
+    for err in exc.errors(include_url=False):
+        loc = tuple(err.get("loc", ()))
+        msg = str(err.get("msg", ""))
+        typ = str(err.get("type", ""))
+        entry: dict[str, Any] = {
+            "loc": list(loc),
+            "msg": msg,
+            "type": typ,
+            "node_id": None,
+            "edge_index": None,
+            "field": None,
+        }
+        if len(loc) >= 2 and loc[0] == "nodes" and isinstance(loc[1], int):
+            idx = loc[1]
+            if isinstance(nodes, list) and idx < len(nodes) and isinstance(nodes[idx], dict):
+                nid = nodes[idx].get("id")
+                entry["node_id"] = nid if isinstance(nid, str) else None
+            entry["field"] = ".".join(str(x) for x in loc[2:]) or None
+            out.append(entry)
+        elif len(loc) >= 2 and loc[0] == "edges" and isinstance(loc[1], int):
+            entry["edge_index"] = loc[1]
+            entry["field"] = ".".join(str(x) for x in loc[2:]) or None
+            out.append(entry)
+        elif loc and loc[0] in ("limits", "trigger"):
+            entry["field"] = ".".join(str(x) for x in loc)
+            out.append(entry)
+        elif loc and loc[0] not in ("nodes", "edges"):
+            # doc-level field errors (workflow, version, description, ...)
+            entry["field"] = ".".join(str(x) for x in loc)
+            out.append(entry)
+        else:
+            # model-level graph errors arrive with loc=() (or bare
+            # ('nodes',)/('edges',)); parse the message.
+            out.extend(_expand_graph_message(msg, loc=loc, typ=typ))
+    return out
+
+
+# ----------------------------------------------------------------------
 #  Loaders
 # ----------------------------------------------------------------------
 
@@ -342,7 +442,10 @@ def load_workflow_doc(raw: dict[str, Any]) -> WorkflowDoc:
     try:
         return WorkflowDoc.model_validate(raw)
     except ValidationError as e:
-        raise WorkflowValidationError(f"invalid workflow document: {e}") from e
+        raise WorkflowValidationError(
+            f"invalid workflow document: {e}",
+            structured=structured_errors(e, raw),
+        ) from e
 
 
 def load_workflow_yaml_text(text: str) -> WorkflowDoc:
