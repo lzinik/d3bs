@@ -1,0 +1,196 @@
+"""Builder API: describe → plan → generate a workflow; draft agent
+instructions.
+
+The builder runs on whatever LLM the caller's mode resolves to — the
+web runtime's configured driver, or (serve) the tenant's BYO
+credential with the platform-managed fallback — through the exact
+StageRunner seam agent nodes use. A test seam
+(``app.state.builder_stage_runner``) injects a scripted runner in CI.
+
+Vendor-neutrality: this module imports ``d3bs.workflow_runtime`` and
+``d3bs.tenant_runtime`` (both SDK-free and hosted-free at module
+level — drivers and hosted imports are lazy inside functions) and
+nothing from ``d3bs.hosted`` — the AST gate holds.
+
+Metering v1: every builder LLM call emits a structured
+``builder.llm_complete`` log event (purpose, llm_managed, token
+counts). It deliberately does NOT write usage rows — ``usage_summary``
+is derived from run executions, and builder calls have no run.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from ..agents import BUILTIN_AGENTS
+from ..core.agent_loader import derive_parameters
+from ..core.builder import BuilderContext, BuilderError, BuilderService
+from ..core.log import log_event
+from ..workflows import list_templates
+from .auth import require_token
+from .runs import store_for
+
+_log = logging.getLogger(__name__)
+
+router = APIRouter(dependencies=[Depends(require_token)])
+
+_FEWSHOT_TEMPLATES = ("pr_triage_hook", "ci_watch_diagnose")
+
+
+class PlanRequest(BaseModel):
+    description: str = Field(min_length=1, max_length=20_000)
+
+
+class GenerateRequest(BaseModel):
+    description: str = Field(min_length=1, max_length=20_000)
+    plan: dict[str, Any] | None = None
+
+
+class InstructionsAgentContext(BaseModel):
+    name: str | None = None
+    parameters: list[str] = Field(default_factory=list)
+    tools: list[str] = Field(default_factory=list)
+    current_instructions: str | None = None
+
+
+class InstructionsRequest(BaseModel):
+    description: str = Field(min_length=1, max_length=20_000)
+    agent: InstructionsAgentContext = Field(default_factory=InstructionsAgentContext)
+
+
+async def _stage_runner_for(request: Request) -> tuple[Any, bool]:
+    """(stage_runner, llm_managed) for this request's mode."""
+    seam = getattr(request.app.state, "builder_stage_runner", None)
+    if seam is not None:
+        return seam, False
+    from ..workflow_runtime import build_stage_runner
+
+    if request.app.state.mode == "serve":
+        from ..tenant_runtime import resolve_tenant_config
+
+        principal = request.state.principal
+        config, llm_managed = await resolve_tenant_config(
+            principal.tenant_id,
+            request.app.state.cred_store,
+            accessor="serve:builder",
+        )
+        return build_stage_runner(config), llm_managed
+    return build_stage_runner(request.app.state.runtime.config), False
+
+
+async def _context_for(request: Request) -> BuilderContext:
+    """The generation grounding: merged agents, actions, few-shots."""
+    store = store_for(request)
+    stored = {row.name: row for row in await store.list_agents()}
+    agents: list[dict[str, Any]] = []
+    for name, row in stored.items():
+        agents.append(
+            {
+                "name": name,
+                "description": row.description,
+                "parameters": derive_parameters(row.prompt_template),
+                "tools": list(row.tools),
+            }
+        )
+    for name, b in BUILTIN_AGENTS.items():
+        if name in stored:
+            continue
+        agents.append(
+            {
+                "name": name,
+                "description": b["description"],
+                "parameters": list(b["parameters"]),
+                "tools": list(b["tools"]),
+            }
+        )
+
+    if request.app.state.mode == "serve":
+        from ..core.workflow.actions import ActionRegistry
+        from ..core.workflow.builtin_actions import register_builtin_actions
+
+        registry = ActionRegistry()
+        register_builtin_actions(registry)
+    else:
+        registry = request.app.state.runtime.registry
+    actions = [
+        {
+            "name": n,
+            "description": registry.get(n).description,
+            "idempotent": registry.get(n).idempotent,
+        }
+        for n in registry.names()
+    ]
+
+    templates = [
+        (t["name"], t["yaml"])
+        for t in list_templates()
+        if t["name"] in _FEWSHOT_TEMPLATES
+    ]
+    return BuilderContext(agents=agents, actions=actions, templates=templates)
+
+
+async def _service_for(request: Request) -> tuple[BuilderService, bool]:
+    stage_runner, llm_managed = await _stage_runner_for(request)
+
+    async def context_provider() -> BuilderContext:
+        return await _context_for(request)
+
+    return BuilderService(stage_runner, context_provider), llm_managed
+
+
+def _meter(purpose: str, llm_managed: bool, usage: dict[str, Any] | None) -> None:
+    usage = usage or {}
+    log_event(
+        _log,
+        logging.INFO,
+        "builder.llm_complete",
+        purpose=purpose,
+        llm_managed=llm_managed,
+        token_input=usage.get("input_tokens", 0),
+        token_output=usage.get("output_tokens", 0),
+    )
+
+
+@router.post("/builder/plan")
+async def builder_plan(request: Request, body: PlanRequest) -> dict[str, Any]:
+    service, llm_managed = await _service_for(request)
+    try:
+        result = await service.plan(body.description)
+    except BuilderError as exc:
+        raise HTTPException(status_code=502, detail=f"builder failed: {exc}") from exc
+    _meter("plan", llm_managed, result.get("token_usage"))
+    return result
+
+
+@router.post("/builder/generate")
+async def builder_generate(request: Request, body: GenerateRequest) -> dict[str, Any]:
+    service, llm_managed = await _service_for(request)
+    try:
+        result = await service.generate(body.description, body.plan)
+    except BuilderError as exc:
+        raise HTTPException(status_code=502, detail=f"builder failed: {exc}") from exc
+    _meter("generate", llm_managed, result.get("token_usage"))
+    return result
+
+
+@router.post("/builder/instructions")
+async def builder_instructions(
+    request: Request, body: InstructionsRequest
+) -> dict[str, Any]:
+    service, llm_managed = await _service_for(request)
+    try:
+        result = await service.instructions(
+            body.description,
+            agent_name=body.agent.name,
+            parameters=body.agent.parameters,
+            tools=body.agent.tools,
+            current_instructions=body.agent.current_instructions,
+        )
+    except BuilderError as exc:
+        raise HTTPException(status_code=502, detail=f"builder failed: {exc}") from exc
+    _meter("instructions", llm_managed, result.get("token_usage"))
+    return result

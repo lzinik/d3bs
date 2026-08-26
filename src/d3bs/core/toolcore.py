@@ -29,6 +29,9 @@ from pydantic import BaseModel, ValidationError
 
 from .sandbox import Sandbox
 from .tools import (
+    BUILDER_GRAPH_TOOL_NAME,
+    BUILDER_INSTRUCTIONS_TOOL_NAME,
+    BUILDER_PLAN_TOOL_NAME,
     CI_DIAGNOSIS_TOOL_NAME,
     COMMENT_DECISION_TOOL_NAME,
     CONTEXT_TOOL_NAME,
@@ -36,6 +39,7 @@ from .tools import (
     MR_METADATA_TOOL_NAME,
     RUN_TESTS_TOOL_NAME,
     TICKET_ANALYSIS_TOOL_NAME,
+    AgentInstructionsArgs,
     CIDiagnosisArgs,
     CommentDecisionArgs,
     ContextArgs,
@@ -43,6 +47,8 @@ from .tools import (
     MRMetadataArgs,
     RunTestsArgs,
     TicketAnalysisArgs,
+    WorkflowGraphArgs,
+    WorkflowPlanArgs,
 )
 
 _log = logging.getLogger(__name__)
@@ -143,6 +149,9 @@ TOOL_MODELS: dict[str, type[BaseModel]] = {
     ESCALATION_TOOL_NAME: EscalationArgs,
     RUN_TESTS_TOOL_NAME: RunTestsArgs,
     CI_DIAGNOSIS_TOOL_NAME: CIDiagnosisArgs,
+    BUILDER_PLAN_TOOL_NAME: WorkflowPlanArgs,
+    BUILDER_GRAPH_TOOL_NAME: WorkflowGraphArgs,
+    BUILDER_INSTRUCTIONS_TOOL_NAME: AgentInstructionsArgs,
 }
 
 #: How each recorder mutates the capture. `run_tests` is not a recorder.
@@ -153,6 +162,9 @@ RECORDER_BEHAVIOR: dict[str, RecorderBehavior] = {
     COMMENT_DECISION_TOOL_NAME: "append_decisions",
     ESCALATION_TOOL_NAME: "escalate",
     CI_DIAGNOSIS_TOOL_NAME: "record",
+    BUILDER_PLAN_TOOL_NAME: "record",
+    BUILDER_GRAPH_TOOL_NAME: "record",
+    BUILDER_INSTRUCTIONS_TOOL_NAME: "record",
 }
 
 #: Shallow argument shapes shown to the LLM (see module docstring for why
@@ -200,6 +212,31 @@ TOOL_SCHEMAS: dict[str, dict[str, type]] = {
         "suggested_commands": list,
         "confidence": str,
     },
+    BUILDER_PLAN_TOOL_NAME: {
+        "summary": str,
+        "trigger_type": str,
+        "trigger_provider": str,
+        "steps": list,
+        "assumptions": list,
+        "clarifying_questions": list,
+    },
+    BUILDER_GRAPH_TOOL_NAME: {
+        "name": str,
+        "description": str,
+        "trigger_type": str,
+        "trigger_provider": str,
+        "trigger_events": list,
+        "trigger_inputs": dict,
+        "trigger_map": dict,
+        "nodes": list,
+        "edges": list,
+        "limits": dict,
+    },
+    BUILDER_INSTRUCTIONS_TOOL_NAME: {
+        "instructions": str,
+        "suggested_tools": list,
+        "suggested_description": str,
+    },
 }
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
@@ -238,6 +275,22 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "Record the CI-failure diagnosis. Call exactly once and stop. "
         "`summary` is posted verbatim as the MR/PR comment."
     ),
+    BUILDER_PLAN_TOOL_NAME: (
+        "Record the workflow plan for user approval. Call exactly once "
+        "and stop. `steps` is an ordered list of "
+        "{description, kind: agent|action|timer, agent?, action?}; use "
+        "only agent/action names from the catalogs in the system prompt."
+    ),
+    BUILDER_GRAPH_TOOL_NAME: (
+        "Record the complete workflow graph. Call exactly once and stop. "
+        "The exact node/edge shape, the catalogs, and worked examples "
+        "are in the system prompt; if you were given validation errors, "
+        "re-record the FULL corrected graph."
+    ),
+    BUILDER_INSTRUCTIONS_TOOL_NAME: (
+        "Record the drafted agent instructions (a Jinja2 template using "
+        "{{ parameter }} variables). Call exactly once and stop."
+    ),
 }
 
 # Table-consistency sanity check (import time, cheap):
@@ -269,8 +322,11 @@ async def execute_recorder(
             CONTEXT_TOOL_NAME: "Context recorded.",
             MR_METADATA_TOOL_NAME: "MR metadata recorded.",
             CI_DIAGNOSIS_TOOL_NAME: "Diagnosis recorded.",
+            BUILDER_PLAN_TOOL_NAME: "Plan recorded.",
+            BUILDER_GRAPH_TOOL_NAME: "Workflow graph recorded.",
+            BUILDER_INSTRUCTIONS_TOOL_NAME: "Instructions recorded.",
         }
-        return ok_payload(titles[full_name])
+        return ok_payload(titles.get(full_name, "Recorded."))
     if behavior == "append_decisions":
         assert isinstance(result, CommentDecisionArgs)
         decisions = capture.outputs.setdefault("decisions", [])

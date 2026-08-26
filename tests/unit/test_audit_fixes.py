@@ -70,7 +70,8 @@ async def test_tool_server_with_none_registers_all() -> None:
     cap = ToolCallCapture()
     mcp_servers, _ = build_tool_server(cap, sandbox=None, allowed_tools=None)
     names = await _server_tool_names(mcp_servers)
-    assert len(names) == 7
+    # 6 recorders + run_tests + the 3 builder recorders
+    assert len(names) == 10
     assert "record_ticket_analysis" in names
     assert "run_tests" in names
 

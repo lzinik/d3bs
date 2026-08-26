@@ -34,6 +34,9 @@ COMMENT_DECISION_TOOL_NAME = _PREFIX + "record_comment_decision"
 ESCALATION_TOOL_NAME = _PREFIX + "record_escalation_decision"
 RUN_TESTS_TOOL_NAME = _PREFIX + "run_tests"
 CI_DIAGNOSIS_TOOL_NAME = _PREFIX + "record_ci_diagnosis"
+BUILDER_PLAN_TOOL_NAME = _PREFIX + "record_workflow_plan"
+BUILDER_GRAPH_TOOL_NAME = _PREFIX + "record_workflow_graph"
+BUILDER_INSTRUCTIONS_TOOL_NAME = _PREFIX + "record_agent_instructions"
 
 
 # ----------------------------------------------------------------------------
@@ -367,6 +370,103 @@ class RunTestsArgs(BaseModel):
     timeout_seconds: float = Field(default=300.0)
 
 
+# ----------------------------------------------------------------------------
+#  AI-builder recorders (plan / graph IR / instructions)
+# ----------------------------------------------------------------------------
+
+_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+class PlanStep(BaseModel):
+    """One step of a workflow plan (shown to the user for approval)."""
+
+    description: str = Field(..., min_length=1)
+    kind: Literal["agent", "action", "timer"]
+    #: Suggested agent name (agent steps) — must come from the catalog.
+    agent: str = ""
+    #: Suggested action name (action steps) — must come from the catalog.
+    action: str = ""
+
+
+class WorkflowPlanArgs(BaseModel):
+    """Arguments to `record_workflow_plan`."""
+
+    summary: str = Field(..., min_length=1)
+    trigger_type: Literal["manual", "webhook"] = "manual"
+    trigger_provider: str = ""
+    steps: list[PlanStep] = Field(..., min_length=1)
+    assumptions: list[str] = Field(default_factory=list)
+    clarifying_questions: list[str] = Field(default_factory=list)
+
+
+class IRNode(BaseModel):
+    """Flat, LLM-facing node — compiled server-side into a NodeSpec.
+
+    `params` routes to `inputs` (agent) or `with` (action) by kind; the
+    compiler drops fields banned for the kind rather than erroring, and
+    the real schema validates the result.
+    """
+
+    id: str = Field(..., min_length=1)
+    kind: Literal["agent", "action", "timer"]
+    agent: str = ""
+    action: str = ""
+    duration: str = ""
+    params: dict[str, str] = Field(default_factory=dict)
+    retry_max: int | None = Field(default=None, ge=0)
+    retry_backoff_seconds: float | None = Field(default=None, ge=0)
+    timeout_seconds: float | None = Field(default=None, gt=0)
+    edge_mode: Literal["", "all", "first"] = ""
+    outputs: list[str] = Field(default_factory=list)
+
+
+class IREdge(BaseModel):
+    """Flat edge; `to` may be a node id or done/failed/escalated."""
+
+    from_: str = Field(..., alias="from", min_length=1)
+    to: str = Field(..., min_length=1)
+    if_: str = Field(default="", alias="if")
+    max_fires: int | None = Field(default=None, ge=1)
+
+    model_config = {"populate_by_name": True}
+
+
+class WorkflowGraphArgs(BaseModel):
+    """Arguments to `record_workflow_graph` — the whole graph IR."""
+
+    name: str = Field(..., min_length=1)
+    description: str = ""
+    trigger_type: Literal["manual", "webhook"] = "manual"
+    trigger_provider: str = ""
+    trigger_events: list[str] = Field(default_factory=list)
+    #: input name -> "!required" or a default value.
+    trigger_inputs: dict[str, str] = Field(default_factory=dict)
+    #: webhook payload extraction: input name -> "$payload.<path>".
+    trigger_map: dict[str, str] = Field(default_factory=dict)
+    nodes: list[IRNode] = Field(..., min_length=1)
+    edges: list[IREdge] = Field(..., min_length=1)
+    #: optional; the compiler fills safe defaults when omitted.
+    limits: dict[str, float | int | str] = Field(default_factory=dict)
+
+    @field_validator("name")
+    @classmethod
+    def _slug(cls, v: str) -> str:
+        if not _IDENT_RE.match(v):
+            raise ValueError(
+                "workflow name must match ^[a-z][a-z0-9_]{0,63}$ "
+                "(lowercase slug, e.g. 'ci_watchdog')"
+            )
+        return v
+
+
+class AgentInstructionsArgs(BaseModel):
+    """Arguments to `record_agent_instructions`."""
+
+    instructions: str = Field(..., min_length=1)
+    suggested_tools: list[str] = Field(default_factory=list)
+    suggested_description: str = ""
+
+
 __all__ = [
     "TICKET_ANALYSIS_TOOL_NAME",
     "CONTEXT_TOOL_NAME",
@@ -375,12 +475,21 @@ __all__ = [
     "ESCALATION_TOOL_NAME",
     "RUN_TESTS_TOOL_NAME",
     "CI_DIAGNOSIS_TOOL_NAME",
+    "BUILDER_PLAN_TOOL_NAME",
+    "BUILDER_GRAPH_TOOL_NAME",
+    "BUILDER_INSTRUCTIONS_TOOL_NAME",
     "TicketAnalysisArgs",
     "ContextArgs",
     "MRMetadataArgs",
     "CommentDecisionArgs",
     "EscalationArgs",
     "RunTestsArgs",
+    "WorkflowPlanArgs",
+    "WorkflowGraphArgs",
+    "AgentInstructionsArgs",
+    "PlanStep",
+    "IRNode",
+    "IREdge",
     "CommentClassification",
     "EscalationSeverity",
 ]
