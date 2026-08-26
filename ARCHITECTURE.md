@@ -73,7 +73,7 @@ Four pillars:
 | `src/d3bs/core/pipeline.py` | `StageSpec` / `StageResult` / the `StageRunner` callable type — the seam between orchestration and LLM execution. Drivers additionally accept constructor-injected `extra_tools` (SessionTools) for the builder path. |
 | `src/d3bs/agents/` | Built-in agent registry (`BUILTIN_AGENTS`) + Jinja2 prompt templates in `prompts/*.md`. Users edit agents in the web app: stored rows (per-tenant in hosted) shadow builtins by name; the resolver chain is stored → file overlay → builtin. |
 | `src/d3bs/core/builder.py` | AI builder v1: the flat LLM-facing IR + compiler, generate/repair loop (≤3 rounds, errors name valid alternatives), needs-setup derivation, prompt grounding. SDK-free; drives any provider through the recorder doctrine. |
-| `src/d3bs/core/builder_chat.py` | The canvas copilot: `GraphSession` + the 10-tool mutation vocabulary (SessionTools closing over the session), one-turn `chat_turn` with driver-divergence normalization (edits survive timeout/exhaustion). |
+| `src/d3bs/core/builder_chat.py` | The canvas copilot: `GraphSession` + the 10-tool mutation vocabulary (SessionTools closing over the session), one-turn `chat_turn` with driver-divergence normalization (edits survive timeout/exhaustion) and an `on_mutation` observer — the streaming hook behind `/api/builder/chat/stream`. |
 | `src/d3bs/workflows/` | Built-in workflow documents (`ticket_to_mr`, `ci_babysitter`, …) + `templates/*.yaml` (the gallery). |
 | `src/d3bs/workflow_runtime.py` | Wires ONE process-global runtime: config → providers, stage runner, agent resolver, engine over the local store. |
 | `src/d3bs/tenant_runtime.py` | Hosted mode: per-run, per-tenant runtime assembly — resolves tenant credentials (audited), builds providers/stage-runner/engine over a tenant-scoped store. |
@@ -308,7 +308,9 @@ The invariants, in one place (the legacy doc details their origin):
   customize-a-builtin (shadow row; DELETE reverts), derived template
   parameters, tool/handler/action catalogs for the editor UIs.
 - **Builder:** `/api/builder/{plan,generate,instructions,chat}` — the AI
-  builder and the canvas copilot. Mode-aware LLM resolution (web runtime
+  builder and the canvas copilot; `chat/stream` serves the same turn as
+  SSE (live `mutation` frames, then one `result` frame identical to the
+  non-streaming body). Mode-aware LLM resolution (web runtime
   config; serve = tenant credential with the managed fallback); metered
   as `builder.llm_complete` events.
 - **Runs:** list/detail/executions, resume, and **SSE live tail** — an
