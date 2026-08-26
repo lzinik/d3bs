@@ -129,6 +129,7 @@ class DefaultStageRunner:
         include_assistant_text: bool = False,
         known_secrets: list[str] | None = None,
         preferred_test_command: str = "",
+        extra_tools: list[Any] | None = None,
     ) -> None:
         self._default_model = default_model
         self._permission_mode = permission_mode
@@ -141,6 +142,9 @@ class DefaultStageRunner:
         # Including all assistant turn text in StageResult.outputs bloats logs
         # and isn't used by any current pipeline stage. Opt-in only.
         self._include_assistant_text = include_assistant_text
+        # Caller-owned session tools (copilot canvas editing). A runner
+        # constructed with these is bound to ONE session — single-use.
+        self._extra_tools = list(extra_tools or [])
         # Provider tokens / other known secrets. Threaded into `RuntimeContext`
         # so the PostToolUse `scrub_secrets` hook can redact them from tool
         # output before the LLM's next turn ships back to Anthropic.
@@ -198,6 +202,7 @@ class DefaultStageRunner:
             sandbox,
             allowed_tools=list(rendered_spec.tools),
             preferred_test_command=self._preferred_test_command,
+            extra_tools=self._extra_tools,
         )
 
         # Merge PreCompact and Stop hooks into the handler-registry-provided hooks.
@@ -230,7 +235,10 @@ class DefaultStageRunner:
         )
         options = ClaudeAgentOptions(
             system_prompt=rendered_spec.prompt,
-            allowed_tools=list(rendered_spec.tools),
+            # Session tools ride the permission whitelist under their
+            # full MCP names — the second enforcement point.
+            allowed_tools=list(rendered_spec.tools)
+            + [f"mcp__d3bs__{t.name}" for t in self._extra_tools],
             mcp_servers=mcp_servers,
             model=rendered_spec.model or self._default_model,
             permission_mode=permission_mode,

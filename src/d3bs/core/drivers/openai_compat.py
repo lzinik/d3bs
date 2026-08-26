@@ -52,6 +52,7 @@ from ..toolcore import (
     TOOL_DESCRIPTIONS,
     TOOL_MODELS,
     TOOL_SCHEMAS,
+    SessionTool,
     ToolCallCapture,
     execute_recorder,
     payload_text,
@@ -115,6 +116,7 @@ class OpenAICompatDriver:
         request_timeout: float = 120.0,
         include_assistant_text: bool = False,
         client: httpx.AsyncClient | None = None,
+        extra_tools: list[SessionTool] | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
@@ -126,15 +128,41 @@ class OpenAICompatDriver:
         self._request_timeout = request_timeout
         self._include_assistant_text = include_assistant_text
         self._client = client  # injected = caller-owned (test seam)
+        # Caller-owned session tools (copilot canvas editing). A driver
+        # constructed with these is bound to ONE session — single-use.
+        self._extra_tools: dict[str, SessionTool] = {
+            tool.name: tool for tool in (extra_tools or [])
+        }
 
     # ------------------------------------------------------------------
 
+    def _session_tool_def(self, tool: SessionTool) -> dict[str, Any]:
+        props = {
+            field: {"type": _PY_TO_JSON[pytype]} if isinstance(pytype, type) else pytype
+            for field, pytype in tool.schema.items()
+        }
+        return {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": {"type": "object", "properties": props},
+            },
+        }
+
     def _tool_defs(self, allowed: list[str]) -> tuple[list[dict[str, Any]], set[str], set[str]]:
-        """Split the agent whitelist into (tool_defs, native_names, recorder_shorts)."""
+        """Split the agent whitelist into (tool_defs, native_names, recorder_shorts).
+
+        Caller-injected session tools are always advertised — they are
+        scoped to this runner instance, not to the agent whitelist."""
         native = {n for n in allowed if n in NATIVE_TOOL_NAMES}
         recorders = {short_tool_name(n) for n in allowed if n in TOOL_MODELS}
         defs = [_recorder_tool_def(_SHORT_TO_FULL[s]) for s in sorted(recorders)]
         defs += [_native_tool_def(n) for n in sorted(native)]
+        defs += [
+            self._session_tool_def(self._extra_tools[n])
+            for n in sorted(self._extra_tools)
+        ]
         return defs, native, recorders
 
     async def __call__(
@@ -217,6 +245,8 @@ class OpenAICompatDriver:
                 return payload_text(await execute_recorder(full, capture, args))
             if name in native_names:
                 return await toolbox.execute(name, args)
+            if name in self._extra_tools:
+                return await self._extra_tools[name].execute(args)
             return f"Error: tool {name!r} is not available to this agent."
 
         async def _drive() -> None:

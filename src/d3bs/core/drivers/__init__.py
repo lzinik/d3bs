@@ -10,6 +10,7 @@ factory branch that selects it.
 from __future__ import annotations
 
 import os
+from typing import Any
 
 from ..config import DevflowConfig
 from ..pipeline import StageRunner
@@ -25,6 +26,8 @@ def build_driver(
     *,
     known_secrets: list[str] | None = None,
     preferred_test_command: str = "",
+    extra_tools: list[Any] | None = None,
+    include_assistant_text: bool = False,
 ) -> StageRunner:
     """Build the LLM driver selected by ``config.llm.provider``.
 
@@ -42,6 +45,8 @@ def build_driver(
             default_model=config.default_model,
             known_secrets=list(known_secrets or []),
             preferred_test_command=preferred_test_command,
+            extra_tools=extra_tools,
+            include_assistant_text=include_assistant_text,
         )
     api_key = (
         config.llm.api_key
@@ -60,4 +65,6 @@ def build_driver(
         known_secrets=list(known_secrets or []),
         preferred_test_command=preferred_test_command,
         exec_timeout=config.sandbox.exec_timeout_seconds,
+        extra_tools=extra_tools,
+        include_assistant_text=include_assistant_text,
     )

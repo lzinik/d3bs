@@ -1,0 +1,402 @@
+"""Canvas copilot (D1): GraphSession verbs, session tools, chat_turn
+normalization, the chat endpoint, and extra_tools on both drivers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from d3bs.api import create_app
+from d3bs.core.builder import BuilderContext
+from d3bs.core.builder_chat import (
+    GraphSession,
+    build_graph_tools,
+    chat_turn,
+)
+from d3bs.core.pipeline import StageResult
+from d3bs.core.toolcore import SessionTool
+
+from .test_api_auth import TOKEN, make_client, make_runtime_builder  # noqa: F401
+from .test_api_runs import AUTH, _registry
+from .test_openai_compat_driver import _driver_with, _resp, _spec, _stage, _tc
+
+CTX = BuilderContext(
+    agents=[
+        {
+            "name": "ci_failure_analyst",
+            "description": "diagnose CI",
+            "parameters": ["repo_path", "mr_id", "check"],
+            "tools": [],
+        }
+    ],
+    actions=[
+        {"name": "repo.check_mr", "description": "check", "idempotent": True},
+        {"name": "repo.post_mr_comment", "description": "comment", "idempotent": False},
+    ],
+)
+
+DOC: dict[str, Any] = {
+    "workflow": "wf",
+    "description": "d",
+    "trigger": {"type": "manual", "inputs": {"mr_id": "!required"}},
+    "limits": {"max_node_executions": 20, "max_duration": "2h", "max_llm_calls": 5},
+    "nodes": [
+        {"id": "check", "type": "action", "action": "repo.check_mr", "with": {"mr_id": "$trigger.mr_id"}},
+    ],
+    "edges": [{"from": "check", "to": "done"}],
+}
+
+
+def _session() -> GraphSession:
+    return GraphSession(DOC, CTX)
+
+
+# ---------------------------------------------------------------------------
+#  GraphSession verbs
+# ---------------------------------------------------------------------------
+
+
+def test_add_node_agent_happy_and_catalog_error() -> None:
+    s = _session()
+    from d3bs.core.builder_chat import AddNodeArgs
+
+    msg = s.add_node(AddNodeArgs(id="diag", kind="agent", agent="ci_failure_analyst"))
+    assert "Added agent node 'diag'" in msg and s.changed
+    assert s.doc["nodes"][-1] == {"id": "diag", "type": "agent", "agent": "ci_failure_analyst"}
+
+    msg = s.add_node(AddNodeArgs(id="ghost", kind="agent", agent="nope"))
+    assert msg.startswith("Error") and "ci_failure_analyst" in msg  # alternatives
+    msg = s.add_node(AddNodeArgs(id="diag", kind="timer", duration="5m"))
+    assert "already exists" in msg
+    msg = s.add_node(AddNodeArgs(id="done", kind="timer", duration="5m"))
+    assert "sentinel" in msg
+
+
+def test_add_node_rejects_secret_refs() -> None:
+    s = _session()
+    from d3bs.core.builder_chat import AddNodeArgs
+
+    msg = s.add_node(
+        AddNodeArgs(id="x", kind="action", action="repo.check_mr", params={"t": "${secret:gitlab.token}"})
+    )
+    assert "not allowed" in msg and not s.changed
+
+
+def test_update_node_sparse_patch_and_clear() -> None:
+    s = _session()
+    from d3bs.core.builder_chat import UpdateNodeArgs
+
+    msg = s.update_node(UpdateNodeArgs(id="check", retry_max=2, timeout_seconds=60))
+    assert "retry" in msg and "timeout_seconds" in msg
+    node = s.doc["nodes"][0]
+    assert node["retry"] == {"max": 2} and node["timeout_seconds"] == 60
+
+    msg = s.update_node(UpdateNodeArgs(id="check", clear=["retry", "timeout_seconds"]))
+    assert "-retry" in msg
+    assert "retry" not in node and "timeout_seconds" not in node
+
+    msg = s.update_node(UpdateNodeArgs(id="ghost"))
+    assert msg.startswith("Error") and "check" in msg  # existing ids listed
+    msg = s.update_node(UpdateNodeArgs(id="check", clear=["id"]))
+    assert "cannot be cleared" in msg
+
+
+def test_update_node_params_route_by_kind() -> None:
+    s = _session()
+    from d3bs.core.builder_chat import AddNodeArgs, UpdateNodeArgs
+
+    s.add_node(AddNodeArgs(id="diag", kind="agent", agent="ci_failure_analyst"))
+    s.update_node(UpdateNodeArgs(id="diag", params={"mr_id": "$trigger.mr_id"}))
+    assert s.doc["nodes"][-1]["inputs"] == {"mr_id": "$trigger.mr_id"}
+    s.update_node(UpdateNodeArgs(id="check", params={"mr_id": "42"}))
+    assert s.doc["nodes"][0]["with"] == {"mr_id": "42"}
+
+
+def test_remove_node_drops_touching_edges_and_start() -> None:
+    s = GraphSession({**DOC, "start": "check"}, CTX)
+    from d3bs.core.builder_chat import RemoveNodeArgs
+
+    msg = s.remove_node(RemoveNodeArgs(id="check"))
+    assert "1 touching edge" in msg
+    assert s.doc["nodes"] == [] and s.doc["edges"] == []
+    assert "start" not in s.doc
+
+
+def test_rename_node_follows_edges_and_start() -> None:
+    s = GraphSession({**DOC, "start": "check"}, CTX)
+    from d3bs.core.builder_chat import RenameNodeArgs
+
+    msg = s.rename_node(RenameNodeArgs(id="check", new_id="probe"))
+    assert "Renamed" in msg
+    assert s.doc["nodes"][0]["id"] == "probe"
+    assert s.doc["edges"][0]["from"] == "probe"
+    assert s.doc["start"] == "probe"
+
+
+def test_edges_by_index_connect_update_remove() -> None:
+    s = _session()
+    from d3bs.core.builder_chat import (
+        AddNodeArgs,
+        ConnectEdgeArgs,
+        RemoveEdgeArgs,
+        UpdateEdgeArgs,
+    )
+
+    s.add_node(AddNodeArgs(id="wait", kind="timer", duration="5m"))
+    msg = s.connect_edge(ConnectEdgeArgs.model_validate({"from": "check", "to": "wait"}))
+    assert "edge index 1" in msg
+    msg = s.connect_edge(ConnectEdgeArgs.model_validate({"from": "wait", "to": "check"}))
+    assert "edge index 2" in msg
+
+    msg = s.update_edge(UpdateEdgeArgs.model_validate({"index": 2, "max_fires": 10}))
+    assert "Updated edge 2" in msg
+    assert s.doc["edges"][2]["max_fires"] == 10
+    msg = s.update_edge(UpdateEdgeArgs.model_validate({"index": 2, "clear": ["max_fires"]}))
+    assert "max_fires" not in s.doc["edges"][2]
+
+    msg = s.connect_edge(ConnectEdgeArgs.model_validate({"from": "ghost", "to": "done"}))
+    assert msg.startswith("Error") and "check" in msg
+    msg = s.remove_edge(RemoveEdgeArgs(index=9))
+    assert "out of range" in msg
+    msg = s.remove_edge(RemoveEdgeArgs(index=1))
+    assert "check -> wait" in msg and len(s.doc["edges"]) == 2
+
+
+def test_set_workflow_meta_and_provider_check() -> None:
+    s = _session()
+    from d3bs.core.builder_chat import SetWorkflowMetaArgs
+
+    msg = s.set_workflow_meta(
+        SetWorkflowMetaArgs(description="new", limits={"max_llm_calls": 9})
+    )
+    assert "description" in msg and s.doc["limits"]["max_llm_calls"] == 9
+    assert s.doc["limits"]["max_duration"] == "2h"  # merged, not replaced
+
+    msg = s.set_workflow_meta(SetWorkflowMetaArgs(trigger_provider="bitbucket"))
+    assert "bitbucket" in msg and "github" in msg  # alternatives
+
+
+def test_get_graph_and_validate_graph() -> None:
+    s = _session()
+    text = s.get_graph()
+    assert "workflow: wf" in text and "[0] check -> done" in text
+    assert s.validate_graph() == "Document is valid."
+    from d3bs.core.builder_chat import AddNodeArgs
+
+    s.add_node(AddNodeArgs(id="island", kind="timer", duration="5m"))
+    assert "unreachable" in s.validate_graph()
+
+
+# ---------------------------------------------------------------------------
+#  Session tools: deep-validation bounce + apply
+# ---------------------------------------------------------------------------
+
+
+async def test_tools_bounce_invalid_args_and_apply_valid() -> None:
+    s = _session()
+    tools = {t.name: t for t in build_graph_tools(s)}
+    assert set(tools) == {
+        "add_node", "update_node", "remove_node", "rename_node",
+        "connect_edge", "update_edge", "remove_edge", "set_workflow_meta",
+        "get_graph", "validate_graph",
+    }
+    bounce = await tools["add_node"].execute({"id": "BAD ID", "kind": "agent"})
+    assert "Invalid arguments" in bounce  # the standard recorder bounce text
+    ok = await tools["add_node"].execute(
+        {"id": "wait", "kind": "timer", "duration": "5m"}
+    )
+    assert "Added timer node" in ok
+    assert s.doc["nodes"][-1]["id"] == "wait"
+
+
+# ---------------------------------------------------------------------------
+#  chat_turn: scripted runner factory
+# ---------------------------------------------------------------------------
+
+
+class ScriptedChatRunner:
+    """Captures the injected session tools, executes a scripted tool
+    sequence against them, and returns a canned StageResult."""
+
+    def __init__(
+        self,
+        script: list[tuple[str, dict[str, Any]]],
+        *,
+        reply: str = "Done.",
+        status: str = "ok",
+        error: str | None = None,
+    ) -> None:
+        self.script = script
+        self.reply = reply
+        self.status = status
+        self.error = error
+        self.tools: dict[str, SessionTool] = {}
+        self.tool_results: list[str] = []
+        self.prompt: str = ""
+
+    def factory(self, tools: list[SessionTool]) -> Any:
+        self.tools = {t.name: t for t in tools}
+        return self
+
+    async def __call__(self, stage: Any, spec: Any, inputs: Any, sandbox: Any) -> StageResult:
+        self.prompt = spec.prompt
+        for name, args in self.script:
+            self.tool_results.append(await self.tools[name].execute(args))
+        outputs = {"assistant_text": self.reply} if self.reply else {}
+        return StageResult(
+            status=self.status,  # type: ignore[arg-type]
+            outputs=outputs,
+            error=self.error,
+            token_usage={"input_tokens": 10, "output_tokens": 5},
+        )
+
+
+async def test_chat_turn_edit() -> None:
+    runner = ScriptedChatRunner(
+        [
+            ("add_node", {"id": "wait", "kind": "timer", "duration": "10m"}),
+            ("connect_edge", {"from": "check", "to": "wait"}),
+            ("connect_edge", {"from": "wait", "to": "check", "max_fires": 50}),
+        ],
+        reply="Added a 10m polling loop.",
+    )
+    result = await chat_turn(runner.factory, CTX, DOC, [{"role": "user", "content": "poll every 10m"}])
+    assert result["changed"] is True
+    assert [m["tool"] for m in result["mutations"]] == ["add_node", "connect_edge", "connect_edge"]
+    assert result["reply"] == "Added a 10m polling loop."
+    assert result["errors"] == []
+    assert any(n["id"] == "wait" for n in result["doc"]["nodes"])
+    assert result["needs_setup"]  # changed → derived
+    # the prompt carried the current doc + transcript + catalogs
+    assert "workflow: wf" in runner.prompt
+    assert "poll every 10m" in runner.prompt
+    assert "ci_failure_analyst" in runner.prompt
+    # the ORIGINAL doc is untouched (session deep-copies)
+    assert len(DOC["nodes"]) == 1
+
+
+async def test_chat_turn_explain_only() -> None:
+    runner = ScriptedChatRunner([], reply="The loop stops because max_fires caps it.")
+    result = await chat_turn(runner.factory, CTX, DOC, [{"role": "user", "content": "why?"}])
+    assert result["changed"] is False
+    assert result["mutations"] == [] and result["needs_setup"] == []
+    assert result["doc"] == DOC
+    assert "max_fires" in result["reply"]
+
+
+async def test_chat_turn_budget_exhaustion_keeps_edits() -> None:
+    runner = ScriptedChatRunner(
+        [("add_node", {"id": "wait", "kind": "timer", "duration": "5m"})],
+        reply="",
+        status="failed",
+        error="SDK query raised: error_max_turns reached",
+    )
+    result = await chat_turn(runner.factory, CTX, DOC, [{"role": "user", "content": "x"}])
+    assert result["changed"] is True  # the applied edit survived
+    assert result["budget_exhausted"] is True
+    assert "turn budget" in result["reply"]
+    assert any(n["id"] == "wait" for n in result["doc"]["nodes"])
+
+
+async def test_chat_turn_driver_failure_keeps_edits() -> None:
+    runner = ScriptedChatRunner(
+        [("update_node", {"id": "check", "retry_max": 1})],
+        reply="",
+        status="failed",
+        error="LLM request raised: boom",
+    )
+    result = await chat_turn(runner.factory, CTX, DOC, [{"role": "user", "content": "x"}])
+    assert result["changed"] is True
+    assert result.get("budget_exhausted") is False
+    assert "boom" in result["error"]
+    assert "applied are kept" in result["reply"]
+
+
+# ---------------------------------------------------------------------------
+#  Endpoint
+# ---------------------------------------------------------------------------
+
+
+def _app(tmp_path: Path, factory: Any) -> Any:
+    app = create_app(
+        runtime_builder=make_runtime_builder(tmp_path, registry=_registry()),
+        token=TOKEN,
+    )
+    app.state.builder_runner_factory = factory
+    return app
+
+
+async def test_chat_endpoint(tmp_path: Path) -> None:
+    runner = ScriptedChatRunner(
+        [("set_workflow_meta", {"description": "clearer"})], reply="Updated the description."
+    )
+    app = _app(tmp_path, runner.factory)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        resp = await client.post(
+            "/api/builder/chat",
+            headers=AUTH,
+            json={
+                "messages": [{"role": "user", "content": "improve the description"}],
+                "doc": DOC,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["changed"] is True
+        assert body["doc"]["description"] == "clearer"
+        assert body["mutations"][0]["tool"] == "set_workflow_meta"
+        # endpoint context grounding: REAL merged agents catalog in prompt
+        assert "ci_failure_analyst" in runner.prompt
+
+        resp = await client.post("/api/builder/chat", json={"messages": [], "doc": {}})
+        assert resp.status_code in (401, 422)  # no auth first
+        resp = await client.post(
+            "/api/builder/chat", headers=AUTH, json={"messages": [], "doc": {}}
+        )
+        assert resp.status_code == 422  # min_length=1
+
+
+# ---------------------------------------------------------------------------
+#  extra_tools on the drivers
+# ---------------------------------------------------------------------------
+
+
+async def test_openai_driver_advertises_and_dispatches_extra_tools() -> None:
+    s = _session()
+    tools = build_graph_tools(s)
+    driver, requests = _driver_with(
+        [
+            _resp(tool_calls=[_tc("add_node", {"id": "wait", "kind": "timer", "duration": "5m"})]),
+            _resp(text="Added a timer."),
+        ],
+        extra_tools=tools,
+    )
+    result = await driver(
+        _stage("builder_chat"), _spec(tools=[], prompt="edit it"), {}, None
+    )
+    assert result.status == "ok"
+    assert s.doc["nodes"][-1]["id"] == "wait"  # session mutated
+    advertised = {t["function"]["name"] for t in requests[0]["tools"]}
+    assert {"add_node", "get_graph", "validate_graph"} <= advertised
+    # tool result flowed back as a tool message
+    tool_msgs = [m for m in requests[1]["messages"] if m.get("role") == "tool"]
+    assert any("Added timer node" in m["content"] for m in tool_msgs)
+
+
+async def test_sdk_tool_server_registers_extra_tools() -> None:
+    pytest.importorskip("claude_agent_sdk")
+    from d3bs.core.tool_server import build_tool_server
+    from d3bs.core.toolcore import ToolCallCapture
+
+    from .test_audit_fixes import _server_tool_names
+
+    s = _session()
+    mcp_servers, _server = build_tool_server(
+        ToolCallCapture(), None, allowed_tools=[], extra_tools=build_graph_tools(s)
+    )
+    names = set(await _server_tool_names(mcp_servers))
+    assert {"add_node", "connect_edge", "validate_graph"} <= names
+    # whitelist-empty: no recorders registered, ONLY the session tools
+    assert len(names) == 10
