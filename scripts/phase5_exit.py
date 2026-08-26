@@ -8,10 +8,15 @@ Two isolated tenants run CONCURRENTLY across 1 `d3bs serve` + 2
   C3  credential isolation, proven by the access audit + recording fakes
   C4  per-tenant idempotency (queue) + locks (single resume wins)
   C5  API scoping + SSE through the LISTEN/NOTIFY relay
+  C6  AI builder end-to-end: /api/builder/generate + /chat/stream drive
+      the REAL per-tenant OpenAI-compatible driver against a scripted
+      fake LLM endpoint (per-tenant sentinel keys asserted on the wire
+      and in the serve:builder credential audit)
 
 Adaptation (docs/hosted.md): synthetic HMAC-signed payloads + injected
-recording provider fakes + the local audit table stand in for real
-Jira/GitLab traffic and AWS Secrets Manager access auditing.
+recording provider fakes + a scripted fake LLM endpoint + the local
+audit table stand in for real Jira/GitLab/LLM traffic and AWS Secrets
+Manager access auditing.
 
 Usage: D3BS_TEST_POSTGRES_DSN=postgresql://localhost/postgres \
        python scripts/phase5_exit.py
@@ -33,6 +38,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+import fake_llm  # sibling module (scripts/ is on sys.path for both entrypoints)
 import httpx
 
 PORT = 8899
@@ -40,6 +46,65 @@ BASE = f"http://127.0.0.1:{PORT}"
 
 SECRETS = {"acme": "hook-acme-secret-0123456789", "globex": "hook-globex-secret-01234"}
 SENTINELS = {"acme": "tok-acme-sentinel-0123456789", "globex": "tok-globex-sentinel-0123"}
+#: Per-tenant llm.api_key sentinels the fake LLM must see (and no other).
+LLM_KEYS = {"acme": "fake-acme-0123456789", "globex": "fake-globex-0123456789"}
+
+#: The IR the fake LLM records via `record_workflow_graph` — valid against the
+#: serve process's REAL builtin catalogs (ci_failure_analyst / repo.check_mr).
+BUILDER_IR: dict[str, Any] = {
+    "name": "pr_watch",
+    "description": "watch a PR and diagnose CI failures",
+    "trigger_inputs": {"repo_path": "!required", "mr_id": "!required"},
+    "nodes": [
+        {
+            "id": "check",
+            "kind": "action",
+            "action": "repo.check_mr",
+            "params": {"repo_path": "$trigger.repo_path", "mr_id": "$trigger.mr_id"},
+        },
+        {
+            "id": "diagnose",
+            "kind": "agent",
+            "agent": "ci_failure_analyst",
+            "params": {
+                "repo_path": "$trigger.repo_path",
+                "mr_id": "$trigger.mr_id",
+                "check": "$nodes.check.outputs.ci_status",
+            },
+        },
+        {"id": "wait", "kind": "timer", "duration": "15m"},
+    ],
+    "edges": [
+        {
+            "from": "check",
+            "to": "diagnose",
+            "if": "$nodes.check.outputs.ci_status | default('') == 'failed'",
+        },
+        {"from": "check", "to": "done"},
+        {"from": "check", "to": "wait"},
+        {"from": "wait", "to": "check"},
+    ],
+}
+
+#: One scripted copilot canvas edit for the chat/stream leg.
+CHAT_ADD_NODE = ("add_node", {"id": "wait", "kind": "timer", "duration": "5m"})
+
+#: The document the copilot edits (uses only builtin catalog names).
+CHAT_DOC: dict[str, Any] = {
+    "workflow": "wf",
+    "description": "d",
+    "trigger": {"type": "manual", "inputs": {"mr_id": "!required"}},
+    "limits": {"max_node_executions": 20, "max_duration": "2h", "max_llm_calls": 5},
+    "nodes": [
+        {
+            "id": "check",
+            "type": "action",
+            "action": "repo.check_mr",
+            "with": {"mr_id": "$trigger.mr_id"},
+        },
+    ],
+    "edges": [{"from": "check", "to": "done"}],
+}
 
 WF_YAML = """\
 workflow: pr_triage
@@ -158,6 +223,12 @@ async def main() -> int:
         "D3BS_FAKE_PROVIDERS_LOG": str(calls_log),
         "D3BS_TENANT_RUN_ROOT": str(Path(tmpdir.name) / "tenants"),
     }
+    # The scripted LLM endpoint the serve process's real driver will call;
+    # started before provisioning so cred-set can point llm.base_url at it.
+    fake = fake_llm.FakeOpenAIServer(
+        graph_ir=BUILDER_IR, chat_tool_call=CHAT_ADD_NODE, final_text="Done."
+    )
+    fake.start()
     procs: list[subprocess.Popen[bytes]] = []
     pool: Any = None
     try:
@@ -176,6 +247,9 @@ async def main() -> int:
                 ("webhook.github.secret", SECRETS[tenant]),
                 ("github.token", SENTINELS[tenant]),
                 ("llm.provider", "openai-compatible"),
+                ("llm.base_url", fake.base_url),
+                ("llm.api_key", LLM_KEYS[tenant]),
+                ("llm.model", "fake-model"),
             ):
                 run_cli(
                     {**env, "CRED_VALUE": value},
@@ -403,14 +477,110 @@ async def main() -> int:
             leaked = [s for s in SENTINELS.values() if s.encode() in raw_bytes]
             check("no sentinel token in raw SSE bytes", not leaked, str(leaked))
 
+            # ---- C6: AI builder end-to-end (real serve process + driver,
+            # scripted fake LLM). generate under acme; copilot chat under
+            # globex; key isolation proven on the wire AND in the audit.
+            print("== C6: AI builder through the real serve + fake LLM ==")
+
+            async def audit_mark() -> int:
+                return int(await pool.fetchval(
+                    "SELECT COALESCE(MAX(audit_id), 0) FROM credential_access_audit"))
+
+            async def builder_audit_since(mark: int) -> list[Any]:
+                return await pool.fetch(
+                    "SELECT tenant_id, key, found FROM credential_access_audit"
+                    " WHERE accessor = 'serve:builder' AND audit_id > $1", mark)
+
+            def llm_key_hit(rows: list[Any], tenant: str) -> bool:
+                return any(
+                    r["tenant_id"] == tenant and r["key"] == "llm.api_key" and r["found"]
+                    for r in rows)
+
+            mark = await audit_mark()
+            n_calls = len(fake.calls)
+            gen = (await client.post(
+                "/api/builder/generate", headers=auth["acme"],
+                json={"description": "watch a PR and diagnose CI failures"},
+                timeout=60)).json()
+            gen_calls = list(fake.calls[n_calls:])
+            gen_audit = await builder_audit_since(mark)
+            check("builder generate ok on the real driver (no repair rounds)",
+                  gen.get("ok") is True and gen.get("name_suggestion") == "pr_watch"
+                  and gen.get("repair_rounds") == 0 and not gen.get("errors"),
+                  str({k: gen.get(k) for k in ("ok", "errors", "repair_rounds", "detail")}))
+
+            name = gen.get("name_suggestion") or "pr_watch"
+            put = await client.put(
+                f"/api/workflows/{name}", headers=auth["acme"],
+                json={"yaml": gen.get("yaml") or ""})
+            fence = await client.get(f"/api/workflows/{name}", headers=auth["globex"])
+            check("generated yaml stored under acme; 404 across the fence",
+                  put.status_code == 200 and fence.status_code == 404,
+                  f"put={put.status_code} cross-read={fence.status_code}")
+
+            mark = await audit_mark()
+            n_calls = len(fake.calls)
+            chat_frames: list[tuple[str, dict[str, Any]]] = []
+            chat_event = ""
+            async with client.stream(
+                "POST", "/api/builder/chat/stream", headers=auth["globex"],
+                json={"messages": [{"role": "user", "content": "add a 5 minute timer"}],
+                      "doc": CHAT_DOC},
+                timeout=60,
+            ) as stream:
+                async for line in stream.aiter_lines():
+                    if line.startswith("event: "):
+                        chat_event = line[len("event: "):].strip()
+                    elif line.startswith("data: "):
+                        chat_frames.append((chat_event, json.loads(line[len("data: "):])))
+                        if chat_event in ("result", "error"):
+                            break
+            chat_calls = list(fake.calls[n_calls:])
+            chat_audit = await builder_audit_since(mark)
+            kinds = [k for k, _ in chat_frames]
+            outcome = chat_frames[-1][1] if chat_frames else {}
+            check("chat/stream: mutation frame(s) then the result frame",
+                  bool(kinds) and kinds[-1] == "result" and "mutation" in kinds[:-1]
+                  and outcome.get("changed") is True
+                  and outcome.get("mutations") == [
+                      {"tool": "add_node", "summary": "added timer node wait"}],
+                  f"{kinds} {outcome.get('mutations') or outcome}")
+
+            acme_bearer = f"Bearer {LLM_KEYS['acme']}"
+            globex_bearer = f"Bearer {LLM_KEYS['globex']}"
+            check("fake LLM: acme's generate used acme's sentinel key on every call",
+                  len(gen_calls) >= 2
+                  and all(c.authorization == acme_bearer for c in gen_calls),
+                  str([(c.kind, c.authorization) for c in gen_calls]))
+            check("fake LLM: globex's chat used globex's key; no cross-tenant key ever",
+                  len(chat_calls) >= 2
+                  and all(c.authorization == globex_bearer for c in chat_calls)
+                  and {c.authorization for c in fake.calls}
+                  <= {acme_bearer, globex_bearer},
+                  str([(c.kind, c.authorization) for c in fake.calls]))
+
+            check("audit: acme's builder call resolved ONLY acme creds (serve:builder)",
+                  bool(gen_audit)
+                  and {r["tenant_id"] for r in gen_audit} == {"acme"}
+                  and llm_key_hit(gen_audit, "acme"),
+                  str([(r["tenant_id"], r["key"]) for r in gen_audit]))
+            check("audit: globex's chat turn resolved ONLY globex creds (serve:builder)",
+                  bool(chat_audit)
+                  and {r["tenant_id"] for r in chat_audit} == {"globex"}
+                  and llm_key_hit(chat_audit, "globex"),
+                  str([(r["tenant_id"], r["key"]) for r in chat_audit]))
+
         print()
         failed = [r for r in RESULTS if not r[1]]
         print(f"== {len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed ==")
-        print("Adaptation: synthetic signed payloads + recording fakes + the local")
-        print("credential_access_audit stand in for real provider traffic and AWS")
-        print("Secrets Manager auditing (see docs/hosted.md).")
+        print("Adaptation: synthetic signed payloads + recording fakes + a scripted")
+        print("fake LLM endpoint + the local credential_access_audit stand in for")
+        print("real provider/LLM traffic and AWS Secrets Manager auditing")
+        print("(see docs/hosted.md).")
         return 1 if failed else 0
     finally:
+        with contextlib_suppress():
+            fake.stop()
         for proc in procs:
             with contextlib_suppress():
                 proc.send_signal(signal.SIGTERM)
