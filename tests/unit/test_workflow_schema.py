@@ -81,6 +81,10 @@ def test_action_node_field_rules() -> None:
         NodeSpec.model_validate(
             {"id": "n", "type": "action", "action": "a.b", "duration": "5m"}
         )
+    with pytest.raises(ValueError, match="may not set"):
+        NodeSpec.model_validate(
+            {"id": "n", "type": "action", "action": "a.b", "model": "m1"}
+        )
 
 
 def test_timer_node_field_rules() -> None:
@@ -91,6 +95,22 @@ def test_timer_node_field_rules() -> None:
     with pytest.raises(ValueError, match="may only set duration"):
         NodeSpec.model_validate(
             {"id": "n", "type": "timer", "duration": "5m", "action": "a.b"}
+        )
+    with pytest.raises(ValueError, match="may only set duration"):
+        NodeSpec.model_validate(
+            {"id": "n", "type": "timer", "duration": "5m", "model": "m1"}
+        )
+
+
+def test_agent_node_model_rules() -> None:
+    spec = NodeSpec.model_validate(
+        {"id": "n", "type": "agent", "agent": "x", "model": "gpt-4o"}
+    )
+    assert spec.model == "gpt-4o"
+    # runner nodes have no model to override
+    with pytest.raises(ValueError, match="requires agent"):
+        NodeSpec.model_validate(
+            {"id": "n", "type": "agent", "runner": "builtin:y", "model": "gpt-4o"}
         )
 
 

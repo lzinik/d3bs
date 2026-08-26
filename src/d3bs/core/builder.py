@@ -135,6 +135,8 @@ def compile_graph(ir: WorkflowGraphArgs) -> tuple[dict[str, Any], list[str]]:
             agent_count += 1
             if node.agent:
                 spec["agent"] = node.agent
+            if node.model:
+                spec["model"] = node.model
             if node.params:
                 spec["inputs"] = dict(node.params)
         elif node.kind == "action":
@@ -385,7 +387,8 @@ def needs_setup(doc: dict[str, Any]) -> list[dict[str, str]]:
 _SCHEMA_CHEAT_SHEET = """\
 d3bs workflows are durable graphs:
 - Node kinds: `agent` (a NAMED agent from the catalog; its `params` become
-  the agent's template variables), `action` (a deterministic call from the
+  the agent's template variables; optional `model` overrides that agent's
+  model for this node — same configured provider), `action` (a deterministic call from the
   action catalog; `params` are its arguments), `timer` (a `duration` like
   30s/15m/2h/7d that parks the run durably — use timers for polling loops).
 - Edges connect node ids; `to` may also be a terminal sentinel: done,
@@ -473,7 +476,7 @@ record_workflow_graph tool. Call the tool exactly once and stop.""",
     parts.append(
         """Graph shape to record:
 - name: a lowercase slug for the workflow
-- nodes: [{id, kind: agent|action|timer, agent?, action?, duration?,
+- nodes: [{id, kind: agent|action|timer, agent?, model?, action?, duration?,
   params?, retry_max?, timeout_seconds?, edge_mode?, outputs?}]
 - edges: [{from, to, if?, max_fires?}] — reach a terminal sentinel
 - trigger_type/trigger_provider/trigger_events/trigger_inputs/trigger_map

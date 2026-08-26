@@ -523,6 +523,9 @@ class WorkflowEngine:
             spec = await maybe_spec if inspect.isawaitable(maybe_spec) else maybe_spec
         except Exception as e:
             return "failed", {}, f"agent spec load failed: {e}", None
+        if node.model is not None and spec is not None:
+            # per-node override: drivers read spec.model or the config default
+            spec = spec.model_copy(update={"model": node.model})
         stage = StageSpec(
             id=node.id, agent=node.agent, runner=node.runner, outputs=list(node.outputs)
         )

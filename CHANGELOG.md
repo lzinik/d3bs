@@ -8,6 +8,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Per-node model override**: agent nodes (with `agent:`) may set
+  `model:` to override that agent's model for just that node — same
+  configured provider/driver; the engine applies it to the resolved
+  `AgentSpec`, which both drivers already honor. Free-form string
+  (like the agent editor — no catalog check, by design), surfaced in
+  the builder IR and the copilot's add_node/update_node vocabulary
+  (`clear: ["model"]` removes it).
 - **Conversational canvas copilot** (#29, #30, web #14): a Copilot chat
   panel in the workflow editor edits the CURRENT draft through a
   10-tool canvas vocabulary (`POST /api/builder/chat`) and answers

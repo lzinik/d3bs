@@ -48,6 +48,11 @@ CASES: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
         {"node_id": "a"},
     ),
     (
+        "action_model_forbidden",
+        {"nodes": [{"id": "a", "type": "action", "action": "x", "model": "m1"}]},
+        {"node_id": "a"},
+    ),
+    (
         "bad_timer_duration",
         {"nodes": [{"id": "a", "type": "timer", "duration": "5x"}]},
         {"node_id": "a"},

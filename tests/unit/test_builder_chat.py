@@ -103,6 +103,35 @@ def test_update_node_sparse_patch_and_clear() -> None:
     assert "cannot be cleared" in msg
 
 
+def test_node_model_verbs_and_advertised_schemas() -> None:
+    s = _session()
+    from d3bs.core.builder_chat import AddNodeArgs, UpdateNodeArgs
+
+    # add_node carries model on agent nodes (empty default stays absent)
+    s.add_node(
+        AddNodeArgs(id="diag", kind="agent", agent="ci_failure_analyst", model="qwen2.5:3b")
+    )
+    assert s.doc["nodes"][-1]["model"] == "qwen2.5:3b"
+
+    # set / empty-means-not-provided / clear
+    msg = s.update_node(UpdateNodeArgs(id="diag", model="gpt-4o-mini"))
+    assert "model" in msg and s.doc["nodes"][-1]["model"] == "gpt-4o-mini"
+    before = len(s.mutations)
+    msg = s.update_node(UpdateNodeArgs(id="diag", model=""))
+    assert msg.startswith("No change") and len(s.mutations) == before
+    msg = s.update_node(UpdateNodeArgs(id="diag", clear=["model"]))
+    assert "-model" in msg and "model" not in s.doc["nodes"][-1]
+
+    # kind guard: model applies only to named-agent nodes
+    msg = s.update_node(UpdateNodeArgs(id="check", model="gpt-4o-mini"))
+    assert msg.startswith("Error") and "agent nodes" in msg
+
+    # both verbs advertise the field on their shallow schemas
+    tools = {t.name: t for t in build_graph_tools(s)}
+    assert tools["add_node"].schema["model"] is str
+    assert tools["update_node"].schema["model"] is str
+
+
 def test_update_node_params_route_by_kind() -> None:
     s = _session()
     from d3bs.core.builder_chat import AddNodeArgs, UpdateNodeArgs

@@ -55,6 +55,7 @@ class AddNodeArgs(BaseModel):
     id: str = Field(..., pattern=_ID_PATTERN)
     kind: Literal["agent", "action", "timer"]
     agent: str = ""
+    model: str = ""
     action: str = ""
     duration: str = ""
     params: dict[str, str] = Field(default_factory=dict)
@@ -63,6 +64,7 @@ class AddNodeArgs(BaseModel):
 class UpdateNodeArgs(BaseModel):
     id: str
     agent: str | None = None
+    model: str | None = None
     action: str | None = None
     duration: str | None = None
     params: dict[str, str] | None = None
@@ -189,6 +191,8 @@ class GraphSession:
             if a.agent not in set(self.ctx.agent_names):
                 return f"Error: unknown agent {a.agent!r}; available: {self.ctx.agent_names}"
             spec["agent"] = a.agent
+            if a.model:
+                spec["model"] = a.model
             if a.params:
                 spec["inputs"] = dict(a.params)
         elif a.kind == "action":
@@ -216,6 +220,7 @@ class GraphSession:
         # routinely send every field — treat empty string/dict as "not
         # provided" (use `clear` to remove a field explicitly).
         agent = a.agent or None
+        model = a.model or None
         action = a.action or None
         duration = a.duration or None
         params = a.params if a.params else None
@@ -225,10 +230,15 @@ class GraphSession:
             return f"Error: unknown action {action!r}; available: {self.ctx.action_names}"
         if params is not None and (secret := self._check_secret_refs(params)):
             return secret
+        if model is not None and (node.get("type") != "agent" or node.get("runner")):
+            return "Error: `model` applies only to agent nodes that run a named agent."
         changed: list[str] = []
         if agent is not None and node.get("agent") != agent:
             node["agent"] = agent
             changed.append("agent")
+        if model is not None and node.get("model") != model:
+            node["model"] = model
+            changed.append("model")
         if action is not None and node.get("action") != action:
             node["action"] = action
             changed.append("action")
@@ -471,12 +481,14 @@ def build_graph_tools(session: GraphSession) -> list[SessionTool]:
         _mutation_tool(
             "add_node",
             "Add one node. agent nodes need `agent` (from the catalog; `params` "
-            "become its template inputs); action nodes need `action` (+`params` "
-            "as arguments); timer nodes need `duration` (30s/15m/2h/7d).",
+            "become its template inputs; optional `model` overrides the agent's "
+            "model); action nodes need `action` (+`params` as arguments); timer "
+            "nodes need `duration` (30s/15m/2h/7d).",
             {
                 "id": str,
                 "kind": str,
                 "agent": str,
+                "model": str,
                 "action": str,
                 "duration": str,
                 "params": dict,
@@ -488,10 +500,11 @@ def build_graph_tools(session: GraphSession) -> list[SessionTool]:
             "update_node",
             "Update fields on one node (only the fields you pass change; "
             "`params` replaces inputs/with wholesale; `clear` removes fields "
-            "like retry/timeout_seconds/edge_mode/outputs).",
+            "like model/retry/timeout_seconds/edge_mode/outputs).",
             {
                 "id": str,
                 "agent": str,
+                "model": str,
                 "action": str,
                 "duration": str,
                 "params": dict,

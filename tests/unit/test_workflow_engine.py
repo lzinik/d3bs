@@ -72,6 +72,7 @@ def _engine(
     registry: ActionRegistry | None = None,
     runner: ScriptedRunner | None = None,
     clock: FakeClock | None = None,
+    agent_resolver: Any = None,
 ) -> tuple[WorkflowEngine, WorkflowStore, ActionRegistry, ScriptedRunner, FakeClock]:
     store = store or WorkflowStore(":memory:")
     registry = registry or ActionRegistry()
@@ -81,7 +82,7 @@ def _engine(
         store=store,
         registry=registry,
         stage_runner=runner,  # type: ignore[arg-type]
-        agent_resolver=lambda name, params: {"agent": name},
+        agent_resolver=agent_resolver or (lambda name, params: {"agent": name}),
         sandbox_factory=lambda: MagicMock(),
         clock=clock,
     )
@@ -617,3 +618,37 @@ async def test_resume_run_with_zero_executions_starts_from_top() -> None:
     assert calls == [{}]
     rows = await store.list_executions(run_id)
     assert [(r.node_id, r.status) for r in rows] == [("one", "ok")]
+
+
+async def test_node_model_overrides_agent_spec() -> None:
+    """nodes[].model overrides the resolved agent's model for that node
+    only; drivers read spec.model, so capturing the spec proves the
+    override reached the runner seam."""
+    from d3bs.core.agent_loader import AgentSpec
+
+    captured: list[Any] = []
+
+    class CapturingRunner(ScriptedRunner):
+        async def __call__(
+            self, stage: Any, spec: Any, inputs: dict[str, Any], sandbox: Any
+        ) -> StageResult:
+            captured.append(spec)
+            return await super().__call__(stage, spec, inputs, sandbox)
+
+    engine, *_ = _engine(
+        runner=CapturingRunner(),
+        agent_resolver=lambda name, params: AgentSpec(
+            name=name, description="d", prompt="p", model="agent_default"
+        ),
+    )
+    doc = {
+        "workflow": "modeled",
+        "nodes": [
+            {"id": "one", "type": "agent", "agent": "echoer", "model": "special-model"},
+            {"id": "two", "type": "agent", "agent": "echoer"},
+        ],
+        "edges": [{"from": "one", "to": "two"}, {"from": "two", "to": "done"}],
+        "limits": _limits(),
+    }
+    await _run(engine, doc)
+    assert [s.model for s in captured] == ["special-model", "agent_default"]
