@@ -136,19 +136,35 @@ _TOOL_FACTORIES: dict[str, Callable[..., Any]] = {
 }
 
 
+def _make_session_tool(sdk: Any, tool: Any) -> Any:
+    """Wrap a caller-injected :class:`~d3bs.core.toolcore.SessionTool`
+    as an SDK MCP tool. The executor returns tool-result text; wrap it
+    in the standard payload envelope."""
+
+    @sdk.tool(tool.name, tool.description, dict(tool.schema))
+    async def _session_tool(args: dict[str, Any]) -> dict[str, Any]:
+        return _ok(await tool.execute(args))
+
+    return _session_tool
+
+
 def build_tool_server(
     capture: ToolCallCapture,
     sandbox: Sandbox | None,
     *,
     allowed_tools: list[str] | None = None,
     preferred_test_command: str = "",
+    extra_tools: list[Any] | None = None,
 ) -> tuple[dict[str, Any], Any]:
     """Create the `mcp__d3bs__*` SDK MCP server with only the tools we need.
 
     `allowed_tools` is the agent's full whitelist (`AgentSpec.tools`);
     only `mcp__d3bs__*` entries become registered tools. None registers
     ALL tools (legacy / test convenience). `preferred_test_command`
-    pre-seeds `run_tests` auto-detection.
+    pre-seeds `run_tests` auto-detection. `extra_tools` are
+    caller-injected SessionTools (copilot canvas editing) — appended
+    past the whitelist filter, since they are scoped to this drive by
+    construction.
     """
     sdk = _sdk()
     if allowed_tools is None:
@@ -166,6 +182,8 @@ def build_tool_server(
             )
         else:
             tools.append(_TOOL_FACTORIES[name](capture, sandbox))
+    for extra in extra_tools or []:
+        tools.append(_make_session_tool(sdk, extra))
     server = sdk.create_sdk_mcp_server(name="d3bs", version="0.1.0", tools=tools)
     return {"d3bs": server}, server
 

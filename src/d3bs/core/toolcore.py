@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -133,6 +134,31 @@ def validate_tool_args(
             f"{bullets}\n\n"
             "Do NOT call with the same arguments again."
         )
+
+
+# ----------------------------------------------------------------------------
+#  Caller-injected session tools (the copilot's canvas-editing seam)
+# ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SessionTool:
+    """A per-drive, caller-owned tool: advertised alongside the shared
+    tables but scoped to ONE runner instance (constructor injection —
+    see ``extra_tools`` on the drivers). Deliberately NOT part of
+    TOOL_MODELS/TOOL_SCHEMAS: session tools are never selectable by
+    stored agents and never appear in the agents catalog.
+
+    ``schema`` follows the shallow-shape doctrine ({field: python
+    type}); ``execute`` receives the raw args dict, performs its own
+    deep validation (reuse :func:`validate_tool_args` +
+    :func:`payload_text`), and returns tool-result text — it must not
+    raise."""
+
+    name: str  # short name; drivers derive the full mcp__d3bs__ form
+    description: str
+    schema: dict[str, Any]
+    execute: Callable[[dict[str, Any]], Awaitable[str]]
 
 
 # ----------------------------------------------------------------------------

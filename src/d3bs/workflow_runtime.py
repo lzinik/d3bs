@@ -97,7 +97,12 @@ def build_providers(config: DevflowConfig) -> dict[str, Any]:
     return providers
 
 
-def build_stage_runner(config: DevflowConfig) -> StageRunner:
+def build_stage_runner(
+    config: DevflowConfig,
+    *,
+    extra_tools: list[Any] | None = None,
+    include_assistant_text: bool = False,
+) -> StageRunner:
     """The provider-selected LLM driver + the non-LLM builtin runners,
     dispatched exactly as the legacy orchestrator wires them.
 
@@ -111,7 +116,12 @@ def build_stage_runner(config: DevflowConfig) -> StageRunner:
         for p in config.providers.values()
         if (secret := (p.auth.token or p.auth.password))
     ]
-    llm_runner = build_driver(config, known_secrets=known_secrets)
+    llm_runner = build_driver(
+        config,
+        known_secrets=known_secrets,
+        extra_tools=extra_tools,
+        include_assistant_text=include_assistant_text,
+    )
     return make_runner_dispatcher(
         llm_runner,
         non_llm_runners={

@@ -29,7 +29,9 @@ from pydantic import BaseModel, Field
 from ..agents import BUILTIN_AGENTS
 from ..core.agent_loader import derive_parameters
 from ..core.builder import BuilderContext, BuilderError, BuilderService
+from ..core.builder_chat import chat_turn
 from ..core.log import log_event
+from ..core.toolcore import SessionTool
 from ..workflows import list_templates
 from .auth import require_token
 from .runs import store_for
@@ -55,6 +57,16 @@ class InstructionsAgentContext(BaseModel):
     parameters: list[str] = Field(default_factory=list)
     tools: list[str] = Field(default_factory=list)
     current_instructions: str | None = None
+
+
+class ChatMessage(BaseModel):
+    role: str = Field(pattern="^(user|assistant)$")
+    content: str = Field(max_length=20_000)
+
+
+class ChatRequest(BaseModel):
+    messages: list[ChatMessage] = Field(min_length=1, max_length=40)
+    doc: dict[str, Any]
 
 
 class InstructionsRequest(BaseModel):
@@ -193,4 +205,58 @@ async def builder_instructions(
     except BuilderError as exc:
         raise HTTPException(status_code=502, detail=f"builder failed: {exc}") from exc
     _meter("instructions", llm_managed, result.get("token_usage"))
+    return result
+
+
+async def _runner_factory_for(request: Request) -> tuple[Any, bool]:
+    """(runner_factory(extra_tools) -> StageRunner, llm_managed).
+
+    The copilot needs a runner constructed WITH its session tools and
+    with assistant text included (the prose IS the reply) — hence a
+    factory rather than the plain runner `_stage_runner_for` returns.
+    Test seam: ``app.state.builder_runner_factory`` receives the
+    session-tool list so scripted tests can drive the tools directly.
+    """
+    seam = getattr(request.app.state, "builder_runner_factory", None)
+    if seam is not None:
+        return seam, False
+    from ..workflow_runtime import build_stage_runner
+
+    if request.app.state.mode == "serve":
+        from ..tenant_runtime import resolve_tenant_config
+
+        principal = request.state.principal
+        config, llm_managed = await resolve_tenant_config(
+            principal.tenant_id,
+            request.app.state.cred_store,
+            accessor="serve:builder",
+        )
+    else:
+        config, llm_managed = request.app.state.runtime.config, False
+
+    def factory(extra_tools: list[SessionTool]) -> Any:
+        return build_stage_runner(
+            config, extra_tools=list(extra_tools), include_assistant_text=True
+        )
+
+    return factory, llm_managed
+
+
+@router.post("/builder/chat")
+async def builder_chat(request: Request, body: ChatRequest) -> dict[str, Any]:
+    """One copilot turn over the CURRENT (possibly unsaved) document.
+
+    Always 200 once the turn ran: driver failures / turn-budget
+    exhaustion are normalized into `error`/`budget_exhausted` fields
+    with any applied mutations preserved — the editor must never lose
+    an applied edit."""
+    factory, llm_managed = await _runner_factory_for(request)
+    ctx = await _context_for(request)
+    result = await chat_turn(
+        factory,
+        ctx,
+        body.doc,
+        [m.model_dump() for m in body.messages],
+    )
+    _meter("chat", llm_managed, result.get("token_usage"))
     return result
