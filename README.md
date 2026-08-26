@@ -27,8 +27,17 @@ crashed process resumes exactly where it stopped.
   MCP-capable client — with the `d3bs-runtime` sidecar doing the
   deterministic side effects. No d3bs API key involved.
 - **Visual editor.** `d3bs web` serves a control plane with a React Flow
-  graph editor, run monitor with live event streams, template gallery, and
-  connector management.
+  graph editor — typed per-node inspectors, budget/trigger editors, and
+  validation errors anchored on the canvas — plus an **Agents** section
+  (customize any builtin with one-click revert, or create your own; the
+  instruction editor detects template parameters live), a run monitor
+  with live event streams, a template gallery, and connector management.
+- **AI-assisted authoring.** Describe a workflow in English and the
+  builder plans it (you approve the plan), generates the graph, and
+  repairs it against validation; a **canvas copilot** chat edits the live
+  graph ("route failures to escalated") and answers questions about it;
+  agent instructions draft with AI. All of it runs on whatever model you
+  configured — including local ones.
 - **Connects to your tools.** Jira, GitHub, and GitLab providers; webhook
   triggers map provider payloads into workflow inputs.
 - **Self-hosted or hosted.** Single-user on SQLite (`d3bs web`), or
@@ -63,9 +72,10 @@ d3bs web
 # → http://127.0.0.1:8787  (prints the API token to log in with)
 ```
 
-From the web app: create a workflow from the template gallery (or from
-scratch), edit the graph visually, trigger a run, and watch the live event
-stream. The same workflows run headless:
+From the web app: create a workflow from the template gallery, **describe
+it and let the builder generate it**, or start from scratch; edit the
+graph visually (or via the copilot chat), trigger a run, and watch the
+live event stream. The same workflows run headless:
 
 ```bash
 d3bs workflow list
@@ -110,12 +120,14 @@ entries, existing image tag) are detected and skipped.
 | `d3bs comments <mr>` | Process unresolved review comments on an MR. |
 | `d3bs run <preset> <target>` | Named mini-pipeline: `analyze`, `explore`, or `enrich-mr`. |
 | `d3bs agent run <agent>` | Invoke one built-in agent in isolation. |
-| `d3bs agents` / `d3bs pipelines` | List built-in agents / pipelines. |
+| `d3bs agents` / `d3bs pipelines` | List built-in agents / pipelines (the web app's Agents section lists AND edits them). |
 | `d3bs cache status/clean` | Inspect and reclaim the clone/profile/context caches. |
 | `d3bs daemon start/status` | Legacy webhook server (superseded by `d3bs serve`). |
 
 All commands accept `--config <path>` to point at a YAML and `-v/--verbose`
-for DEBUG logs. Use `d3bs <cmd> --help` for the full flag set.
+for DEBUG logs. Use `d3bs <cmd> --help` for the full flag set. The agent
+editor and the AI builder/copilot are web-app surfaces (no CLI) — see
+[`docs/web.md`](docs/web.md).
 
 ---
 
@@ -130,6 +142,8 @@ Three config tiers, evaluated in this order:
 ### What you actually need
 
 - **To edit and export workflows:** nothing. No credentials at all.
+  (AI authoring — Describe-it, the copilot, Generate-with-AI — needs a
+  model like any agent run.)
 - **To run agent nodes:** one LLM credential — `ANTHROPIC_API_KEY`, or
   `D3BS_LLM_PROVIDER=openai-compatible` + `D3BS_LLM_BASE_URL` (+ key) for any
   OpenAI-compatible endpoint, local models included.

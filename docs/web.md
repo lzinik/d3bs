@@ -14,7 +14,13 @@ pnpm dev                       # the d3bs-web Next.js app (:3000)
 Open http://localhost:3000/app, paste the API token that `d3bs web`
 printed (also in `~/.local/state/d3bs/web_token`), and you have:
 dashboard + runs list, a live run monitor, workflow CRUD with a YAML
-editor and a React Flow visual editor, connector setup, and one-click
+editor and a React Flow visual editor (typed per-node inspectors,
+budget/trigger editors, validation errors anchored on the canvas), an
+**Agents** section (customize builtins with one-click revert or create
+your own; live template-parameter chips; AI-drafted instructions), the
+**AI builder** ("Describe it" — plan gate → generate → needs-setup
+checklist) and the **canvas copilot** (chat that edits the live graph
+and answers questions, per-turn revert), connector setup, and one-click
 export packs.
 
 ## Architecture notes
@@ -80,11 +86,25 @@ requests (the dogfood tradition):
 ## Pointers
 
 - API surface: `src/d3bs/api/` (auth, runs + SSE, workflows CRUD/
-  validate/export, connectors). Tests: `tests/unit/test_api_*.py`.
+  validate/export, agents CRUD + catalogs, builder plan/generate/
+  instructions/chat, connectors). Tests: `tests/unit/test_api_*.py`.
 - Web app: the `d3bs-web` repo — `app/app/*` routes, `lib/sse.ts`
   (pure SSE parser), `hooks/useRunEvents.ts`, `components/editor/*`
-  (fromDoc/toDoc mapping + canvas).
+  (fromDoc/toDoc mapping + canvas), `components/editor/inspector/*`
+  (typed node forms + workflow settings), `CopilotPanel.tsx`, the
+  agents pages under `app/app/agents/`.
 - Known v0 gaps, deliberately deferred: no run cancel/stop endpoint
-  (kill `d3bs web` or mark the row; runs stay resumable), trigger
-  inputs are free-form key/value (not yet schema-aware from the
-  trigger spec), no hot connector reload, single-user auth.
+  (kill `d3bs web` or mark the row; runs stay resumable), no hot
+  connector reload (restart applies), single-user auth. (Trigger
+  inputs became schema-aware with the typed-inspector overhaul.)
+
+## Addendum (2026-08-26): agents + AI authoring
+
+The control plane grew three surfaces after the original exit
+criterion: the Agents section (backed by `/api/agents`; stored agents
+shadow builtins with revert), the AI builder ("Describe it" → plan →
+generate → needs-setup; `/api/builder/*`), and the canvas copilot
+(`/api/builder/chat`, per-turn revert). All verified live in the
+browser against real models; hosted-mode isolation covered by
+`tests/integration/test_api_agents_pg.py` and
+`tests/integration/test_api_builder_pg.py`.
