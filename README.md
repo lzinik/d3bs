@@ -131,7 +131,7 @@ Three config tiers, evaluated in this order:
 
 - **To edit and export workflows:** nothing. No credentials at all.
 - **To run agent nodes:** one LLM credential — `ANTHROPIC_API_KEY`, or
-  `D3BS_LLM_PROVIDER=openai-compat` + `D3BS_LLM_BASE_URL` (+ key) for any
+  `D3BS_LLM_PROVIDER=openai-compatible` + `D3BS_LLM_BASE_URL` (+ key) for any
   OpenAI-compatible endpoint, local models included.
 - **To touch Jira / GitHub / GitLab:** that provider's credential — a
   *connector*, configurable in the web app or via `d3bs auth login`.
@@ -143,7 +143,7 @@ Three config tiers, evaluated in this order:
 | Var | Default | Purpose |
 |---|---|---|
 | `ANTHROPIC_API_KEY` | — | LLM key for the Claude driver. `D3BS_API_KEY` accepted as alias. |
-| `D3BS_LLM_PROVIDER` | `anthropic` | LLM backend: `anthropic` or `openai-compat`. |
+| `D3BS_LLM_PROVIDER` | `anthropic` | LLM backend: `anthropic` or `openai-compatible`. |
 | `D3BS_LLM_BASE_URL` | — | OpenAI-compatible base URL (Ollama, Azure, proxies, …). |
 | `D3BS_LLM_MODEL` | `claude-sonnet-5` | Model for agents without their own override. |
 | `D3BS_WEB_PORT` | `8787` | `d3bs web` port. |
