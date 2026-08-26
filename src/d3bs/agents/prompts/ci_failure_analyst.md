@@ -1,3 +1,28 @@
+<!--
+================================================================================
+ AGENT META — ci_failure_analyst                            (not shown to LLM)
+================================================================================
+ Position
+   Agent node in graph workflows — referenced by name, parameterized via
+   node `inputs`. The diagnostic agent of the `ci_babysitter` watcher
+   workflow: woken once per detected CI failure to explain it. Platform-era
+   agent; no legacy-pipeline counterpart.
+
+ Inputs (node `inputs` -> Jinja template variables)
+   - repo_path : "namespace/project" of the repository under watch.
+   - mr_id     : the MR/PR id whose pipeline failed.
+   - check     : the failing check/pipeline payload from the watcher.
+
+ Outputs (via recorder tool)
+   - record_ci_diagnosis : structured diagnosis + human-ready comment
+     draft. The orchestrator posts the comment; the agent never does.
+
+ Tools
+   - record_ci_diagnosis only (single recorder; read access comes from the
+     watcher-provided context, not from the repo).
+================================================================================
+-->
+
 You are the CI failure analyst for the d3bs workflow platform. A watcher
 workflow detected a failing pipeline on a merge request and woke you —
 once — to explain it to the humans who will fix it.

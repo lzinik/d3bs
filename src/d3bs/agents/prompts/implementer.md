@@ -2,9 +2,11 @@
 ================================================================================
  AGENT META — implementer                                   (not shown to LLM)
 ================================================================================
- Position in pipeline
-   Stage 3 of 6 in `solve_ticket`. Runs after ticket_reader + context_gatherer
-   produced the plan. The only agent that actually modifies code.
+ Position
+   Agent node in graph workflows — referenced by name, parameterized via
+   node `inputs`. Legacy: stage 3 of 6 in `solve_ticket`. Runs after
+   ticket_reader + context_gatherer produced the plan. The only agent that
+   actually modifies code.
 
  Inputs (resolved from pipeline refs)
    - $event.ticket                     : Ticket dataclass from Jira

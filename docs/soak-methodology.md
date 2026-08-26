@@ -1,5 +1,10 @@
 # Real-world soak methodology
 
+> **Era note (2026-08):** written for the legacy ticket→MR pipeline; the
+> tier definitions and harness scaffolding still apply, but cost figures
+> predate model-agnostic drivers (any provider, not just Claude) and the
+> graph engine. Read prices as historical.
+
 How we measure d3bs's actual quality, cost, and latency on real work.
 
 This document defines what "trivial" vs "non-trivial" means concretely,

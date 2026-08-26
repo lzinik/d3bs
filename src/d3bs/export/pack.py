@@ -23,7 +23,8 @@ def export_pack(
 ) -> list[Path]:
     """Write the pack for `doc` into `out_dir`; returns the written paths.
 
-    `formats`: subset of {"claude", "generic"} (default both). The pack
+    `formats`: subset of SUPPORTED_FORMATS — {"claude", "generic",
+    "codex", "gemini"} (default: claude + generic). The pack
     itself is neutral; the formats only select which MCP-config rendering
     ships. NO credentials are ever written — env-var names only.
     """
