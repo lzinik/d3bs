@@ -114,6 +114,28 @@ def test_update_node_params_route_by_kind() -> None:
     assert s.doc["nodes"][0]["with"] == {"mr_id": "42"}
 
 
+def test_update_node_ignores_empty_values_from_shallow_schemas() -> None:
+    """Models on the shallow schema often send EVERY advertised field;
+    empty string/dict must mean not-provided, never a real update
+    (regression: agent="" was being set on a timer node)."""
+    s = _session()
+    from d3bs.core.builder_chat import AddNodeArgs, UpdateNodeArgs
+
+    s.add_node(AddNodeArgs(id="nap", kind="timer", duration="10m"))
+    msg = s.update_node(
+        UpdateNodeArgs(id="nap", agent="", action="", duration="15m", params={})
+    )
+    assert "duration" in msg and "agent" not in msg
+    node = s.doc["nodes"][-1]
+    assert node == {"id": "nap", "type": "timer", "duration": "15m"}
+    # a fully-empty repeat is a polite no-op, not a mutation
+    before = len(s.mutations)
+    msg = s.update_node(
+        UpdateNodeArgs(id="nap", agent="", action="", duration="15m", params={})
+    )
+    assert msg.startswith("No change") and len(s.mutations) == before
+
+
 def test_remove_node_drops_touching_edges_and_start() -> None:
     s = GraphSession({**DOC, "start": "check"}, CTX)
     from d3bs.core.builder_chat import RemoveNodeArgs

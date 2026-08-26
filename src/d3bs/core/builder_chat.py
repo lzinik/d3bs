@@ -40,7 +40,7 @@ _log = logging.getLogger(__name__)
 
 #: Assistant-message turn cap per chat turn (tool calls + the closing
 #: prose all fit comfortably; exhaustion is normalized, not fatal).
-MAX_TURN_ITERATIONS = 16
+MAX_TURN_ITERATIONS = 24
 TURN_TIMEOUT_SECONDS = 240.0
 
 _ID_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
@@ -212,26 +212,34 @@ class GraphSession:
         if node is None:
             ids = [n.get("id") for n in self._nodes()]
             return f"Error: no node {a.id!r}; existing nodes: {ids}"
-        if a.agent is not None and a.agent not in set(self.ctx.agent_names):
-            return f"Error: unknown agent {a.agent!r}; available: {self.ctx.agent_names}"
-        if a.action is not None and a.action not in set(self.ctx.action_names):
-            return f"Error: unknown action {a.action!r}; available: {self.ctx.action_names}"
-        if a.params is not None and (secret := self._check_secret_refs(a.params)):
+        # Shallow advertised schemas carry no optionality, so models
+        # routinely send every field — treat empty string/dict as "not
+        # provided" (use `clear` to remove a field explicitly).
+        agent = a.agent or None
+        action = a.action or None
+        duration = a.duration or None
+        params = a.params if a.params else None
+        if agent is not None and agent not in set(self.ctx.agent_names):
+            return f"Error: unknown agent {agent!r}; available: {self.ctx.agent_names}"
+        if action is not None and action not in set(self.ctx.action_names):
+            return f"Error: unknown action {action!r}; available: {self.ctx.action_names}"
+        if params is not None and (secret := self._check_secret_refs(params)):
             return secret
         changed: list[str] = []
-        if a.agent is not None:
-            node["agent"] = a.agent
+        if agent is not None and node.get("agent") != agent:
+            node["agent"] = agent
             changed.append("agent")
-        if a.action is not None:
-            node["action"] = a.action
+        if action is not None and node.get("action") != action:
+            node["action"] = action
             changed.append("action")
-        if a.duration is not None:
-            node["duration"] = a.duration
+        if duration is not None and node.get("duration") != duration:
+            node["duration"] = duration
             changed.append("duration")
-        if a.params is not None:
+        if params is not None:
             key = "inputs" if node.get("type") == "agent" else "with"
-            node[key] = dict(a.params)
-            changed.append(key)
+            if node.get(key) != params:
+                node[key] = dict(params)
+                changed.append(key)
         if a.retry_max is not None or a.retry_backoff_seconds is not None:
             retry = dict(node.get("retry") or {})
             if a.retry_max is not None:
@@ -255,7 +263,10 @@ class GraphSession:
             if node.pop(field_name, None) is not None:
                 changed.append(f"-{field_name}")
         if not changed:
-            return f"Nothing to change on {a.id!r} — pass the fields to set (or `clear`)."
+            return (
+                f"No change: {a.id!r} already matches (empty values are "
+                "ignored — use `clear` to remove fields)."
+            )
         self._record("update_node", f"updated {a.id} ({', '.join(changed)})")
         return f"Updated node {a.id!r} ({', '.join(changed)}). {self._error_count_line()}"
 
@@ -324,7 +335,7 @@ class GraphSession:
             return f"Error: edge index {a.index} out of range (0..{len(edges) - 1})."
         edge = edges[a.index]
         changed: list[str] = []
-        if a.if_ is not None:
+        if a.if_:
             edge["if"] = a.if_
             changed.append("if")
         if a.max_fires is not None:
