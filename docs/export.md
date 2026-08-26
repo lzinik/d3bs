@@ -42,8 +42,8 @@ d3bs workflow export ci_babysitter --out ./pack
 |---|---|
 | Claude Code (headless + interactive) | **Verified live** — a real merged-PR check through the sidecar, run terminated `done` per the routing rules |
 | Generic MCP client + non-Anthropic model (qwen2.5:3b/Ollama) | **Verified live** — the same pack, stdio sidecar, one full decide→act→checkpoint cycle |
-| Codex CLI | **Renderer shipped** (`--formats codex` → `AGENTS.md` + `mcp.codex.toml`); live verification pending an authenticated install |
-| Gemini CLI | **Renderer shipped** (`--formats gemini` → `GEMINI.md` + `gemini-extension.json`); live verification pending an authenticated install |
+| Codex CLI | **Renderer shipped** (`--format codex` → `AGENTS.md` + `mcp.codex.toml`); live verification pending an authenticated install |
+| Gemini CLI | **Renderer shipped** (`--format gemini` → `GEMINI.md` + `gemini-extension.json`); live verification pending an authenticated install |
 
 ## Guarantees
 
