@@ -96,6 +96,9 @@ class NodeSpec(BaseModel):
     # shape as StageSpec, so make_runner_dispatcher routes verbatim.
     agent: str | None = None
     runner: str | None = None
+    # agent-with-`agent:` nodes only: override that agent's model for
+    # this node (same configured provider/driver; None inherits).
+    model: str | None = None
     inputs: dict[str, Any] = Field(default_factory=dict)
     # action nodes
     action: str | None = None
@@ -126,12 +129,18 @@ class NodeSpec(BaseModel):
                 raise ValueError(
                     f"agent node {self.id!r} may not set action:/duration:"
                 )
+            if self.model and not self.agent:
+                raise ValueError(
+                    f"agent node {self.id!r}: model: requires agent: "
+                    "(runner nodes have no model)"
+                )
         elif self.type == "action":
             if not self.action:
                 raise ValueError(f"action node {self.id!r} needs action:")
-            if self.agent or self.runner or self.duration:
+            if self.agent or self.runner or self.duration or self.model:
                 raise ValueError(
-                    f"action node {self.id!r} may not set agent:/runner:/duration:"
+                    f"action node {self.id!r} may not set "
+                    "agent:/runner:/duration:/model:"
                 )
         else:  # timer
             if not self.duration:
@@ -140,7 +149,14 @@ class NodeSpec(BaseModel):
                 parse_duration(self.duration)
             except ValueError as e:
                 raise ValueError(f"timer node {self.id!r}: {e}") from e
-            if self.agent or self.runner or self.action or self.inputs or self.with_:
+            if (
+                self.agent
+                or self.runner
+                or self.action
+                or self.model
+                or self.inputs
+                or self.with_
+            ):
                 raise ValueError(
                     f"timer node {self.id!r} may only set duration:"
                 )

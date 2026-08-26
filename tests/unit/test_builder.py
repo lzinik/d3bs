@@ -104,6 +104,31 @@ def test_compile_golden_routes_params_defaults_limits_caps_backedge() -> None:
     assert doc_to_yaml(doc).startswith("workflow: pr_watch")
 
 
+def test_compile_node_model_agent_only() -> None:
+    doc, _ = compile_graph(
+        _ir(
+            nodes=[
+                {
+                    "id": "diagnose",
+                    "kind": "agent",
+                    "agent": "ci_failure_analyst",
+                    "model": "gpt-4o",
+                },
+                {"id": "check", "kind": "action", "action": "repo.check_mr", "model": "gpt-4o"},
+                {"id": "wait", "kind": "timer", "duration": "15m", "model": "gpt-4o"},
+            ],
+            edges=[
+                {"from": "diagnose", "to": "check"},
+                {"from": "check", "to": "wait"},
+                {"from": "wait", "to": "done"},
+            ],
+        )
+    )
+    nodes = {n["id"]: n for n in doc["nodes"]}
+    assert nodes["diagnose"]["model"] == "gpt-4o"  # agent kind carries it
+    assert "model" not in nodes["check"] and "model" not in nodes["wait"]  # others drop it
+
+
 def test_compile_slugifies_and_dedupes_ids_with_edges_following() -> None:
     ir = _ir(
         nodes=[

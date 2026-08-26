@@ -410,6 +410,8 @@ class IRNode(BaseModel):
     id: str = Field(..., min_length=1)
     kind: Literal["agent", "action", "timer"]
     agent: str = ""
+    #: agent kind only — override the named agent's model for this node.
+    model: str = ""
     action: str = ""
     duration: str = ""
     params: dict[str, str] = Field(default_factory=dict)
