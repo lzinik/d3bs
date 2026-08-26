@@ -22,7 +22,7 @@ from fastapi import Depends, FastAPI, Request
 from ..core.log import log_event
 from ..core.workflow.scheduler import WakeScheduler
 from ..workflow_runtime import WorkflowRuntime, build_runtime, resolve_config_lenient
-from . import connectors, context, runs, webhooks_tenant, workflows
+from . import agents, connectors, context, runs, webhooks_tenant, workflows
 from .auth import Principal, load_or_create_token, require_token
 from .events import EventBus, install_handler, remove_handler
 
@@ -241,6 +241,7 @@ def create_app(
         }
 
     app.include_router(runs.router, prefix="/api")
+    app.include_router(agents.router, prefix="/api")
     app.include_router(workflows.router, prefix="/api")
     app.include_router(connectors.router, prefix="/api")
     app.include_router(context.router, prefix="/api")
