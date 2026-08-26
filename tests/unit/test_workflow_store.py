@@ -30,7 +30,7 @@ async def test_init_idempotent_and_user_version(tmp_path: Path) -> None:
     await store.init()
     await store.close()
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
     conn.close()
     # reopen: version already set, no error
     store2 = WorkflowStore(db)
@@ -124,9 +124,10 @@ async def test_cancelled_op_holds_lock_until_thread_finishes(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 
 
-async def test_v1_db_migrates_to_v2(tmp_path: Path) -> None:
+async def test_v1_db_migrates_to_current(tmp_path: Path) -> None:
     """A pre-4C database (user_version 1, no workflows table) upgrades
-    in place; newer-than-supported still refuses."""
+    in place through every stepwise migration; newer-than-supported
+    still refuses."""
     db = tmp_path / "wf.db"
     store = WorkflowStore(db)
     await store.init()
@@ -142,11 +143,15 @@ async def test_v1_db_migrates_to_v2(tmp_path: Path) -> None:
     store2 = WorkflowStore(db)
     await store2.init()
     await store2.put_workflow("wf", "workflow: wf\n")  # table restored
+    await store2.put_agent(  # v3 table present too
+        "a", description="", prompt_template="t", model=None,
+        tools=[], max_iterations=None, timeout_seconds=None, hooks={},
+    )
     run = await store2.get_run("r1")
     assert run is not None  # existing data intact
     await store2.close()
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
     conn.close()
 
 # ---------------------------------------------------------------------------

@@ -123,7 +123,20 @@ def build_stage_runner(config: DevflowConfig) -> StageRunner:
 
 def build_agent_resolver(
     overrides_dir: Path | None = None,
-) -> Callable[[str, dict[str, Any]], AgentSpec]:
+    *,
+    store: Any | None = None,
+) -> Callable[[str, dict[str, Any]], Any]:
+    """Resolver chain: stored agent (by name, full replace) → file
+    overlay (``overrides_dir/agents/<name>.yaml``) → builtin.
+
+    Without a ``store`` the resolver is synchronous and byte-identical
+    to the historical behavior. With a ``store`` (any object exposing
+    ``get_agent(name)`` — an already-scoped ``WorkflowStore``) the
+    resolver is an **async** callable; the engine awaits awaitable
+    resolver results. Stored rows are complete specs: a row whose name
+    matches a builtin shadows it entirely (delete = revert).
+    """
+
     def _overlay(name: str) -> Path | None:
         if overrides_dir is None:
             return None
@@ -133,7 +146,27 @@ def build_agent_resolver(
     def resolve(name: str, params: dict[str, Any]) -> AgentSpec:
         return load_agent(name, parameters=params, override_yaml=_overlay(name))
 
-    return resolve
+    if store is None:
+        return resolve
+
+    from .core.agent_loader import agent_dict_from_row, load_agent_from_dict
+
+    async def resolve_with_store(name: str, params: dict[str, Any]) -> AgentSpec:
+        row = await store.get_agent(name)
+        if row is not None:
+            return load_agent_from_dict(agent_dict_from_row(row), parameters=params)
+        try:
+            return resolve(name, params)
+        except ConfigError as e:
+            # Extend the unknown-name error with stored agents so the
+            # message lists the full catalog (builtin ∪ stored).
+            if "No built-in agent named" in str(e):
+                stored = sorted(a.name for a in await store.list_agents())
+                if stored:
+                    raise ConfigError(f"{e} Stored agents: {stored}") from e
+            raise
+
+    return resolve_with_store
 
 
 def build_sandbox_factory(config: DevflowConfig) -> Callable[[], Sandbox]:
@@ -192,7 +225,7 @@ def build_runtime(
         store=store,
         registry=registry,
         stage_runner=stage_runner if stage_runner is not None else build_stage_runner(config),
-        agent_resolver=build_agent_resolver(overrides_dir),
+        agent_resolver=build_agent_resolver(overrides_dir, store=store),
         sandbox_factory=sandbox_factory if sandbox_factory is not None else build_sandbox_factory(config),
         providers=providers,
         config=config,

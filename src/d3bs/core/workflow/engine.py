@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import uuid
@@ -514,7 +515,12 @@ class WorkflowEngine:
         except WorkflowRefError as e:
             return "failed", {}, f"input resolution failed: {e}", None
         try:
-            spec = self._agent_resolver(node.agent, params) if node.agent else None
+            # The resolver may be sync (file/builtin chain) or async
+            # (store-backed lookup). Resolution happens before any
+            # journaled side effect, so a failure maps to node
+            # `failed` exactly like the sync path.
+            maybe_spec = self._agent_resolver(node.agent, params) if node.agent else None
+            spec = await maybe_spec if inspect.isawaitable(maybe_spec) else maybe_spec
         except Exception as e:
             return "failed", {}, f"agent spec load failed: {e}", None
         stage = StageSpec(

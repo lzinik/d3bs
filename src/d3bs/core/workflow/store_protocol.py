@@ -91,6 +91,29 @@ class JournalRow:
     result: dict[str, Any] | None
 
 
+@dataclass
+class AgentRow:
+    """A stored (user-authored or customized-builtin) agent definition.
+
+    Stored agents are **complete specs**, not sparse overlays: the UI
+    loads the full builtin before customizing, so a row is
+    self-sufficient. A row whose ``name`` matches a builtin *shadows*
+    it (delete = revert to builtin); ``parameters`` are always derived
+    from the Jinja template, never stored."""
+
+    name: str
+    description: str
+    prompt_template: str
+    model: str | None
+    tools: list[str]
+    max_iterations: int | None
+    timeout_seconds: float | None
+    hooks: dict[str, Any]
+    created_at: datetime
+    updated_at: datetime
+    tenant_id: str = DEFAULT_TENANT
+
+
 @runtime_checkable
 class WorkflowStore(Protocol):
     """The store surface the engine, scheduler, API, and CLI consume.
@@ -192,6 +215,23 @@ class WorkflowStore(Protocol):
     async def get_workflow(self, name: str) -> WorkflowRow | None: ...
     async def list_workflows(self) -> list[WorkflowRow]: ...
     async def delete_workflow(self, name: str) -> bool: ...
+
+    # -- stored agents (web CRUD; shadow builtins by name) -------------
+    async def put_agent(
+        self,
+        name: str,
+        *,
+        description: str,
+        prompt_template: str,
+        model: str | None,
+        tools: list[str],
+        max_iterations: int | None,
+        timeout_seconds: float | None,
+        hooks: dict[str, Any],
+    ) -> None: ...
+    async def get_agent(self, name: str) -> AgentRow | None: ...
+    async def list_agents(self) -> list[AgentRow]: ...
+    async def delete_agent(self, name: str) -> bool: ...
 
     # -- usage metering ------------------------------------------------
     async def usage_summary(

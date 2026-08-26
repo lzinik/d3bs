@@ -205,6 +205,66 @@ class StoreContractMixin:
         assert await store.delete_workflow("wf") is False
         assert await store.put_workflow_layout("ghost", {}) is False
 
+    async def test_agents_crud_round_trip(self, store: WorkflowStore) -> None:
+        from d3bs.core.workflow.store_protocol import AgentRow
+
+        assert await store.get_agent("probe") is None
+        assert await store.list_agents() == []
+
+        await store.put_agent(
+            "probe",
+            description="a probe agent",
+            prompt_template="Do the thing for {{ mr_id }}.",
+            model=None,
+            tools=["Read", "Grep"],
+            max_iterations=7,
+            timeout_seconds=90.0,
+            hooks={},
+        )
+        row = await store.get_agent("probe")
+        assert isinstance(row, AgentRow)
+        assert row.description == "a probe agent"
+        assert row.prompt_template == "Do the thing for {{ mr_id }}."
+        assert row.model is None
+        assert row.tools == ["Read", "Grep"]
+        assert row.max_iterations == 7
+        assert row.timeout_seconds == 90.0
+        assert row.hooks == {}
+
+        # upsert replaces the whole spec (complete specs, not overlays)
+        await store.put_agent(
+            "probe",
+            description="v2",
+            prompt_template="New body {{ x }}.",
+            model="some-model",
+            tools=[],
+            max_iterations=None,
+            timeout_seconds=None,
+            hooks={"PreToolUse": [{"match": "Bash", "handler": "h"}]},
+        )
+        row2 = await store.get_agent("probe")
+        assert row2 is not None
+        assert row2.description == "v2" and row2.model == "some-model"
+        assert row2.tools == [] and row2.max_iterations is None
+        assert row2.hooks == {"PreToolUse": [{"match": "Bash", "handler": "h"}]}
+        assert row2.updated_at >= row.updated_at
+
+        await store.put_agent(
+            "another",
+            description="",
+            prompt_template="B",
+            model=None,
+            tools=[],
+            max_iterations=None,
+            timeout_seconds=None,
+            hooks={},
+        )
+        assert [a.name for a in await store.list_agents()] == ["another", "probe"]
+
+        assert await store.delete_agent("probe") is True
+        assert await store.delete_agent("probe") is False
+        assert await store.get_agent("probe") is None
+
     async def test_usage_summary_contract(self, store: WorkflowStore) -> None:
         from datetime import UTC as _UTC
         from datetime import datetime as _dt2

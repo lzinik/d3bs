@@ -160,6 +160,25 @@ CREATE TABLE IF NOT EXISTS context_documents (
 );
 CREATE INDEX IF NOT EXISTS idx_context_tsv ON context_documents USING GIN (tsv);
 
+-- Stored agent definitions (idempotent append; no version bump — see
+-- the llm_managed note above). Complete specs, not sparse overlays; a
+-- row whose name matches a builtin shadows it per tenant. parameters
+-- are derived from the Jinja template at load time, never stored.
+CREATE TABLE IF NOT EXISTS agents (
+    tenant_id       TEXT NOT NULL REFERENCES tenants(tenant_id),
+    name            TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    prompt_template TEXT NOT NULL,
+    model           TEXT,
+    tools_json      TEXT NOT NULL DEFAULT '[]',
+    max_iterations  INTEGER,
+    timeout_seconds DOUBLE PRECISION,
+    hooks_json      TEXT NOT NULL DEFAULT '{}',
+    created_at      TIMESTAMPTZ NOT NULL,
+    updated_at      TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (tenant_id, name)
+);
+
 CREATE TABLE IF NOT EXISTS webhook_bindings (
     tenant_id     TEXT NOT NULL REFERENCES tenants(tenant_id),
     provider      TEXT NOT NULL,
