@@ -62,6 +62,11 @@ _CI_BABYSITTER: dict[str, Any] = {
                 "mr_id": "$trigger.mr_id",
                 "check": "$nodes.check.outputs",
             },
+            # The ci_failure_analyst recorder (CIDiagnosisArgs) requires
+            # `summary`; `report` consumes it below. Declarations are
+            # informational (outputs flow regardless) but editors scaffold
+            # from them — keep them honest.
+            "outputs": ["summary"],
         },
         {
             "id": "report",
@@ -134,7 +139,8 @@ _TICKET_TO_MR: dict[str, Any] = {
     "nodes": [
         {"id": "fetch_ticket", "type": "action", "action": "jira.fetch_ticket",
          "edge_mode": "first",
-         "with": {"ticket_id": "$trigger.ticket_id"}},
+         "with": {"ticket_id": "$trigger.ticket_id"},
+         "outputs": ["ticket"]},
         {"id": "setup", "type": "action", "action": "workspace.setup",
          "edge_mode": "first",
          "with": {
@@ -143,7 +149,8 @@ _TICKET_TO_MR: dict[str, Any] = {
              "default_branch": "$trigger.default_branch",
              "use_cache": "$trigger.use_cache",
              "refresh_cache": "$trigger.refresh_cache",
-         }},
+         },
+         "outputs": ["workspace"]},
         # Agent-node `inputs` replicate the legacy pipeline stage inputs
         # exactly — the runner re-renders each prompt from these alone.
         {"id": "ticket_reader", "type": "agent", "agent": "ticket_reader",
@@ -223,7 +230,8 @@ _TICKET_TO_MR: dict[str, Any] = {
                   "title": "$nodes.mr_author.outputs.title",
                   "body": "$nodes.mr_author.outputs.body",
                   "draft": "$nodes.mr_author.outputs.draft",
-                  "labels": "$nodes.mr_author.outputs.labels"}},
+                  "labels": "$nodes.mr_author.outputs.labels"},
+         "outputs": ["mr_id", "mr_url"]},
         {"id": "comment_followup", "type": "action", "action": "gitlab.post_mr_comment",
          "with": {"repo_host": "$trigger.repo_host",
                   "repo_path": "$trigger.repo_path",

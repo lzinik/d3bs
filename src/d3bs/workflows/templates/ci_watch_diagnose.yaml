@@ -19,6 +19,7 @@ nodes:
       repo_host: $trigger.repo_host
       repo_path: $trigger.repo_path
       mr_id: $trigger.mr_id
+    outputs: [mr_state, ci_status, has_conflicts, approved, behind_count]
     retry:
       max: 2
       backoff_seconds: 30
@@ -30,6 +31,7 @@ nodes:
       repo_path: $trigger.repo_path
       mr_id: $trigger.mr_id
       check: $nodes.check.outputs
+    outputs: [summary]
   - id: report
     type: action
     action: repo.post_mr_comment

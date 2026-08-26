@@ -38,6 +38,10 @@ _ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DURATION_RE = re.compile(r"^(\d+)(s|m|h|d)$")
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
+#: `$nodes.<id>.outputs.<key>` occurrences inside edge conditions (the
+#: `$`-sugar form conditions are written in; see conditions.normalize).
+_OUTPUT_KEY_REF_RE = re.compile(r"\$nodes\.([a-z][a-z0-9_]*)\.outputs\.([A-Za-z][A-Za-z0-9_]*)")
+
 #: TriggerSpec.inputs value marking a run input the caller must supply.
 REQUIRED_INPUT = "!required"
 
@@ -55,6 +59,29 @@ class WorkflowValidationError(ConfigError):
     ) -> None:
         super().__init__(message)
         self.structured: list[dict[str, Any]] = structured or []
+
+
+def _iter_param_output_refs(value: Any) -> list[tuple[str, str]]:
+    """``(node_id, key)`` for every full-string ``$nodes.<id>.outputs.<key>``
+    reference inside a params structure (``with:`` / ``inputs:`` values).
+
+    Mirrors ``_resolve_ref`` semantics: only whole strings starting with
+    ``$`` are references, and the declared-output key is the path part
+    directly after ``outputs`` (deeper parts index into that value).
+    """
+    out: list[tuple[str, str]] = []
+    if isinstance(value, str):
+        if value.startswith("$"):
+            parts = value[1:].split(".")
+            if len(parts) >= 4 and parts[0] == "nodes" and parts[2] == "outputs":
+                out.append((parts[1], parts[3]))
+    elif isinstance(value, dict):
+        for v in value.values():
+            out.extend(_iter_param_output_refs(v))
+    elif isinstance(value, list):
+        for v in value:
+            out.extend(_iter_param_output_refs(v))
+    return out
 
 
 def parse_duration(text: str) -> float:
@@ -345,6 +372,36 @@ class WorkflowDoc(BaseModel):
                 "workflow %r mixes timer nodes with workspace use: a parked "
                 "run's workspace is destroyed and does not survive resume",
                 self.workflow,
+            )
+
+        # Declared `outputs:` are informational — the engine stores and
+        # resolves node outputs regardless — but editors scaffold from
+        # them, so a `$nodes.<id>.outputs.<key>` reference to a key the
+        # producing node does not declare gets a load-time warning (same
+        # convention as the timer/workspace warning above, never an error).
+        declared = {n.id: set(n.outputs) for n in self.nodes}
+        undeclared: list[str] = []
+        for i, edge in enumerate(self.edges):
+            if edge.if_ is None:
+                continue
+            for node_id, key in _OUTPUT_KEY_REF_RE.findall(edge.if_):
+                if node_id in declared and key not in declared[node_id]:
+                    undeclared.append(f"edge[{i}] if: $nodes.{node_id}.outputs.{key}")
+        for n in self.nodes:
+            for label, params in (("inputs", n.inputs), ("with", n.with_)):
+                for node_id, key in _iter_param_output_refs(params):
+                    if node_id in declared and key not in declared[node_id]:
+                        undeclared.append(
+                            f"node {n.id!r} {label}: $nodes.{node_id}.outputs.{key}"
+                        )
+        if undeclared:
+            _log.warning(
+                "workflow %r references node outputs missing from the "
+                "producing node's `outputs:` declaration (outputs still "
+                "flow at runtime; declare the key(s) to keep editor "
+                "scaffolding honest): %s",
+                self.workflow,
+                "; ".join(undeclared),
             )
         return self
 

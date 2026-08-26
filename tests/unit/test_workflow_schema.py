@@ -252,6 +252,113 @@ def test_workspace_plus_timer_warns(caplog: pytest.LogCaptureFixture) -> None:
 
 
 # ---------------------------------------------------------------------------
+#  Undeclared-output-reference warning (informational, never an error)
+# ---------------------------------------------------------------------------
+
+
+def _undeclared_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if "`outputs:` declaration" in r.message
+    ]
+
+
+def test_params_ref_to_node_declaring_no_outputs_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING"):
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {"id": "a", "type": "agent", "agent": "diag"},
+                    {"id": "b", "type": "action", "action": "x.z",
+                     "with": {"body": "$nodes.a.outputs.summary"}},
+                ],
+            )
+        )
+    msgs = _undeclared_warnings(caplog)
+    assert len(msgs) == 1
+    assert "$nodes.a.outputs.summary" in msgs[0]
+    assert "node 'b' with" in msgs[0]
+
+
+def test_edge_condition_ref_to_undeclared_key_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING"):
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {"id": "a", "type": "action", "action": "x.y",
+                     "outputs": ["mr_state"]},
+                    {"id": "b", "type": "action", "action": "x.z"},
+                ],
+                edges=[
+                    {"from": "a", "to": "b",
+                     "if": "$nodes.a.outputs.ci_status | default('') == 'failed'"},
+                    {"from": "a", "to": "done"},
+                    {"from": "b", "to": "done"},
+                ],
+            )
+        )
+    msgs = _undeclared_warnings(caplog)
+    assert len(msgs) == 1
+    assert "edge[0] if: $nodes.a.outputs.ci_status" in msgs[0]
+
+
+def test_agent_inputs_ref_to_undeclared_key_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING"):
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {"id": "a", "type": "action", "action": "x.y",
+                     "outputs": ["ticket"]},
+                    {"id": "b", "type": "agent", "agent": "reader",
+                     "inputs": {"nested": {"deep": "$nodes.a.outputs.tikcet"}}},
+                ],
+            )
+        )
+    msgs = _undeclared_warnings(caplog)
+    assert len(msgs) == 1
+    assert "node 'b' inputs: $nodes.a.outputs.tikcet" in msgs[0]
+
+
+def test_declared_and_structural_refs_do_not_warn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING"):
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {"id": "a", "type": "agent", "agent": "diag",
+                     "outputs": ["summary"]},
+                    {"id": "b", "type": "action", "action": "x.z",
+                     "with": {
+                         # declared key: fine
+                         "body": "$nodes.a.outputs.summary",
+                         # deeper path under a declared key: fine
+                         "detail": "$nodes.a.outputs.summary.text",
+                         # whole-outputs / status / error refs: no key to check
+                         "all": "$nodes.a.outputs",
+                         "state": "$nodes.a.status",
+                         # unknown node id is a runtime concern, not this warning's
+                         "ghost": "$nodes.nope.outputs.x",
+                     }},
+                ],
+                edges=[
+                    {"from": "a", "to": "b", "if": "$nodes.a.status == 'ok'"},
+                    {"from": "a", "to": "done"},
+                    {"from": "b", "to": "done"},
+                ],
+            )
+        )
+    assert _undeclared_warnings(caplog) == []
+
+
+# ---------------------------------------------------------------------------
 #  Loaders
 # ---------------------------------------------------------------------------
 
