@@ -87,13 +87,17 @@ async def test_add_then_search_workflow(runtime_stack: dict[str, Any]) -> None:
         handle = await rt.engine.execute(add_run)
         assert handle.status == "done"
         execs = await scoped.list_executions(add_run)
-        assert execs[0].outputs == {"doc_id": "runbook", "created": True}
+        assert execs[0].outputs == {
+                "doc_id": "runbook", "created": True, "embedded": False
+            }
 
         # re-adding is idempotent (upsert; created False)
         add_run2 = await start_run(rt.store, load_workflow_yaml_text(ADD_WF), {})
         await rt.engine.execute(add_run2)
         execs = await scoped.list_executions(add_run2)
-        assert execs[0].outputs == {"doc_id": "runbook", "created": False}
+        assert execs[0].outputs == {
+                "doc_id": "runbook", "created": False, "embedded": False
+            }
     finally:
         await rt.aclose()
 

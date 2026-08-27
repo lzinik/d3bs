@@ -47,7 +47,8 @@ Per-tenant credentials live Fernet-encrypted in `tenant_credentials`
 is the documented cloud adapter, not built here; **rotation is out of
 scope** and loss makes stored credentials unreadable). Recognized keys:
 `jira.url|token|email`, `gitlab.url|token`, `github.token|url`,
-`llm.provider|model|api_key|base_url`, `webhook.<provider>.secret`.
+`llm.provider|model|api_key|base_url`,
+`embeddings.base_url|api_key|model`, `webhook.<provider>.secret`.
 
 **Every** `set`/`resolve`/`delete` — including misses — writes a row to
 `credential_access_audit` (tenant, key, accessor, run_id when driving,
@@ -120,17 +121,42 @@ lifetime. Use them for low-sensitivity configuration (URLs, project
 ids); provider credentials belong in the credential store proper, where
 the per-tenant runtime injects them without ever entering a document.
 
-## Context store (RAG v0)
+## Context store (RAG v1: semantic with lexical fallback)
 
-Each tenant has a Postgres full-text context store (no extension
-required — `to_tsvector('english', …)` is core Postgres). Load
-documents with `PUT /api/context/{doc_id}` (`{title, body}`; doc_id
+Each tenant has a Postgres context store. Load documents with
+`PUT /api/context/{doc_id}` (`{title, body}`; doc_id
 `^[A-Za-z0-9._-]{1,128}$`, body ≤256 KB), list/get/delete/`search?q=`
 alongside; workflows enrich agent inputs with the `context.add` and
-`context.search` actions. Caveats: the text-search config is hardcoded
-`english` (degraded stemming for other languages); ranking is lexical
-(`ts_rank`), not semantic — pgvector embeddings are a documented
-follow-up. Web mode has no context store (the endpoints answer 501).
+`context.search` actions.
+
+**Semantic search** activates when BOTH hold, and degrades to lexical
+full-text (`ts_rank`, core Postgres, always available) when either is
+missing — per call, reported as `"mode": "semantic"|"lexical"` in
+search responses:
+
+1. the database has the **pgvector extension** (`init_pg` runs
+   `CREATE EXTENSION IF NOT EXISTS vector` and applies the vector
+   columns only on success — a database without pgvector keeps
+   working untouched);
+2. the tenant has an **embedding source**: the `embeddings` connector
+   (`base_url` to an OpenAI-compatible `/embeddings` endpoint +
+   `model`; `api_key` optional — keyless local endpoints work), or
+   the platform fallback `D3BS_PLATFORM_EMBED_BASE_URL`/`_MODEL`
+   (+ optional `_API_KEY`; never combined with a tenant base_url —
+   the same exfiltration guard as managed inference).
+
+Documents embed at write time, best-effort: the write always
+succeeds, `"embedded": false` marks rows that didn't embed (and an
+update without a fresh embedding NULLs any stale vector). Semantic
+search covers rows embedded under the tenant's CURRENT model (the
+`vector` column is dimensionless; per-row model tags make dimension
+mismatches impossible) and falls back to lexical when no such rows
+match. `?mode=lexical` forces the fallback. Embedding calls audit as
+accessor `serve:context` and meter as `context.embed_complete`
+events. Caveats: exact scan (no vector index in v1 — per-tenant
+stores are small); text-search config hardcoded `english` for the
+lexical path. Web mode has no context store (the endpoints answer
+501).
 
 ## Known limitations (v0)
 

@@ -78,7 +78,7 @@ Four pillars:
 | `src/d3bs/workflow_runtime.py` | Wires ONE process-global runtime: config → providers, stage runner, agent resolver, engine over the local store. |
 | `src/d3bs/tenant_runtime.py` | Hosted mode: per-run, per-tenant runtime assembly — resolves tenant credentials (audited), builds providers/stage-runner/engine over a tenant-scoped store. |
 | `src/d3bs/api/` | FastAPI control plane (`create_app(mode="web"|"serve")`): workflows, runs (+SSE), **agents (CRUD + catalogs)**, **builder (plan/generate/instructions/chat)**, connectors, context, tenant webhooks, auth, event bus. Imports no vendor SDK and no `d3bs.hosted` at module level. |
-| `src/d3bs/hosted/` | Multi-tenant substrate on Postgres: `schema.py` (DDL), `store.py` (PostgresWorkflowStore), `tenants.py` (tenants + hashed API keys), `secrets.py` (Fernet credential store + access audit), `queue.py` (SKIP LOCKED work queue), `lease.py` (worker leases/heartbeats/reaper), `worker.py` (execution worker), `notify.py` (LISTEN/NOTIFY event relay), `dispatch.py`, `retrieval.py` (context store), `fakes.py` (recording fakes). |
+| `src/d3bs/hosted/` | Multi-tenant substrate on Postgres: `schema.py` (DDL), `store.py` (PostgresWorkflowStore), `tenants.py` (tenants + hashed API keys), `secrets.py` (Fernet credential store + access audit), `queue.py` (SKIP LOCKED work queue), `lease.py` (worker leases/heartbeats/reaper), `worker.py` (execution worker), `notify.py` (LISTEN/NOTIFY event relay), `dispatch.py`, `retrieval.py` (context store: lexical + optional pgvector semantic), `embeddings.py` (per-tenant embedding client), `fakes.py` (recording fakes). |
 | `src/d3bs/export/` | Export packs: `pack.py` (assembly), `inline_doc.py`, `mcp_config.py`, `agent_cards.py`, `runbook.py`, `readme.py`, `conditions_text.py`. |
 | `src/d3bs/core/providers/` | Jira / GitHub / GitLab clients + `RepoRef`; `core/sandbox/` Docker workspace. |
 | `src/d3bs/cli.py` | Typer CLI: platform commands (`web`, `serve`, `worker`, `workflow *`, `tenant *`) + the legacy pipeline commands (`solve`, `comments`, `run`, `daemon *`). |
@@ -357,9 +357,12 @@ this API.
 - **Managed inference** (`tenant_runtime.py`): tenant BYO key → else
   `D3BS_PLATFORM_LLM_*` fallback, flagged `llm_managed` and metered per
   tenant (`usage_summary`, `/api/usage`).
-- **Context store** (`hosted/retrieval.py`): Postgres full-text
-  (`tsvector`) document store exposed as `context.add` / `context.search`
-  actions and `/api/context`.
+- **Context store** (`hosted/retrieval.py`): per-tenant document store
+  exposed as `context.add` / `context.search` actions and
+  `/api/context`. Semantic (pgvector cosine, embed-on-write via the
+  tenant's `embeddings.*` connector or the platform fallback) when the
+  extension + an embedding source exist; lexical full-text
+  (`tsvector`) otherwise — per-call fallback, reported as `mode`.
 
 Execution topology: API pods never execute workflows; workers never serve
 HTTP. Both share only Postgres.

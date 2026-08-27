@@ -137,6 +137,14 @@ def create_app(
         from ..hosted.retrieval import PgContextStore
 
         app.state.context_store = PgContextStore(pool)
+        from ..hosted.embeddings import resolve_tenant_embeddings
+
+        async def _embedder_for(tenant_id: str) -> object | None:
+            return await resolve_tenant_embeddings(
+                tenant_id, app.state.cred_store, accessor="serve:context"
+            )
+
+        app.state.context_embedder_factory = _embedder_for
         app.state.runtime = None  # no in-process engine: workers drive runs
         app.state.run_tasks = {}
         app.state.principal_cache = {}

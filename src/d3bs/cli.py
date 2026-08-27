@@ -1200,7 +1200,7 @@ def tenant_key_revoke(
 @tenant_app.command("cred-set")
 def tenant_cred_set(
     tenant_id: str = typer.Argument(...),
-    key: str = typer.Argument(..., help="e.g. github.token, llm.api_key, webhook.github.secret"),
+    key: str = typer.Argument(..., help="e.g. github.token, llm.api_key, embeddings.base_url, webhook.github.secret"),
     value_env: str | None = typer.Option(
         None, "--value-env", help="Env var holding the value (else stdin). Never argv."
     ),

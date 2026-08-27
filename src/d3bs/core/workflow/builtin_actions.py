@@ -343,8 +343,12 @@ async def context_add(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any
         raise ActionError(
             f"context.add: body exceeds {_MAX_CONTEXT_BYTES} bytes"
         )
-    created = await retrieval.add(doc_id, title, body)
-    return {"doc_id": doc_id, "created": bool(created)}
+    result = await retrieval.add(doc_id, title, body)
+    return {
+        "doc_id": doc_id,
+        "created": bool(result["created"]),
+        "embedded": bool(result.get("embedded", False)),
+    }
 
 
 async def context_search(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -355,8 +359,9 @@ async def context_search(ctx: ActionContext, args: dict[str, Any]) -> dict[str, 
     limit = args.get("limit", 5)
     if not isinstance(limit, int) or not (1 <= limit <= 20):
         raise ActionError("context.search: limit must be an integer 1..20")
-    results = await retrieval.search(query, limit=limit)
-    return {"results": results, "count": len(results)}
+    out = await retrieval.search(query, limit=limit)
+    results = out["results"]
+    return {"results": results, "count": len(results), "mode": out["mode"]}
 
 
 def register_builtin_actions(registry: ActionRegistry) -> None:

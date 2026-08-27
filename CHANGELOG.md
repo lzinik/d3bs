@@ -8,6 +8,18 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Semantic context search (RAG v1)**: the hosted context store
+  embeds documents at write time via a new per-tenant `embeddings`
+  connector (OpenAI-compatible `/embeddings`; platform-env fallback
+  with the managed-inference exfiltration guard) and searches by
+  pgvector cosine distance, falling back to lexical full-text per
+  call whenever the extension, an embedding source, or current-model
+  rows are missing (`mode` reported; `?mode=lexical` forces it;
+  `embedded` flag on writes; stale vectors NULLed on unembedded
+  updates). `init_pg` applies the vector columns only when
+  `CREATE EXTENSION vector` succeeds — databases without pgvector
+  keep working lexically. CI's Postgres image is now
+  `pgvector/pgvector:pg17`.
 - Streaming copilot `mutation` frames now carry a `doc` snapshot of
   the session document after each edit — the canvas live preview's
   data source. Stream-only: the non-streaming response and the

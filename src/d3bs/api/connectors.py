@@ -130,6 +130,23 @@ def _catalog(mode: str) -> list[CatalogEntry]:
         ),
     ]
     if serve:
+        entries.append(
+            CatalogEntry(
+                id="embeddings",
+                title="Embeddings",
+                description="Semantic search for the context store — an "
+                "OpenAI-compatible /embeddings endpoint.",
+                fields=[
+                    _field("base_url", "Base URL", "url", required=True,
+                           placeholder="https://api.openai.com/v1 or a local endpoint"),
+                    _field("model", "Model", required=True,
+                           placeholder="text-embedding-3-small or nomic-embed-text"),
+                    _field("api_key", "API key", "password"),
+                ],
+                notes="Optional — without it (or without the pgvector "
+                "extension in the database) context search stays lexical.",
+            )
+        )
         for provider in ("github", "gitlab", "jira"):
             entries.append(
                 CatalogEntry(

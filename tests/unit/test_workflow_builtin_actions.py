@@ -303,9 +303,13 @@ async def test_context_add_validation_and_search() -> None:
     from d3bs.core.workflow.builtin_actions import context_add, context_search
 
     fake = AsyncMock()
-    fake.add = AsyncMock(return_value=True)
-    fake.search = AsyncMock(return_value=[{"doc_id": "d", "title": "t",
-                                           "snippet": "…", "rank": 0.5}])
+    fake.add = AsyncMock(return_value={"created": True, "embedded": False})
+    fake.search = AsyncMock(
+        return_value={
+            "results": [{"doc_id": "d", "title": "t", "snippet": "…", "rank": 0.5}],
+            "mode": "lexical",
+        }
+    )
     ctx = _ctx({"retrieval": fake})
     with pytest.raises(ActionError, match="doc_id is required"):
         await context_add(ctx, {"title": "t", "body": "b"})
@@ -314,7 +318,7 @@ async def test_context_add_validation_and_search() -> None:
     with pytest.raises(ActionError, match="exceeds"):
         await context_add(ctx, {"doc_id": "d", "title": "t", "body": "x" * 300_000})
     assert await context_add(ctx, {"doc_id": "d", "title": "t", "body": "b"}) == {
-        "doc_id": "d", "created": True
+        "doc_id": "d", "created": True, "embedded": False
     }
     with pytest.raises(ActionError, match="query is required"):
         await context_search(ctx, {})
@@ -322,3 +326,4 @@ async def test_context_add_validation_and_search() -> None:
         await context_search(ctx, {"query": "x", "limit": 99})
     out = await context_search(ctx, {"query": "hello"})
     assert out["count"] == 1 and out["results"][0]["doc_id"] == "d"
+    assert out["mode"] == "lexical"
