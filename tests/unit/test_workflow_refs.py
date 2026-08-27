@@ -76,3 +76,59 @@ def test_resolve_structure_scalars_untouched() -> None:
     assert resolve_structure(5, _ctx()) == 5
     assert resolve_structure(None, _ctx()) is None
     assert resolve_structure(True, _ctx()) is True
+
+
+# ---------------------------------------------------------------------------
+#  Embedded interpolation
+# ---------------------------------------------------------------------------
+
+
+def test_embedded_prefix_midfix_and_multiple_tokens() -> None:
+    assert resolve_structure("d3bs/$trigger.mr_id", _ctx()) == "d3bs/42"
+    assert (
+        resolve_structure("$trigger.mr_id: automated fix", _ctx())
+        == "42: automated fix"
+    )
+    assert (
+        resolve_structure(
+            "run $run.id saw $nodes.check.outputs.ci_status", _ctx()
+        )
+        == "run r-1 saw failed"
+    )
+
+
+def test_embedded_non_string_scalar_stringifies() -> None:
+    assert resolve_structure("count=$nodes.check.outputs.n!", _ctx()) == "count=3!"
+
+
+def test_dollar_dollar_escapes_literal() -> None:
+    assert resolve_structure("cost $$100", _ctx()) == "cost $100"
+    assert resolve_structure("$$trigger.mr_id", _ctx()) == "$trigger.mr_id"
+
+
+def test_embedded_token_ends_at_punctuation_and_hyphen() -> None:
+    # `-x` is outside the token charset: the ref is `$trigger.mr_id`
+    assert resolve_structure("d3bs/$trigger.mr_id-x", _ctx()) == "d3bs/42-x"
+    assert resolve_structure("see $nodes.check.status.", _ctx()) == "see ok."
+
+
+def test_embedded_dict_valued_token_rejected() -> None:
+    with pytest.raises(WorkflowRefError, match="scalar"):
+        resolve_structure("payload: $nodes.check.outputs", _ctx())
+
+
+def test_embedded_unknown_key_raises() -> None:
+    with pytest.raises(WorkflowRefError, match="ghost"):
+        resolve_structure("v=$nodes.check.outputs.ghost", _ctx())
+
+
+def test_dollar_near_misses_still_fail_loudly() -> None:
+    # misspelled root: no interpolation token, still a loud error
+    with pytest.raises(WorkflowRefError):
+        resolve_structure("$triger.mr_id", _ctx())
+
+
+def test_whole_refs_keep_exact_semantics() -> None:
+    # bare roots and dict-valued whole refs are untouched by interpolation
+    assert resolve_structure("$trigger", _ctx()) == _ctx()["trigger"]
+    assert resolve_structure("$nodes.nap.outputs", _ctx()) == {}

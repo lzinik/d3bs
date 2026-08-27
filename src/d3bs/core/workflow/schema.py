@@ -62,19 +62,14 @@ class WorkflowValidationError(ConfigError):
 
 
 def _iter_param_output_refs(value: Any) -> list[tuple[str, str]]:
-    """``(node_id, key)`` for every full-string ``$nodes.<id>.outputs.<key>``
-    reference inside a params structure (``with:`` / ``inputs:`` values).
-
-    Mirrors ``_resolve_ref`` semantics: only whole strings starting with
-    ``$`` are references, and the declared-output key is the path part
-    directly after ``outputs`` (deeper parts index into that value).
+    """``(node_id, key)`` for every ``$nodes.<id>.outputs.<key>`` reference
+    inside a params structure (``with:`` / ``inputs:`` values) — whole-string
+    refs and tokens embedded in longer strings alike, mirroring
+    ``refs.resolve_value`` (the regex is the same one conditions use).
     """
     out: list[tuple[str, str]] = []
     if isinstance(value, str):
-        if value.startswith("$"):
-            parts = value[1:].split(".")
-            if len(parts) >= 4 and parts[0] == "nodes" and parts[2] == "outputs":
-                out.append((parts[1], parts[3]))
+        out.extend(_OUTPUT_KEY_REF_RE.findall(value))
     elif isinstance(value, dict):
         for v in value.values():
             out.extend(_iter_param_output_refs(v))

@@ -399,7 +399,8 @@ d3bs workflows are durable graphs:
 - Cycles are allowed and must be bounded: give loop-back edges a
   `max_fires` cap.
 - Values in `params` may reference `$trigger.<input>` /
-  `$nodes.<id>.outputs.<key>` or be literals. NEVER emit ${VAR} or
+  `$nodes.<id>.outputs.<key>` or be literals; refs may also be embedded
+  inside longer strings ("d3bs/$trigger.ticket_id"). NEVER emit ${VAR} or
   ${secret:...} references — connectors are configured separately.
 - `trigger_inputs` maps input name -> "!required" (caller must supply)
   or a default value. Webhook triggers also need `trigger_provider`,

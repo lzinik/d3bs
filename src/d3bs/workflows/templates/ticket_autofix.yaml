@@ -56,6 +56,9 @@ nodes:
       repo_path: $trigger.repo_path
       source_branch: d3bs/$trigger.ticket_id
       title: "$trigger.ticket_id: automated fix"
+      body: >-
+        Automated fix for $trigger.ticket_id, opened by the d3bs
+        ticket_autofix workflow. See the linked ticket for context.
     outputs: [mr_id, mr_url]
   - id: linkback
     type: action

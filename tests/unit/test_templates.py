@@ -71,3 +71,53 @@ def test_builtins_and_templates_declare_consumed_outputs(
         if "`outputs:` declaration" in r.message
     ]
     assert offending == []
+
+
+def _template_yaml(name: str) -> str:
+    return next(t for t in list_templates() if t["name"] == name)["yaml"]
+
+
+async def test_ticket_autofix_executes_with_resolved_embedded_refs() -> None:
+    """Run the shipped template end-to-end on the engine harness: every
+    embedded ref (branch names, commit message, MR title/body) must reach
+    the actions RESOLVED — the exact regression that shipped unnoticed
+    because nothing executed this template."""
+    import yaml
+
+    from d3bs.core.agent_loader import AgentSpec
+    from d3bs.core.workflow.actions import ActionRegistry
+
+    from .test_workflow_engine import _engine, _register_recorder, _run
+
+    reg = ActionRegistry()
+    ws = _register_recorder(reg, "workspace.setup", result={"workspace": "/ws"})
+    branch = _register_recorder(reg, "git.create_branch")
+    commit = _register_recorder(reg, "git.commit_all")
+    push = _register_recorder(reg, "gitlab.push_branch")
+    mr = _register_recorder(
+        reg, "gitlab.create_mr", result={"mr_id": 7, "mr_url": "https://gl/mr/7"}
+    )
+    link = _register_recorder(reg, "jira.link_mr")
+    _register_recorder(reg, "workspace.teardown")
+
+    engine, *_ = _engine(
+        registry=reg,
+        agent_resolver=lambda name, params: AgentSpec(
+            name=name, description="d", prompt="p"
+        ),
+    )
+    doc_dict = yaml.safe_load(_template_yaml("ticket_autofix"))
+    await _run(
+        engine,
+        doc_dict,
+        {"ticket_id": "TICK-7", "repo_host": "gitlab.example.com", "repo_path": "g/p"},
+    )
+
+    assert ws[0]["repo_path"] == "g/p"
+    assert branch[0]["branch"] == "d3bs/TICK-7"  # embedded prefix resolved
+    assert commit[0]["message"] == "TICK-7: automated fix"  # $-leading embed
+    assert push[0]["branch"] == "d3bs/TICK-7"
+    assert mr[0]["source_branch"] == "d3bs/TICK-7"
+    assert mr[0]["title"] == "TICK-7: automated fix"
+    assert "TICK-7" in mr[0]["body"] and mr[0]["body"]  # required arg present
+    assert link[0] == {"ticket_id": "TICK-7", "mr_url": "https://gl/mr/7"}

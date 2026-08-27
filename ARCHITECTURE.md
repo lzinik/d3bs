@@ -132,7 +132,9 @@ edges:
   gives a durable per-run cap (an exhausted edge evaluates false) — the
   bounded-cycle primitive.
 - **Data flow:** `$trigger.x` and `$nodes.<id>.outputs.<key>` references
-  resolve through `refs.py`. Agent `inputs` keys are the Jinja2 variables
+  resolve through `refs.py` — as whole values (any type) or embedded
+  inside longer strings (`d3bs/$trigger.ticket_id`; `$$` escapes a
+  literal `$`). Agent `inputs` keys are the Jinja2 variables
   of the agent's prompt template.
 - **Triggers:** `manual` (caller supplies `inputs`; `"!required"` marks
   mandatory ones) or `webhook` (provider + events + a `map` of
