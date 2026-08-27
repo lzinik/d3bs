@@ -221,6 +221,21 @@ class PostgresWorkflowStore:
             _now(),
         )
 
+    async def park_run(
+        self, run_id: str, *, wake_at: datetime, reason: str
+    ) -> None:
+        """Park with an explicit wake time (quota-parked runs resume
+        when the billing period resets)."""
+        pool = await self._pool()
+        await pool.execute(
+            "UPDATE workflow_runs SET status = 'parked', status_reason = $2,"
+            " wake_at = $3, updated_at = $4 WHERE run_id = $1",
+            run_id,
+            reason,
+            wake_at,
+            _now(),
+        )
+
     async def set_edge_fires(self, run_id: str, fires: dict[str, int]) -> None:
         pool = await self._pool()
         await pool.execute(

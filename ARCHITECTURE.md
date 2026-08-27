@@ -356,7 +356,12 @@ this API.
   `trigger.map` — fail-secure.
 - **Managed inference** (`tenant_runtime.py`): tenant BYO key → else
   `D3BS_PLATFORM_LLM_*` fallback, flagged `llm_managed` and metered per
-  tenant (`usage_summary`, `/api/usage`).
+  tenant (`usage_summary`, `/api/usage`). Billing v1 (`hosted/
+  billing.py`): the managed ledger (run tokens + the `usage_events`
+  table for builder/embedding calls), monthly token quotas
+  (`tenant quota-set`), admission control (402 / park-until-reset),
+  and the `/api/billing` statement with optional `D3BS_BILLING_*`
+  pricing.
 - **Context store** (`hosted/retrieval.py`): per-tenant document store
   exposed as `context.add` / `context.search` actions and
   `/api/context`. Semantic (pgvector cosine, embed-on-write via the

@@ -145,6 +145,22 @@ ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS llm_managed BOOLEAN NOT NULL 
 CREATE INDEX IF NOT EXISTS idx_exec_tenant_started
     ON node_executions (tenant_id, started_at);
 
+-- Managed-inference billing v1 (idempotent appends): a monthly managed
+-- token quota per tenant (NULL = unlimited) and the usage-event ledger
+-- for builder/copilot + embedding calls, which have no run execution.
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS managed_token_quota BIGINT;
+CREATE TABLE IF NOT EXISTS usage_events (
+    tenant_id     TEXT NOT NULL REFERENCES tenants(tenant_id),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    source        TEXT NOT NULL,
+    purpose       TEXT NOT NULL,
+    llm_managed   BOOLEAN NOT NULL,
+    input_tokens  BIGINT NOT NULL DEFAULT 0,
+    output_tokens BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_usage_events_tenant
+    ON usage_events (tenant_id, created_at);
+
 -- Per-tenant context store (Postgres full-text base; the pgvector
 -- columns are applied conditionally by init_pg — see VECTOR_SCHEMA).
 CREATE TABLE IF NOT EXISTS context_documents (

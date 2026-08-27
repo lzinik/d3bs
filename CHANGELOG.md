@@ -8,6 +8,16 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Managed-inference billing v1**: the `llm_managed` flag becomes a
+  billing surface. New `usage_events` ledger persists builder/copilot
+  and embedding calls (previously log-lines only); `GET /api/billing`
+  returns the calendar-month statement (quota, runs/builder/embeddings
+  breakdown, remaining, reset date, optional `D3BS_BILLING_PRICE_*`
+  amount); `d3bs tenant quota-set` caps monthly managed tokens.
+  Enforcement is admission control: interactive managed calls 402
+  while exhausted, webhook runs park until the period resets (and
+  auto-resume), in-flight runs finish, managed embeds skip softly.
+  BYO tenants are never gated.
 - **Semantic context search (RAG v1)**: the hosted context store
   embeds documents at write time via a new per-tenant `embeddings`
   connector (OpenAI-compatible `/embeddings`; platform-env fallback

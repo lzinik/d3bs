@@ -85,6 +85,32 @@ async def dispatch_event(
     )
     try:
         run_id = await start_run(runtime.store, doc, inputs)
+        if getattr(runtime, "llm_managed", False):
+            # Admission control: a managed run over quota parks until
+            # the billing period resets (visible, durable, auto-wakes
+            # via the claim-due loop) instead of driving now.
+            from .billing import BillingService, quota_reason
+
+            billing = BillingService(await base_store._pool())
+            detail = await billing.quota_error_if_exhausted(event.tenant_id)
+            if detail is not None:
+                from datetime import UTC, datetime
+
+                from .billing import next_reset
+
+                now = datetime.now(UTC)
+                await base_store.park_run(
+                    run_id, wake_at=next_reset(now), reason=quota_reason(now)
+                )
+                log_event(
+                    _log,
+                    logging.INFO,
+                    "dispatch.run_quota_parked",
+                    run_id=run_id,
+                    tenant_id=event.tenant_id,
+                    workflow=workflow_name,
+                )
+                return DispatchResult(run_id=run_id, status="parked")
         if on_run_started is not None:
             await on_run_started(run_id, runtime)
         log_event(

@@ -180,6 +180,32 @@ class HostedWorker:
             )
             self._register_redactor(claimed.tenant_id, runtime)
             if runtime.llm_managed:
+                from .billing import QUOTA_REASON_PREFIX
+
+                run = await self._store.get_run(claimed.run_id)
+                if (
+                    run is not None
+                    and (run.status_reason or "").startswith(QUOTA_REASON_PREFIX)
+                ):
+                    # Quota-parked run waking at period reset: re-check;
+                    # still over → re-park to the NEXT reset.
+                    from datetime import UTC, datetime
+
+                    from .billing import BillingService, next_reset, quota_reason
+
+                    billing = BillingService(self._pool)
+                    if await billing.quota_error_if_exhausted(claimed.tenant_id):
+                        now = datetime.now(UTC)
+                        await self._store.park_run(
+                            claimed.run_id,
+                            wake_at=next_reset(now),
+                            reason=quota_reason(now),
+                        )
+                        log_event(
+                            _log, logging.INFO, "worker.resume_quota_parked",
+                            run_id=claimed.run_id, owner=self.owner,
+                        )
+                        return
                 await self._store.mark_llm_managed(claimed.run_id)
             handle = await runtime.engine.resume(claimed.run_id, force=claimed.force)
             log_event(

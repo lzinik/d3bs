@@ -23,7 +23,7 @@ from ..agents import BUILTIN_AGENTS
 from ..core.log import log_event
 from ..core.workflow.scheduler import WakeScheduler
 from ..workflow_runtime import WorkflowRuntime, build_runtime, resolve_config_lenient
-from . import agents, builder, connectors, context, runs, webhooks_tenant, workflows
+from . import agents, billing, builder, connectors, context, runs, webhooks_tenant, workflows
 from .auth import Principal, load_or_create_token, require_token
 from .events import EventBus, install_handler, remove_handler
 
@@ -140,11 +140,32 @@ def create_app(
         from ..hosted.embeddings import resolve_tenant_embeddings
 
         async def _embedder_for(tenant_id: str) -> object | None:
-            return await resolve_tenant_embeddings(
+            emb = await resolve_tenant_embeddings(
                 tenant_id, app.state.cred_store, accessor="serve:context"
             )
+            if emb is None:
+                return None
+            billing = app.state.billing
+            if emb.llm_managed and await billing.quota_error_if_exhausted(tenant_id):
+                return None  # managed embeds skip softly over quota
+
+            async def _sink(purpose: str, tokens: int) -> None:
+                await billing.record_event(
+                    tenant_id,
+                    source="embeddings",
+                    purpose=purpose,
+                    llm_managed=emb.llm_managed,
+                    input_tokens=tokens,
+                    output_tokens=0,
+                )
+
+            emb.set_usage_sink(_sink)
+            return emb
 
         app.state.context_embedder_factory = _embedder_for
+        from ..hosted.billing import BillingService
+
+        app.state.billing = BillingService(pool)
         app.state.runtime = None  # no in-process engine: workers drive runs
         app.state.run_tasks = {}
         app.state.principal_cache = {}
@@ -261,6 +282,7 @@ def create_app(
     app.include_router(runs.router, prefix="/api")
     app.include_router(agents.router, prefix="/api")
     app.include_router(builder.router, prefix="/api")
+    app.include_router(billing.router, prefix="/api")
     app.include_router(workflows.router, prefix="/api")
     app.include_router(connectors.router, prefix="/api")
     app.include_router(context.router, prefix="/api")

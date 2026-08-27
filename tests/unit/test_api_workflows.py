@@ -257,6 +257,7 @@ async def test_context_endpoints_501_in_web_mode(tmp_path: Path) -> None:
         assert (
             await client.get("/api/context/search?q=x", headers=AUTH)
         ).status_code == 501
+        assert (await client.get("/api/billing", headers=AUTH)).status_code == 501
 
 
 async def test_templates_endpoint(tmp_path: Path) -> None:
