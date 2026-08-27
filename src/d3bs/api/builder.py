@@ -94,6 +94,8 @@ async def _stage_runner_for(request: Request) -> tuple[Any, bool]:
             request.app.state.cred_store,
             accessor="serve:builder",
         )
+        if llm_managed:
+            await _refuse_if_quota_exhausted(request, str(principal.tenant_id))
         return build_stage_runner(config), llm_managed
     return build_stage_runner(request.app.state.runtime.config), False
 
@@ -158,6 +160,39 @@ async def _service_for(request: Request) -> tuple[BuilderService, bool]:
     return BuilderService(stage_runner, context_provider), llm_managed
 
 
+async def _refuse_if_quota_exhausted(request: Request, tenant_id: str) -> None:
+    """402 BEFORE any LLM call when the managed monthly quota is spent
+    (checked only for calls resolve_tenant_config flagged managed)."""
+    billing = getattr(request.app.state, "billing", None)
+    if billing is None:
+        return
+    detail = await billing.quota_error_if_exhausted(tenant_id)
+    if detail is not None:
+        raise HTTPException(status_code=402, detail=detail)
+
+
+async def _record_usage(
+    request: Request, purpose: str, llm_managed: bool, usage: dict[str, Any] | None
+) -> None:
+    """Persist the call to the usage_events ledger (serve mode only;
+    the log event from _meter is unchanged). Never fails the request."""
+    billing = getattr(request.app.state, "billing", None)
+    if billing is None:
+        return
+    usage = usage or {}
+    try:
+        await billing.record_event(
+            str(request.state.principal.tenant_id),
+            source="builder",
+            purpose=purpose,
+            llm_managed=llm_managed,
+            input_tokens=int(usage.get("input_tokens", 0) or 0),
+            output_tokens=int(usage.get("output_tokens", 0) or 0),
+        )
+    except Exception:  # ledger write must never break the response
+        _log.exception("usage_events write failed")
+
+
 def _meter(purpose: str, llm_managed: bool, usage: dict[str, Any] | None) -> None:
     usage = usage or {}
     log_event(
@@ -179,6 +214,7 @@ async def builder_plan(request: Request, body: PlanRequest) -> dict[str, Any]:
     except BuilderError as exc:
         raise HTTPException(status_code=502, detail=f"builder failed: {exc}") from exc
     _meter("plan", llm_managed, result.get("token_usage"))
+    await _record_usage(request, "plan", llm_managed, result.get("token_usage"))
     return result
 
 
@@ -190,6 +226,7 @@ async def builder_generate(request: Request, body: GenerateRequest) -> dict[str,
     except BuilderError as exc:
         raise HTTPException(status_code=502, detail=f"builder failed: {exc}") from exc
     _meter("generate", llm_managed, result.get("token_usage"))
+    await _record_usage(request, "generate", llm_managed, result.get("token_usage"))
     return result
 
 
@@ -209,6 +246,7 @@ async def builder_instructions(
     except BuilderError as exc:
         raise HTTPException(status_code=502, detail=f"builder failed: {exc}") from exc
     _meter("instructions", llm_managed, result.get("token_usage"))
+    await _record_usage(request, "instructions", llm_managed, result.get("token_usage"))
     return result
 
 
@@ -235,6 +273,8 @@ async def _runner_factory_for(request: Request) -> tuple[Any, bool]:
             request.app.state.cred_store,
             accessor="serve:builder",
         )
+        if llm_managed:
+            await _refuse_if_quota_exhausted(request, str(principal.tenant_id))
     else:
         config, llm_managed = request.app.state.runtime.config, False
 
@@ -263,6 +303,7 @@ async def builder_chat(request: Request, body: ChatRequest) -> dict[str, Any]:
         [m.model_dump() for m in body.messages],
     )
     _meter("chat", llm_managed, result.get("token_usage"))
+    await _record_usage(request, "chat", llm_managed, result.get("token_usage"))
     return result
 
 
@@ -299,6 +340,7 @@ async def builder_chat_stream(request: Request, body: ChatRequest) -> StreamingR
         # metered on completion even if the client vanished before the
         # frame flushed; a cancelled turn (disconnect) is not metered.
         _meter("chat", llm_managed, out.get("token_usage"))
+        await _record_usage(request, "chat", llm_managed, out.get("token_usage"))
         queue.put_nowait(("result", out))
 
     async def gen() -> AsyncIterator[str]:

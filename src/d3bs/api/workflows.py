@@ -411,6 +411,18 @@ async def trigger_workflow(
     if _serve_mode(request):
         from ..core.workflow.engine import start_run
 
+        # Admission control: a run that would drive on the PLATFORM
+        # credential is refused while the tenant's monthly managed
+        # quota is spent (BYO tenants short-circuit inside the check).
+        billing = getattr(request.app.state, "billing", None)
+        if billing is not None:
+            detail = await billing.managed_admission_error(
+                request.app.state.cred_store,
+                str(request.state.principal.tenant_id),
+            )
+            if detail is not None:
+                raise HTTPException(status_code=402, detail=detail)
+
         scoped = _store(request)
         try:
             run_id = await start_run(scoped, doc, inputs)

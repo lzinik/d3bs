@@ -1147,10 +1147,63 @@ def tenant_list(db_url: str | None = typer.Option(None, "--db-url")) -> None:
 
         pool = await _tenant_pool(db_url)()
         try:
-            for record in await hosted_tenants.list_tenants(pool):
-                typer.echo(
-                    f"{record.tenant_id}\t{record.status}\t{record.display_name}"
+            quotas = {
+                r["tenant_id"]: r["managed_token_quota"]
+                for r in await pool.fetch(
+                    "SELECT tenant_id, managed_token_quota FROM tenants"
                 )
+            }
+            for record in await hosted_tenants.list_tenants(pool):
+                quota = quotas.get(record.tenant_id)
+                quota_txt = str(quota) if quota is not None else "unlimited"
+                typer.echo(
+                    f"{record.tenant_id}\t{record.status}\t{quota_txt}"
+                    f"\t{record.display_name}"
+                )
+        finally:
+            await pool.close()
+
+    asyncio.run(_run())
+
+
+@tenant_app.command("quota-set")
+def tenant_quota_set(
+    tenant_id: str = typer.Argument(...),
+    tokens: str = typer.Argument(
+        ..., help="Monthly managed-token quota, or 'none' for unlimited."
+    ),
+    db_url: str | None = typer.Option(None, "--db-url"),
+) -> None:
+    """Set (or clear) the tenant's monthly managed-inference quota.
+
+    Gates ONLY the platform-credential path — BYO tenants are never
+    blocked. Applies from the next admission check; no restart.
+    """
+    if tokens.lower() == "none":
+        quota: int | None = None
+    else:
+        try:
+            quota = int(tokens)
+        except ValueError:
+            typer.secho("tokens must be an integer or 'none'", fg="red", err=True)
+            raise typer.Exit(2) from None
+        if quota < 0:
+            typer.secho("tokens must be >= 0", fg="red", err=True)
+            raise typer.Exit(2)
+
+    async def _run() -> None:
+        pool = await _tenant_pool(db_url)()
+        try:
+            updated = await pool.execute(
+                "UPDATE tenants SET managed_token_quota = $2 WHERE tenant_id = $1",
+                tenant_id,
+                quota,
+            )
+            if updated == "UPDATE 0":
+                typer.secho(f"unknown tenant {tenant_id!r}", fg="red", err=True)
+                raise typer.Exit(1)
+            label = "unlimited" if quota is None else f"{quota} tokens/month"
+            typer.secho(f"{tenant_id}: managed quota -> {label}", fg="green")
         finally:
             await pool.close()
 

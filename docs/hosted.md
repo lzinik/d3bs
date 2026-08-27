@@ -75,24 +75,50 @@ next run — runtimes are built per run, so there is no restart. In
 self-hosted ``d3bs web`` the same endpoints back onto the OS keyring
 with the historical restart-required semantics.
 
-## Managed inference (metering + platform fallback)
+## Managed inference (metering, billing + platform fallback)
 
 When a tenant has neither `llm.api_key` nor `llm.base_url` stored and
 the worker environment sets `D3BS_PLATFORM_LLM_BASE_URL` (+ optional
 `D3BS_PLATFORM_LLM_API_KEY` / `D3BS_PLATFORM_LLM_MODEL`), runs are
-driven on the platform credential and flagged `llm_managed` — the
-future billing dimension. The platform key is **never** combined with
-a tenant-stored base_url (exfiltration guard), and it joins the event
-redactor automatically. `GET /api/usage?since&until` returns per-tenant
-token totals, the managed split, by-workflow and by-day rollups.
+driven on the platform credential and flagged `llm_managed`. The
+platform key is **never** combined with a tenant-stored base_url
+(exfiltration guard), and it joins the event redactor automatically.
+`GET /api/usage?since&until` returns per-tenant token totals, the
+managed split, by-workflow and by-day rollups.
 
-Known limitations: the flag records credential source at runtime
-build, not tokens spent (an action-only managed run bills zero); the
-openai-compatible driver reports usage only on successful turns, so
-failed attempts are unmetered (follow-up); with no platform env set, a
-credless tenant falls through to the driver's process-env key chain
-unflagged — keep `OPENAI_API_KEY`/`D3BS_API_KEY` out of worker
-environments (operational check in the release walkthrough).
+**Billing v1** sits on top of that flag:
+
+- **The ledger** = node-execution tokens of managed runs PLUS the
+  `usage_events` table, where builder/copilot and embedding calls —
+  which have no run execution — now persist (source, purpose,
+  llm_managed, token counts). `GET /api/billing` returns the current
+  calendar-month (UTC) statement: quota, per-surface breakdown
+  (runs / builder / embeddings), remaining, reset date — and a priced
+  amount when the operator sets `D3BS_BILLING_PRICE_INPUT_PER_MTOK` /
+  `D3BS_BILLING_PRICE_OUTPUT_PER_MTOK` (+ `D3BS_BILLING_CURRENCY`).
+  Tokens are the truth; price is presentation.
+- **Quotas** — `d3bs tenant quota-set <tenant> <tokens|none>` sets a
+  monthly managed-token cap (NULL = unlimited; shown in
+  `tenant list`). The cap gates ONLY the managed path — BYO tenants
+  are never blocked.
+- **Enforcement is admission control**: manual triggers and
+  builder/copilot calls that would run managed answer **402** with
+  the reset date while the quota is spent; webhook-dispatched runs
+  are created but **parked** with `wake_at` = the next period start
+  (`status_reason` "managed quota exhausted; resumes <date>") and the
+  workers' claim-due loop re-checks and drives them when quota
+  replenishes; in-flight runs finish (their own limits bound them);
+  managed embedding calls skip softly (`embedded: false`, lexical
+  search) rather than erroring.
+
+Known limitations: managed attribution is run-scoped at runtime build
+(an action-only managed run bills zero; a run is never split
+BYO/managed); the openai-compatible driver reports usage only on
+successful turns, so failed attempts are unmetered (follow-up); with
+no platform env set, a credless tenant falls through to the driver's
+process-env key chain unflagged — keep `OPENAI_API_KEY`/`D3BS_API_KEY`
+out of worker environments (operational check in the release
+walkthrough).
 
 ## Agents + AI builder in serve mode
 

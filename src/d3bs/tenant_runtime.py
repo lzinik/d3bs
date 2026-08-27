@@ -222,6 +222,28 @@ async def build_tenant_runtime(
         embeddings = await resolve_tenant_embeddings(
             tenant_id, cred_store, accessor="serve:context", run_id=run_id
         )
+        if embeddings is not None:
+            from .hosted.billing import BillingService
+
+            billing = BillingService(pool)
+            if embeddings.llm_managed and await billing.quota_error_if_exhausted(
+                tenant_id
+            ):
+                embeddings = None  # managed embeds skip softly over quota
+            else:
+                emb = embeddings
+
+                async def _sink(purpose: str, tokens: int) -> None:
+                    await billing.record_event(
+                        tenant_id,
+                        source="embeddings",
+                        purpose=purpose,
+                        llm_managed=emb.llm_managed,
+                        input_tokens=tokens,
+                        output_tokens=0,
+                    )
+
+                emb.set_usage_sink(_sink)
         providers["retrieval"] = TenantRetrieval(
             PgContextStore(pool), tenant_id, embeddings=embeddings
         )

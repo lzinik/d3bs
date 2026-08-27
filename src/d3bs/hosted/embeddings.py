@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 import httpx
@@ -54,6 +55,12 @@ class TenantEmbeddings:
         # Injected client = caller-owned test seam (openai_compat pattern).
         self._client = client
         self._request_timeout = request_timeout
+        self._on_usage: Callable[[str, int], Awaitable[None]] | None = None
+
+    def set_usage_sink(self, sink: Callable[[str, int], Awaitable[None]]) -> None:
+        """Register a (purpose, prompt_tokens) callback — the billing
+        ledger writer in serve mode. Sink failures never fail embeds."""
+        self._on_usage = sink
 
     async def embed(self, text: str, *, purpose: str) -> list[float] | None:
         """One embedding vector, or None on any failure (logged)."""
@@ -83,6 +90,11 @@ class TenantEmbeddings:
                 model=self.model,
                 token_input=int(usage.get("prompt_tokens") or 0),
             )
+            if self._on_usage is not None:
+                try:
+                    await self._on_usage(purpose, int(usage.get("prompt_tokens") or 0))
+                except Exception:
+                    _log.exception("embedding usage sink failed")
             return [float(v) for v in vector]
         except httpx.HTTPStatusError as e:
             _log.warning(
