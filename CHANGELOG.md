@@ -8,6 +8,16 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Codex + Gemini export verification**: live-driving both CLIs fixed
+  the Gemini pack (a root-level `gemini-extension.json` registered
+  nothing — replaced by `.gemini/settings.json`, verified to load out
+  of the box) and mapped the working invocations (Codex: `codex exec`
+  with stdin closed + sandbox notes; Gemini: `--skip-trust`
+  `--approval-mode yolo`), now baked into the pack README/headers.
+  Two new opt-in live legs (`CODEX_LIVE`/`GEMINI_LIVE`) join the
+  Claude and generic ones on shared helpers; model-driven runs gate on
+  the respective API keys. docs/export.md's matrix now states exactly
+  what is verified.
 - **Managed-inference billing v1**: the `llm_managed` flag becomes a
   billing surface. New `usage_events` ledger persists builder/copilot
   and embedding calls (previously log-lines only); `GET /api/billing`

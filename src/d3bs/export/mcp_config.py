@@ -36,17 +36,13 @@ def build_codex_mcp_toml() -> str:
     )
 
 
-def build_gemini_extension() -> str:
+def build_gemini_settings() -> str:
+    """Project-scoped ``.gemini/settings.json`` — VERIFIED live: this is
+    what actually registers the sidecar (a ``gemini-extension.json`` at
+    the pack root registers nothing; extensions install through a
+    separate ``gemini extensions`` flow)."""
     return (
-        json.dumps(
-            {
-                "name": "d3bs",
-                "version": "1.0.0",
-                "mcpServers": {"d3bs": dict(_SERVER_ENTRY)},
-            },
-            indent=1,
-        )
-        + "\n"
+        json.dumps({"mcpServers": {"d3bs": dict(_SERVER_ENTRY)}}, indent=1) + "\n"
     )
 
 

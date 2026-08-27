@@ -232,7 +232,7 @@ def test_export_comma_formats(tmp_path: Path) -> None:
     )
     assert result.exit_code == 0
     assert (out / "AGENTS.md").exists()
-    assert (out / "gemini-extension.json").exists()
+    assert (out / ".gemini" / "settings.json").exists()
     assert not (out / "mcp.generic.json").exists()  # generic not requested
 
 

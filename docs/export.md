@@ -17,6 +17,8 @@ d3bs workflow export ci_babysitter --out ./pack
 | `runbook.md` | The workflow as operator instructions: node procedure, routing rules, budgets, the checkpoint protocol |
 | `agents/*.md` | One card per agent node: the prompt **template** verbatim + input sources + the export-mode output contract (`validate_output` → `checkpoint_node`) |
 | `.mcp.json` / `mcp.generic.json` | How the harness launches `d3bs-runtime` over stdio (Claude Code rendering / any-harness rendering) |
+| `AGENTS.md` + `mcp.codex.toml` (`--format codex`) | Codex CLI: auto-read instructions doc (runbook + agent cards inlined) + the `[mcp_servers.d3bs]` snippet to append to `~/.codex/config.toml` |
+| `GEMINI.md` + `.gemini/settings.json` (`--format gemini`) | Gemini CLI: auto-loaded context doc + the project-scoped server registration (verified: this is what actually loads — a root-level extension manifest registers nothing) |
 | `workflow.json` | The machine-readable document |
 | `README.md` | Prerequisites (env vars derived from the doc's actions), run instructions |
 | `.d3bs-run.json` | Created at run time by the sidecar — the checkpoint state and resume point |
@@ -42,8 +44,8 @@ d3bs workflow export ci_babysitter --out ./pack
 |---|---|
 | Claude Code (headless + interactive) | **Verified live** — a real merged-PR check through the sidecar, run terminated `done` per the routing rules |
 | Generic MCP client + non-Anthropic model (qwen2.5:3b/Ollama) | **Verified live** — the same pack, stdio sidecar, one full decide→act→checkpoint cycle |
-| Codex CLI | **Renderer shipped** (`--format codex` → `AGENTS.md` + `mcp.codex.toml`); live verification pending an authenticated install |
-| Gemini CLI | **Renderer shipped** (`--format gemini` → `GEMINI.md` + `gemini-extension.json`); live verification pending an authenticated install |
+| Codex CLI | **Integration verified live** (v0.150: config discovery in a throwaway `CODEX_HOME`, session in the pack dir against a local provider; two gotchas found and encoded — `codex exec` blocks on non-tty stdin, and 3B-class local models loop on malformed tool calls). Model-driven run: `CODEX_LIVE=1` + `ANTHROPIC_API_KEY` (custom OpenAI-compatible provider) or `CODEX_LIVE_PROVIDER=ollama` with a capable model — `tests/live/test_export_codex_harness.py` |
+| Gemini CLI | **Integration verified live** (v0.57: the shipped `.gemini/settings.json` registers the sidecar out of the box — the previous root-level `gemini-extension.json` registered NOTHING and was replaced; `--skip-trust`/`--approval-mode yolo` flags mapped). Model-driven run: `GEMINI_LIVE=1` + `GEMINI_API_KEY` (Google retired the individual OAuth tier) — `tests/live/test_export_gemini_harness.py` |
 
 ## Guarantees
 

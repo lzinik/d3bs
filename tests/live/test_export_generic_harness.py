@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -41,20 +40,9 @@ if not _ollama_available():
     pytest.skip(f"no Ollama server with {MODEL}", allow_module_level=True)
 
 
-def _github_token() -> str | None:
-    token = os.environ.get("GITHUB_TOKEN")
-    if token:
-        return token
-    try:
-        out = subprocess.run(
-            ["gh", "auth", "token"], capture_output=True, text=True, timeout=10
-        )
-        return out.stdout.strip() or None
-    except Exception:
-        return None
+from ._helpers import github_token, merged_pr  # noqa: E402
 
-
-TOKEN = _github_token()
+TOKEN = github_token()
 if not TOKEN:
     pytest.skip("no GitHub token available", allow_module_level=True)
 
@@ -62,19 +50,6 @@ from mcp import Client, StdioServerParameters  # noqa: E402
 
 from d3bs.core.workflow.schema import load_workflow  # noqa: E402
 from d3bs.export import export_pack  # noqa: E402
-
-
-def _merged_pr() -> tuple[str, str]:
-    repo = subprocess.run(
-        ["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
-    number = subprocess.run(
-        ["gh", "pr", "list", "--state", "merged", "--limit", "1",
-         "--json", "number", "-q", ".[0].number"],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
-    return repo, number
 
 
 async def _chat(client: httpx.AsyncClient, messages: list[dict[str, Any]],
@@ -91,7 +66,7 @@ async def _chat(client: httpx.AsyncClient, messages: list[dict[str, Any]],
 
 
 async def test_generic_mcp_harness_with_qwen_runs_the_pack(tmp_path: Path) -> None:
-    repo, pr = _merged_pr()
+    repo, pr = merged_pr()
     pack = tmp_path / "pack"
     export_pack(load_workflow("ci_babysitter"), pack, formats={"generic"})
     state_path = pack / ".d3bs-run.json"

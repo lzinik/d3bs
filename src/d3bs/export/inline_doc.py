@@ -50,13 +50,16 @@ _FLAVOR = {
         "# AGENTS.md — {workflow}",
         "> Codex CLI reads this file automatically. Register the "
         "`d3bs-runtime` MCP server by appending `mcp.codex.toml` to "
-        "`~/.codex/config.toml`, then run Codex in this directory.",
+        "`~/.codex/config.toml`, then run Codex in this directory "
+        "(headless: `codex exec \"…\" < /dev/null` — codex reads stdin "
+        "when it is not a tty).",
     ),
     "gemini": (
         "# GEMINI.md — {workflow}",
-        "> This directory is a Gemini CLI extension (`gemini-extension."
-        "json` declares the `d3bs-runtime` MCP server). Run the Gemini "
-        "CLI here and it loads automatically.",
+        "> `.gemini/settings.json` registers the `d3bs-runtime` MCP "
+        "server for this directory. Run the Gemini CLI here and trust "
+        "the folder when prompted (headless: `--skip-trust`); this file "
+        "is auto-loaded as context.",
     ),
 }
 

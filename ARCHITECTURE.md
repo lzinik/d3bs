@@ -379,9 +379,10 @@ HTTP. Both share only Postgres.
 `export_pack(doc, out_dir, formats={...})` (`src/d3bs/export/`) compiles a
 workflow into a directory a human (or their AI harness) can run:
 
-- **Formats:** `claude` (Claude Code: CLAUDE.md + MCP config +
-  slash-command runbook), `generic` (AGENTS.md for any MCP client),
-  `codex`, `gemini` (GEMINI.md) — default `{claude, generic}`.
+- **Formats:** `claude` (`.mcp.json` — the harness is told to follow
+  `runbook.md`), `generic` (`mcp.generic.json` for any MCP client),
+  `codex` (`AGENTS.md` + `mcp.codex.toml`), `gemini` (`GEMINI.md` +
+  `.gemini/settings.json`) — default `{claude, generic}`.
 - **Contents:** the inlined workflow document, per-agent cards (rendered
   instructions + tool whitelists), a step-by-step runbook derived from the
   graph (conditions rendered to prose), and an MCP config wiring the

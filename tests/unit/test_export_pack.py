@@ -179,7 +179,7 @@ def test_all_formats_inventory(tmp_path: Path) -> None:
         "AGENTS.md",
         "mcp.codex.toml",
         "GEMINI.md",
-        "gemini-extension.json",
+        ".gemini/settings.json",
         "README.md",
     }
 
@@ -194,9 +194,21 @@ def test_codex_gemini_configs_parse_and_carry_no_env(tmp_path: Path) -> None:
     toml = tomllib.loads((tmp_path / "mcp.codex.toml").read_text())
     assert toml["mcp_servers"]["d3bs"]["command"] == "d3bs-runtime"
     assert "env" not in toml["mcp_servers"]["d3bs"]  # no credentials
-    gem = _json.loads((tmp_path / "gemini-extension.json").read_text())
+    gem = _json.loads((tmp_path / ".gemini" / "settings.json").read_text())
     assert gem["mcpServers"]["d3bs"]["command"] == "d3bs-runtime"
     assert gem["mcpServers"]["d3bs"]["env"] == {}
+
+
+def test_gemini_doc_content(tmp_path: Path) -> None:
+    """GEMINI.md mirrors the AGENTS.md composition (the gap noted before
+    live verification: only AGENTS.md was content-checked)."""
+    export_pack(load_workflow("ci_babysitter"), tmp_path, formats={"gemini"})
+    gem = (tmp_path / "GEMINI.md").read_text()
+    assert gem.startswith("# GEMINI.md — ci_babysitter")
+    assert ".gemini/settings.json" in gem  # the VERIFIED registration
+    assert "--skip-trust" in gem  # headless trust flag, verified live
+    assert "#### Node `check` (action)" in gem
+    assert "## Agent cards" in gem and "{{ check }}" in gem
 
 
 def test_agents_doc_shifts_headings_but_not_fenced_prompts(tmp_path: Path) -> None:

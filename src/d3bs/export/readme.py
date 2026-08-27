@@ -69,18 +69,37 @@ def build_readme(doc: WorkflowDoc, *, formats: set[str]) -> str:
         parts += [
             "### Codex CLI",
             "",
-            "Append `mcp.codex.toml` to `~/.codex/config.toml`, then run "
-            "Codex in this directory and point it at `AGENTS.md` with your "
-            "run inputs.",
+            "Append `mcp.codex.toml` to `~/.codex/config.toml` (or a "
+            "dedicated `CODEX_HOME`), then run Codex in this directory — "
+            "`AGENTS.md` is read automatically.",
+            "",
+            "Headless:",
+            "",
+            "```bash",
+            'codex exec --skip-git-repo-check \\',
+            '  "Read runbook.md and execute it for inputs <key>=<value> ..." \\',
+            "  < /dev/null   # codex waits on stdin when it is not a tty",
+            "```",
+            "",
+            "Pick a sandbox/approval mode that lets the `d3bs-runtime` "
+            "sidecar reach the network (e.g. `--sandbox danger-full-access` "
+            "in an already-sandboxed environment).",
             "",
         ]
     if "gemini" in formats:
         parts += [
             "### Gemini CLI",
             "",
-            "This directory is a Gemini CLI extension (`gemini-extension."
-            "json`). Run the Gemini CLI here; it loads `GEMINI.md` and the "
-            "`d3bs-runtime` server automatically.",
+            "`.gemini/settings.json` registers the `d3bs-runtime` server "
+            "for this directory; `GEMINI.md` is auto-loaded context. Trust "
+            "the folder when prompted.",
+            "",
+            "Headless:",
+            "",
+            "```bash",
+            'gemini -p "Read runbook.md and execute it for inputs <key>=<value> ..." \\',
+            "  --skip-trust --approval-mode yolo --allowed-mcp-server-names d3bs",
+            "```",
             "",
         ]
     if "generic" in formats:

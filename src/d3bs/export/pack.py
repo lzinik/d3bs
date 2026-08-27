@@ -78,10 +78,10 @@ def export_pack(
         _write("mcp.codex.toml", build_codex_mcp_toml())
     if "gemini" in formats:
         from .inline_doc import build_agents_doc
-        from .mcp_config import build_gemini_extension
+        from .mcp_config import build_gemini_settings
 
         _write("GEMINI.md", build_agents_doc(doc, runbook, cards, flavor="gemini"))
-        _write("gemini-extension.json", build_gemini_extension())
+        _write(".gemini/settings.json", build_gemini_settings())
 
     _write("README.md", build_readme(doc, formats=formats))
     return written

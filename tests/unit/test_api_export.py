@@ -50,7 +50,7 @@ async def test_export_builtin_zip(tmp_path: Path) -> None:
             "/api/workflows/ci_babysitter/export?formats=codex,gemini", headers=AUTH
         )
         names = _names(resp.content)
-        assert "AGENTS.md" in names and "gemini-extension.json" in names
+        assert "AGENTS.md" in names and ".gemini/settings.json" in names
         assert ".mcp.json" not in names
 
         resp = await client.get("/api/workflows/ghost/export", headers=AUTH)
