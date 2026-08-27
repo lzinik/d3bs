@@ -1,9 +1,13 @@
-"""Per-tenant context store — RAG v0 over Postgres full-text search.
+"""Per-tenant context store — lexical full-text + optional pgvector.
 
-``to_tsvector('english', …)`` is core Postgres (no extension); the
-generated ``tsv`` column + GIN index give lexical retrieval that ships
-against the existing hosted database. Embeddings/pgvector are a
-documented follow-up.
+``to_tsvector('english', …)`` is core Postgres (no extension) and is
+always available. When the pgvector extension is present (init_pg
+applies VECTOR_SCHEMA) AND the tenant has an embedding source
+(``hosted/embeddings.py``), search goes semantic: cosine distance over
+rows embedded under the CURRENT model, falling back to lexical when
+anything in that chain is missing. Vectors ride as text literals
+(``$n::vector``) — asyncpg has no vector codec and per-tenant stores
+are small enough for exact scans (no index in v1).
 
 Two layers: ``PgContextStore`` (raw pool ops, all tenant-keyed) and
 ``TenantRetrieval`` (the action-facing provider injected into
@@ -21,14 +25,62 @@ import asyncpg
 MAX_DOC_BYTES = 262_144
 
 
+def _vector_literal(vec: list[float]) -> str:
+    return "[" + ",".join(str(float(v)) for v in vec) + "]"
+
+
 class PgContextStore:
     def __init__(self, pool: asyncpg.Pool) -> None:
         self._pool = pool
+        self._vector: bool | None = None
+
+    async def vector_available(self) -> bool:
+        """True when the pgvector extension (and thus VECTOR_SCHEMA) is
+        installed in this database. Cached per store instance."""
+        if self._vector is None:
+            self._vector = bool(
+                await self._pool.fetchval(
+                    "SELECT EXISTS"
+                    " (SELECT 1 FROM pg_extension WHERE extname = 'vector')"
+                )
+            )
+        return self._vector
 
     async def put(
-        self, tenant_id: str, doc_id: str, title: str, body: str
+        self,
+        tenant_id: str,
+        doc_id: str,
+        title: str,
+        body: str,
+        *,
+        embedding: list[float] | None = None,
+        embedding_model: str | None = None,
     ) -> bool:
-        """Upsert; returns True if the doc was created (vs updated)."""
+        """Upsert; returns True if the doc was created (vs updated).
+
+        With pgvector present the embedding columns are ALWAYS written —
+        an update without a fresh embedding NULLs them, so a stale
+        vector can never describe a newer body.
+        """
+        if await self.vector_available():
+            created = await self._pool.fetchval(
+                "INSERT INTO context_documents"
+                " (tenant_id, doc_id, title, body, embedding, embedding_model)"
+                " VALUES ($1, $2, $3, $4, $5::vector, $6)"
+                " ON CONFLICT (tenant_id, doc_id) DO UPDATE SET"
+                "  title = excluded.title, body = excluded.body,"
+                "  embedding = excluded.embedding,"
+                "  embedding_model = excluded.embedding_model,"
+                "  updated_at = now()"
+                " RETURNING (xmax = 0) AS created",
+                tenant_id,
+                doc_id,
+                title,
+                body,
+                _vector_literal(embedding) if embedding is not None else None,
+                embedding_model if embedding is not None else None,
+            )
+            return bool(created)
         created = await self._pool.fetchval(
             "INSERT INTO context_documents (tenant_id, doc_id, title, body)"
             " VALUES ($1, $2, $3, $4)"
@@ -41,6 +93,33 @@ class PgContextStore:
             body,
         )
         return bool(created)
+
+    async def put_auto(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        title: str,
+        body: str,
+        *,
+        embedder: Any | None = None,
+    ) -> dict[str, Any]:
+        """Upsert with best-effort embedding; never fails the write for
+        an embedding problem — the response says what happened."""
+        embedding: list[float] | None = None
+        model: str | None = None
+        if embedder is not None and await self.vector_available():
+            embedding = await embedder.embed(f"{title}\n\n{body}", purpose="put")
+            if embedding is not None:
+                model = str(embedder.model)
+        created = await self.put(
+            tenant_id,
+            doc_id,
+            title,
+            body,
+            embedding=embedding,
+            embedding_model=model,
+        )
+        return {"created": created, "embedded": embedding is not None}
 
     async def get(self, tenant_id: str, doc_id: str) -> dict[str, Any] | None:
         row = await self._pool.fetchrow(
@@ -121,6 +200,59 @@ class PgContextStore:
             for r in rows
         ]
 
+    async def _search_semantic(
+        self, tenant_id: str, query_vec: list[float], model: str, *, limit: int
+    ) -> list[dict[str, Any]]:
+        rows = await self._pool.fetch(
+            "SELECT doc_id, title, left(body, 200) AS snippet,"
+            "  1 - (embedding <=> $2::vector) AS rank"
+            " FROM context_documents"
+            " WHERE tenant_id = $1 AND embedding IS NOT NULL"
+            "  AND embedding_model = $3"
+            " ORDER BY embedding <=> $2::vector, doc_id LIMIT $4",
+            tenant_id,
+            _vector_literal(query_vec),
+            model,
+            limit,
+        )
+        return [
+            {
+                "doc_id": r["doc_id"],
+                "title": r["title"],
+                "snippet": r["snippet"],
+                "rank": float(r["rank"]),
+            }
+            for r in rows
+        ]
+
+    async def search_auto(
+        self,
+        tenant_id: str,
+        query: str,
+        *,
+        limit: int = 5,
+        embedder: Any | None = None,
+        mode: str = "auto",
+    ) -> dict[str, Any]:
+        """Semantic when possible, lexical otherwise; reports which.
+
+        Semantic needs: mode != "lexical", an embedder, the extension,
+        a successful query embedding, and ≥1 row embedded under the
+        embedder's CURRENT model — any miss falls back to lexical.
+        """
+        if mode != "lexical" and embedder is not None and await self.vector_available():
+            vec = await embedder.embed(query, purpose="search")
+            if vec is not None:
+                results = await self._search_semantic(
+                    tenant_id, vec, embedder.model, limit=limit
+                )
+                if results:
+                    return {"results": results, "mode": "semantic"}
+        return {
+            "results": await self.search(tenant_id, query, limit=limit),
+            "mode": "lexical",
+        }
+
 
 class TenantRetrieval:
     """The retrieval provider injected into ActionContext per run.
@@ -131,15 +263,26 @@ class TenantRetrieval:
     provider.
     """
 
-    def __init__(self, store: PgContextStore, tenant_id: str) -> None:
+    def __init__(
+        self,
+        store: PgContextStore,
+        tenant_id: str,
+        *,
+        embeddings: Any | None = None,
+    ) -> None:
         self._store = store
         self._tenant = tenant_id
+        self._embeddings = embeddings
 
-    async def add(self, doc_id: str, title: str, body: str) -> bool:
-        return await self._store.put(self._tenant, doc_id, title, body)
+    async def add(self, doc_id: str, title: str, body: str) -> dict[str, Any]:
+        return await self._store.put_auto(
+            self._tenant, doc_id, title, body, embedder=self._embeddings
+        )
 
-    async def search(self, query: str, *, limit: int = 5) -> list[dict[str, Any]]:
-        return await self._store.search(self._tenant, query, limit=limit)
+    async def search(self, query: str, *, limit: int = 5) -> dict[str, Any]:
+        return await self._store.search_auto(
+            self._tenant, query, limit=limit, embedder=self._embeddings
+        )
 
     async def aclose(self) -> None:
         return None

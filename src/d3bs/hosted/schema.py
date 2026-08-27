@@ -145,8 +145,8 @@ ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS llm_managed BOOLEAN NOT NULL 
 CREATE INDEX IF NOT EXISTS idx_exec_tenant_started
     ON node_executions (tenant_id, started_at);
 
--- Per-tenant context store (RAG v0 — Postgres full-text; no extension
--- required. Embeddings/pgvector are a documented follow-up).
+-- Per-tenant context store (Postgres full-text base; the pgvector
+-- columns are applied conditionally by init_pg — see VECTOR_SCHEMA).
 CREATE TABLE IF NOT EXISTS context_documents (
     tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
     doc_id     TEXT NOT NULL,
@@ -193,4 +193,14 @@ DEFAULT_TENANT_SEED = """
 INSERT INTO tenants (tenant_id, display_name, webhook_token)
 VALUES ('default', 'Default', 'default-local')
 ON CONFLICT (tenant_id) DO NOTHING;
+"""
+
+#: Applied by init_pg ONLY when `CREATE EXTENSION vector` succeeded —
+#: the main SCHEMA stays extension-free so hosted databases without
+#: pgvector keep working (lexical search). Dimensionless `vector` +
+#: per-row model: any embedding model fits; semantic search filters to
+#: rows embedded under the CURRENT model (dimension safety).
+VECTOR_SCHEMA = """
+ALTER TABLE context_documents ADD COLUMN IF NOT EXISTS embedding vector;
+ALTER TABLE context_documents ADD COLUMN IF NOT EXISTS embedding_model TEXT;
 """

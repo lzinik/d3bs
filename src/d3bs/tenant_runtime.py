@@ -58,6 +58,9 @@ CRED_KEYS = (
     "llm.model",
     "llm.api_key",
     "llm.base_url",
+    "embeddings.base_url",
+    "embeddings.api_key",
+    "embeddings.model",
 )
 
 
@@ -212,10 +215,16 @@ async def build_tenant_runtime(
     # ignores non-repo providers, so this needs no engine change; the
     # context.* actions reach it via ctx.provider("retrieval").
     if hasattr(base_store, "_pool"):
+        from .hosted.embeddings import resolve_tenant_embeddings
         from .hosted.retrieval import PgContextStore, TenantRetrieval
 
         pool = await base_store._pool()
-        providers["retrieval"] = TenantRetrieval(PgContextStore(pool), tenant_id)
+        embeddings = await resolve_tenant_embeddings(
+            tenant_id, cred_store, accessor="serve:context", run_id=run_id
+        )
+        providers["retrieval"] = TenantRetrieval(
+            PgContextStore(pool), tenant_id, embeddings=embeddings
+        )
 
     if registry is None:
         registry = _Registry()

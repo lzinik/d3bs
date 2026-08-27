@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+
 import asyncpg
 
-from .schema import DEFAULT_TENANT_SEED, SCHEMA, SCHEMA_VERSION
+from .schema import DEFAULT_TENANT_SEED, SCHEMA, SCHEMA_VERSION, VECTOR_SCHEMA
+
+_log = logging.getLogger(__name__)
 
 #: Advisory-lock key for schema application (arbitrary stable constant).
 _SCHEMA_LOCK = 0xD3B5
@@ -40,5 +44,16 @@ async def init_pg(pool: asyncpg.Pool) -> None:
                     "INSERT INTO schema_version (version) VALUES ($1)", SCHEMA_VERSION
                 )
             await conn.execute(DEFAULT_TENANT_SEED)
+            # pgvector is optional: without it the context store stays
+            # lexical (retrieval degrades transparently).
+            try:
+                await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            except asyncpg.PostgresError as e:
+                _log.info(
+                    "pgvector unavailable — context search stays lexical (%s)",
+                    e,
+                )
+            else:
+                await conn.execute(VECTOR_SCHEMA)
         finally:
             await conn.execute("SELECT pg_advisory_unlock($1)", _SCHEMA_LOCK)
