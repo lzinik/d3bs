@@ -128,6 +128,41 @@ def test_dollar_near_misses_still_fail_loudly() -> None:
         resolve_structure("$triger.mr_id", _ctx())
 
 
+def test_embedded_near_miss_fails_loudly() -> None:
+    # The whole-string typo above used to raise while the SAME typo
+    # embedded in a longer string survived as a literal — so a workflow
+    # pushed to a branch named `d3bs/$tirgger.mr_id`.
+    with pytest.raises(WorkflowRefError, match=r"\$tirgger\.mr_id"):
+        resolve_structure("d3bs/$tirgger.mr_id", _ctx())
+    # legacy-pipeline roots are near-misses too
+    with pytest.raises(WorkflowRefError, match=r"\$stages\.x\.outputs"):
+        resolve_structure("see $stages.x.outputs.y", _ctx())
+
+
+def test_valid_token_does_not_mask_a_near_miss() -> None:
+    # the resolvable token must not consume the error case beside it
+    with pytest.raises(WorkflowRefError, match=r"\$tirgger\.x"):
+        resolve_structure("$trigger.mr_id/$tirgger.x", _ctx())
+
+
+def test_near_miss_check_ignores_dollars_that_are_not_refs() -> None:
+    # No dotted path => not a reference attempt. These must stay literal,
+    # or every shell snippet and price in a commit message would break.
+    for literal in (
+        "echo $HOME",
+        "run $(make test)",
+        "node ${NODE_MAJOR}.x",
+        "awk '{print $1}'",
+        "ends with $",
+    ):
+        assert resolve_structure(literal, _ctx()) == literal
+
+
+def test_escaped_near_miss_stays_literal() -> None:
+    # `$$` is the documented out for text that really does look like a ref
+    assert resolve_structure("$$stages.x.outputs.y", _ctx()) == "$stages.x.outputs.y"
+
+
 def test_whole_refs_keep_exact_semantics() -> None:
     # bare roots and dict-valued whole refs are untouched by interpolation
     assert resolve_structure("$trigger", _ctx()) == _ctx()["trigger"]

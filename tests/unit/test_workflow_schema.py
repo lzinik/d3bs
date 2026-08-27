@@ -437,3 +437,94 @@ def test_edges_from_returns_doc_order_with_indices() -> None:
     )
     out = doc.edges_from("a")
     assert [(i, e.to) for i, e in out] == [(0, "done"), (2, "b")]
+
+
+# ---------------------------------------------------------------------------
+#  Unknown `$` reference roots (an error: a typo can never resolve)
+# ---------------------------------------------------------------------------
+
+
+def test_unknown_ref_root_in_params_is_an_error() -> None:
+    with pytest.raises(WorkflowValidationError, match=r"\$tirgger"):
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {
+                        "id": "a",
+                        "type": "action",
+                        "action": "x.y",
+                        "with": {"branch": "d3bs/$tirgger.ticket_id"},
+                    },
+                    {"id": "b", "type": "action", "action": "x.z"},
+                ]
+            )
+        )
+
+
+def test_unknown_ref_root_error_anchors_on_the_node() -> None:
+    try:
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {"id": "a", "type": "action", "action": "x.y"},
+                    {
+                        "id": "b",
+                        "type": "agent",
+                        "agent": "some_agent",
+                        "inputs": {"nested": ["$stages.x.outputs.y"]},
+                    },
+                ]
+            )
+        )
+    except WorkflowValidationError as e:
+        anchored = [s for s in e.structured if s.get("node_id") == "b"]
+        assert anchored, f"expected an entry anchored on node 'b': {e.structured}"
+        assert anchored[0]["field"] == "inputs"
+    else:  # pragma: no cover - the load must fail
+        raise AssertionError("expected WorkflowValidationError")
+
+
+def test_known_roots_and_non_ref_dollars_do_not_error() -> None:
+    # $trigger/$nodes/$run resolve; dotless `$` forms are not references,
+    # and `$$` escapes text that only looks like one.
+    doc = load_workflow_doc(
+        _doc(
+            nodes=[
+                {
+                    "id": "a",
+                    "type": "action",
+                    "action": "x.y",
+                    "with": {
+                        "branch": "d3bs/$trigger.ticket_id",
+                        "status": "$nodes.b.status",
+                        "run": "$run.id",
+                        "shell": "echo $HOME && $(make test)",
+                        "docs": "$$stages.x.outputs.y",
+                        "price": "costs $5",
+                    },
+                },
+                {"id": "b", "type": "action", "action": "x.z"},
+            ]
+        )
+    )
+    assert doc.workflow == "t"
+
+
+def test_trigger_map_payload_refs_are_not_flagged() -> None:
+    # `trigger.map` speaks $payload.* (trigger_map.py), a different
+    # resolver — this is the shipped pr_triage_hook.yaml shape.
+    doc = load_workflow_doc(
+        _doc(
+            trigger={
+                "type": "webhook",
+                "provider": "github",
+                "events": ["pull_request.opened"],
+                "map": {
+                    "repo_path": "$payload.repository.full_name",
+                    "mr_id": "$payload.pull_request.number",
+                },
+                "inputs": {"repo_path": "!required", "mr_id": "!required"},
+            }
+        )
+    )
+    assert doc.trigger.map["mr_id"] == "$payload.pull_request.number"

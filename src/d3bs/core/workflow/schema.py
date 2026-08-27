@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -42,6 +43,14 @@ _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 #: `$`-sugar form conditions are written in; see conditions.normalize).
 _OUTPUT_KEY_REF_RE = re.compile(r"\$nodes\.([a-z][a-z0-9_]*)\.outputs\.([A-Za-z][A-Za-z0-9_]*)")
 
+#: A dotted `$` token in a params value whose root the resolver does not
+#: know — a typo (`$triger.x`) or a legacy-pipeline root (`$stages.x`).
+#: Mirrors the near-miss arm of `refs._EMBED_RE`, including the `$$`
+#: escape arm, which must be consumed first so `$$stages.x` stays a
+#: literal. Requiring a dot keeps `$HOME` / `$5` / `${VAR}` out of scope.
+_DOLLAR_TOKEN_RE = re.compile(r"\$\$|\$([A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z0-9_]+)+")
+_KNOWN_REF_ROOTS = frozenset({"trigger", "nodes", "run"})
+
 #: TriggerSpec.inputs value marking a run input the caller must supply.
 REQUIRED_INPUT = "!required"
 
@@ -61,6 +70,22 @@ class WorkflowValidationError(ConfigError):
         self.structured: list[dict[str, Any]] = structured or []
 
 
+def _iter_param_strings(value: Any) -> Iterator[str]:
+    """Every string leaf inside a params structure (``with:`` / ``inputs:``).
+
+    Dict *keys* are never yielded — only values, matching
+    ``refs.resolve_structure``'s rule.
+    """
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from _iter_param_strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _iter_param_strings(v)
+
+
 def _iter_param_output_refs(value: Any) -> list[tuple[str, str]]:
     """``(node_id, key)`` for every ``$nodes.<id>.outputs.<key>`` reference
     inside a params structure (``with:`` / ``inputs:`` values) — whole-string
@@ -68,14 +93,8 @@ def _iter_param_output_refs(value: Any) -> list[tuple[str, str]]:
     ``refs.resolve_value`` (the regex is the same one conditions use).
     """
     out: list[tuple[str, str]] = []
-    if isinstance(value, str):
-        out.extend(_OUTPUT_KEY_REF_RE.findall(value))
-    elif isinstance(value, dict):
-        for v in value.values():
-            out.extend(_iter_param_output_refs(v))
-    elif isinstance(value, list):
-        for v in value:
-            out.extend(_iter_param_output_refs(v))
+    for s in _iter_param_strings(value):
+        out.extend(_OUTPUT_KEY_REF_RE.findall(s))
     return out
 
 
@@ -398,6 +417,24 @@ class WorkflowDoc(BaseModel):
                 self.workflow,
                 "; ".join(undeclared),
             )
+
+        # A `$` token with an unknown root can never resolve, so unlike the
+        # advisory warning above this is an error: the run would fail on
+        # the offending node. Params only — `trigger.map` speaks a
+        # different dialect (`$payload.*`, see trigger_map.py) and edge
+        # conditions already fail at compile_condition above.
+        typos: list[str] = []
+        for n in self.nodes:
+            for label, params in (("inputs", n.inputs), ("with", n.with_)):
+                for s in _iter_param_strings(params):
+                    for root in _DOLLAR_TOKEN_RE.findall(s):
+                        if root and root not in _KNOWN_REF_ROOTS:
+                            typos.append(f"node {n.id!r} {label}: ${root}")
+        if typos:
+            raise ValueError(
+                "unknown `$` reference root(s) — expected $trigger, $nodes "
+                f"or $run (escape a literal as `$$`): {'; '.join(typos)}"
+            )
         return self
 
     def node(self, node_id: str) -> NodeSpec:
@@ -422,6 +459,9 @@ class WorkflowDoc(BaseModel):
 _EDGE_MSG_RE = re.compile(r"edge\[(\d+)\]")
 _START_MSG_RE = re.compile(r"start node '([a-z][a-z0-9_]*)'")
 _NAME_LIST_RE = re.compile(r"'([a-z][a-z0-9_]*)'")
+#: `node '<id>' <field>:` occurrences in a per-node graph message, so
+#: those errors anchor on the canvas instead of landing doc-level.
+_NODE_FIELD_MSG_RE = re.compile(r"node '([a-z][a-z0-9_]*)' (inputs|with):")
 
 
 def _expand_graph_message(
@@ -448,6 +488,14 @@ def _expand_graph_message(
     m = _START_MSG_RE.search(msg)
     if m:
         return [entry(field="start")]
+    hits = _NODE_FIELD_MSG_RE.findall(msg)
+    if hits:
+        # One entry per distinct (node, field), first occurrence order.
+        seen: list[tuple[str, str]] = []
+        for node_id, field in hits:
+            if (node_id, field) not in seen:
+                seen.append((node_id, field))
+        return [entry(node_id=n, field=f) for n, f in seen]
     for marker in ("duplicate node ids:", "unreachable nodes:"):
         if marker in msg:
             names = _NAME_LIST_RE.findall(msg.split(marker, 1)[1])

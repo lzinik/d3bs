@@ -103,6 +103,18 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Typo'd `$` refs inside longer strings no longer pass as literals**:
+  `refs.py` promised that near-misses fail loudly, but embedded
+  interpolation only ever matched the three known roots — so
+  `"$tirgger.x"` raised while `"d3bs/$tirgger.x"` silently survived and
+  a workflow pushed to a branch literally named `d3bs/$tirgger.x`. A
+  dotted `$` token whose root is not `$trigger`/`$nodes`/`$run` is now
+  rejected at resolution AND at load time (an error, not a warning — a
+  typo can never resolve), with the offending node anchored for the
+  editor. Requiring the dot keeps `$HOME`, `$5`, `$(cmd)` and `${VAR}`
+  out of scope; `$$` still escapes text that only looks like a ref.
+  `trigger.map`'s `$payload.*` dialect is untouched.
+
 - **`D3BS_LLM_*` env honored on every config tier** (#31): the keyring
   and lenient tiers silently returned the default (Anthropic) LLM
   config; one shared `llm_config_from_env()` now serves all tiers.

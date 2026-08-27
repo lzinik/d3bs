@@ -134,8 +134,11 @@ edges:
 - **Data flow:** `$trigger.x` and `$nodes.<id>.outputs.<key>` references
   resolve through `refs.py` — as whole values (any type) or embedded
   inside longer strings (`d3bs/$trigger.ticket_id`; `$$` escapes a
-  literal `$`). Agent `inputs` keys are the Jinja2 variables
-  of the agent's prompt template.
+  literal `$`). A dotted `$` token with any other root (`$triger.x`,
+  `$stages.x`) is a typo: rejected at validation and at resolution,
+  never passed through as a literal. Dotless forms (`$HOME`, `$5`,
+  `$(cmd)`, `${VAR}`) are not references. Agent `inputs` keys are the
+  Jinja2 variables of the agent's prompt template.
 - **Triggers:** `manual` (caller supplies `inputs`; `"!required"` marks
   mandatory ones) or `webhook` (provider + events + a `map` of
   `$payload.<path>` extractions; every required input must be mapped —

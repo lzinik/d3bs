@@ -17,8 +17,13 @@ Grammar:
   scalars; token path segments are word characters only, so punctuation
   (``:``, ``-``, ``/`` …) ends a token. ``$$`` escapes a literal ``$``.
 
-- Any other string starting with ``$`` is still handed to the resolver
-  so typos (``$triger.x``) fail loudly instead of passing as literals.
+- Typos fail loudly rather than passing as literals — whole-string
+  (``$triger.x``) and embedded (``d3bs/$triger.x``) alike. A ``$`` that
+  starts a DOTTED path whose root is not ``trigger``/``nodes``/``run``
+  is read as an attempted reference and rejected. The dot is what makes
+  this safe: ``$HOME``, ``$5``, ``foo$``, ``$(cmd)`` and ``${VAR}`` are
+  not references and pass through untouched. For a genuine literal that
+  does look like a reference, escape it: ``$$stages.x``.
 
 The dotted walk itself — including the security rule that rejects empty or
 ``_``-prefixed path parts (blocking ``__class__``-style escapes) — is
@@ -44,7 +49,22 @@ _WHOLE_REF_RE = re.compile(r"^\$(trigger|nodes|run)(\.[A-Za-z0-9_-]+)*$")
 #: interpolation tokens inside longer strings; ``$$`` escapes a literal
 #: ``$``. Segments are word-chars only so ``d3bs/$trigger.id-suffix``
 #: ends the token at the hyphen.
-_EMBED_RE = re.compile(r"\$\$|\$(?:trigger|nodes|run)(?:\.[A-Za-z0-9_]+)+")
+#:
+#: The third alternative catches near-misses (``$triger.x``,
+#: ``$stages.x.y``) so an embedded typo is rejected instead of silently
+#: surviving as a literal. It requires a dotted path, which is what
+#: keeps ``$HOME`` / ``$5`` / ``$(cmd)`` / ``${VAR}`` out of scope.
+#: Alternation order is load-bearing: ``$$`` must win over the escaped
+#: text behind it, and the known roots must win over the near-miss arm.
+_EMBED_RE = re.compile(
+    r"\$\$"
+    r"|\$(?:trigger|nodes|run)(?:\.[A-Za-z0-9_]+)+"
+    r"|\$[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+"
+)
+
+#: roots the resolver understands; anything else in a dotted ``$`` token
+#: is a typo. Kept in sync with ``_WHOLE_REF_RE``/``_EMBED_RE`` above.
+_KNOWN_ROOTS = ("trigger", "nodes", "run")
 
 
 class WorkflowRefError(Exception):
@@ -68,6 +88,13 @@ def resolve_value(value: str, ctx: dict[str, Any]) -> Any:
         token = m.group(0)
         if token == "$$":
             return "$"
+        if not token.startswith(tuple(f"${r}." for r in _KNOWN_ROOTS)):
+            raise WorkflowRefError(
+                f"{token!r} is not a valid reference: expected one of "
+                f"{', '.join('$' + r for r in _KNOWN_ROOTS)}. If the text "
+                f"is meant literally, escape the dollar sign as "
+                f"'${token}'."
+            )
         resolved = resolve_ref(token, ctx)
         if not isinstance(resolved, (str, int, float, bool)):
             raise WorkflowRefError(
