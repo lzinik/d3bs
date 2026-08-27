@@ -283,6 +283,42 @@ def test_params_ref_to_node_declaring_no_outputs_warns(
     assert "node 'b' with" in msgs[0]
 
 
+def test_embedded_params_ref_to_undeclared_key_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Interpolation tokens inside longer strings feed the same warning."""
+    with caplog.at_level("WARNING"):
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {"id": "a", "type": "agent", "agent": "diag"},
+                    {"id": "b", "type": "action", "action": "x.z",
+                     "with": {"body": "Result: $nodes.a.outputs.summary (auto)"}},
+                ],
+            )
+        )
+    msgs = _undeclared_warnings(caplog)
+    assert len(msgs) == 1
+    assert "$nodes.a.outputs.summary" in msgs[0]
+
+
+def test_embedded_params_ref_to_declared_key_is_quiet(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING"):
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {"id": "a", "type": "agent", "agent": "diag",
+                     "outputs": ["summary"]},
+                    {"id": "b", "type": "action", "action": "x.z",
+                     "with": {"body": "Result: $nodes.a.outputs.summary (auto)"}},
+                ],
+            )
+        )
+    assert _undeclared_warnings(caplog) == []
+
+
 def test_edge_condition_ref_to_undeclared_key_warns(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

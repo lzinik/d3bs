@@ -8,6 +8,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Embedded ref interpolation** in `with:`/`inputs:` values:
+  `$trigger./$nodes./$run.` tokens now resolve inside longer strings
+  (`branch: d3bs/$trigger.ticket_id`); whole-string refs keep their
+  exact semantics (dicts still pass), embedded tokens must be scalars,
+  `$$` escapes a literal `$`, and no existing error path is removed.
+  Fixes `ticket_autofix` (its six embedded refs were literal or
+  crashing; its `open_mr` node also gained the required `body:`).
 - **Undeclared-output-reference warning**: workflow validation now logs
   a warning (never an error) when an edge `if:` condition or a
   `with:`/`inputs:` value references `$nodes.<id>.outputs.<key>` for a
