@@ -8,6 +8,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Streaming copilot `mutation` frames now carry a `doc` snapshot of
+  the session document after each edit — the canvas live preview's
+  data source. Stream-only: the non-streaming response and the
+  `result` frame are unchanged.
 - **Embedded ref interpolation** in `with:`/`inputs:` values:
   `$trigger./$nodes./$run.` tokens now resolve inside longer strings
   (`branch: d3bs/$trigger.ticket_id`); whole-string refs keep their
