@@ -462,12 +462,17 @@ async def test_sdk_tool_server_registers_extra_tools() -> None:
 def test_record_invokes_on_mutation_and_survives_observer_errors() -> None:
     from d3bs.core.builder_chat import AddNodeArgs
 
-    seen: list[dict[str, str]] = []
+    seen: list[dict[str, Any]] = []
     s = GraphSession(DOC, CTX, on_mutation=seen.append)
     s.add_node(AddNodeArgs(id="wait", kind="timer", duration="5m"))
-    assert seen == [{"tool": "add_node", "summary": "added timer node wait"}]
-    seen[0]["tool"] = "hacked"  # the observer gets a copy
-    assert s.mutations[0]["tool"] == "add_node"
+    assert len(seen) == 1
+    assert seen[0]["tool"] == "add_node"
+    assert seen[0]["summary"] == "added timer node wait"
+    assert seen[0]["doc"] == s.doc  # snapshot of the doc AFTER the edit
+    seen[0]["tool"] = "hacked"  # the observer gets a copy...
+    seen[0]["doc"]["nodes"].clear()  # ...including the doc snapshot
+    assert s.mutations[0] == {"tool": "add_node", "summary": "added timer node wait"}
+    assert any(n["id"] == "wait" for n in s.doc["nodes"])
 
     def boom(m: dict[str, str]) -> None:
         raise RuntimeError("observer crashed")
@@ -485,7 +490,7 @@ async def test_chat_turn_streams_mutations_in_order() -> None:
         ],
         reply="Added a polling loop.",
     )
-    seen: list[dict[str, str]] = []
+    seen: list[dict[str, Any]] = []
     result = await chat_turn(
         runner.factory,
         CTX,
@@ -493,7 +498,12 @@ async def test_chat_turn_streams_mutations_in_order() -> None:
         [{"role": "user", "content": "poll"}],
         on_mutation=seen.append,
     )
-    assert len(seen) == 2 and seen == result["mutations"]
+    assert [{k: m[k] for k in ("tool", "summary")} for m in seen] == result["mutations"]
+    assert len(seen) == 2
+    # progressive snapshots: the first already holds the new node, the
+    # last equals the turn's final doc
+    assert any(n["id"] == "wait" for n in seen[0]["doc"]["nodes"])
+    assert seen[1]["doc"] == result["doc"]
 
 
 async def test_chat_stream_endpoint_frames(tmp_path: Path) -> None:
@@ -514,7 +524,9 @@ async def test_chat_stream_endpoint_frames(tmp_path: Path) -> None:
         frames = await _read_frames(resp.aiter_lines(), until="result")
     kinds = [k for k, _ in frames if k != "heartbeat"]
     assert kinds == ["mutation", "mutation", "result"]
-    assert frames[0][1] == {"tool": "add_node", "summary": "added timer node wait"}
+    first = frames[0][1]
+    assert (first["tool"], first["summary"]) == ("add_node", "added timer node wait")
+    assert any(n["id"] == "wait" for n in first["doc"]["nodes"])  # preview snapshot
     result = frames[-1][1]
     assert result["changed"] is True and result["reply"] == "Added a polling loop."
     assert [m["tool"] for m in result["mutations"]] == ["add_node", "connect_edge"]

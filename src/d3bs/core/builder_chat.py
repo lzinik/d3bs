@@ -134,7 +134,7 @@ class GraphSession:
         self,
         doc: dict[str, Any],
         ctx: BuilderContext,
-        on_mutation: Callable[[dict[str, str]], None] | None = None,
+        on_mutation: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.doc: dict[str, Any] = copy.deepcopy(doc)
         self.ctx = ctx
@@ -163,8 +163,14 @@ class GraphSession:
         mutation = {"tool": tool, "summary": summary}
         self.mutations.append(mutation)
         if self._on_mutation is not None:
+            # The observer payload additionally carries a snapshot of the
+            # session doc AFTER this mutation (the stream's live-preview
+            # frames); session.mutations — and thus the turn result —
+            # stays {tool, summary} only.
+            payload: dict[str, Any] = dict(mutation)
+            payload["doc"] = copy.deepcopy(self.doc)
             try:
-                self._on_mutation(dict(mutation))
+                self._on_mutation(payload)
             except Exception:  # an observer must never corrupt the turn
                 _log.exception("on_mutation observer failed")
 
@@ -650,7 +656,7 @@ async def chat_turn(
     doc: dict[str, Any],
     messages: list[dict[str, str]],
     *,
-    on_mutation: Callable[[dict[str, str]], None] | None = None,
+    on_mutation: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run one copilot turn; never raises for model/driver failures —
     applied mutations always survive into the response. ``on_mutation``
