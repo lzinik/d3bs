@@ -13,12 +13,24 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable, Coroutine
+from typing import Any
 
 from ..log import log_event
-from .engine import WorkflowEngine, WorkflowEngineError
+from .engine import RunHandle, WorkflowEngine, WorkflowEngineError
 from .store_protocol import WorkflowStore
 
 _log = logging.getLogger(__name__)
+
+#: H10: a callable shaped like `api.events.spawn_run_task` — registers the
+#: coroutine's task under `run_id` in the caller's liveness registry
+#: (`app.state.run_tasks`) BEFORE it starts running, and again removes it
+#: when done. Injected the same way as `clock` is for tests: `None` (the
+#: default) means "no registry to publish to" — the CLI's `workflow
+#: watch`, which has no API liveness guard to feed.
+RunTaskSpawner = Callable[
+    [str, Coroutine[Any, Any, RunHandle]], Awaitable[RunHandle]
+]
 
 
 class WakeScheduler:
@@ -28,11 +40,13 @@ class WakeScheduler:
         store: WorkflowStore,
         engine: WorkflowEngine,
         interval_seconds: float = 30.0,
+        run_task_spawner: RunTaskSpawner | None = None,
     ) -> None:
         self._store = store
         self._engine = engine
         self._interval = interval_seconds
         self._stopped = False
+        self._spawn = run_task_spawner
 
     async def tick(self) -> int:
         """One pass: resume every due run. Returns how many were resumed."""
@@ -41,7 +55,13 @@ class WakeScheduler:
         resumed = 0
         for run in due:
             try:
-                handle = await self._engine.resume(run.run_id)
+                # H10: route through the API's run_tasks registry when one
+                # is wired up, so a scheduler-driven resume is visible to
+                # the liveness check a concurrent UI resume relies on —
+                # otherwise a wake tick and a UI "Resume" race as two
+                # drivers of the same run in one process.
+                coro = self._engine.resume(run.run_id)
+                handle = await (self._spawn(run.run_id, coro) if self._spawn else coro)
                 resumed += 1
                 log_event(
                     _log, logging.INFO, "scheduler.resumed",

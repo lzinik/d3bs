@@ -12,15 +12,16 @@ import asyncio
 import contextlib
 import logging
 import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Request
 
 from ..agents import BUILTIN_AGENTS
 from ..core.log import log_event
+from ..core.workflow.engine import RunHandle
 from ..core.workflow.scheduler import WakeScheduler
 from ..workflow_runtime import WorkflowRuntime, build_runtime, resolve_config_lenient
 from . import agents, billing, builder, connectors, context, runs, webhooks_tenant, workflows
@@ -84,7 +85,29 @@ def create_app(
         app.state.bus = bus
         handler = install_handler(bus, asyncio.get_running_loop(), app.state.redactor)
 
-        scheduler = WakeScheduler(store=runtime.store, engine=runtime.engine)
+        def _spawn_scheduler_resume(
+            run_id: str, coro: Coroutine[Any, Any, RunHandle]
+        ) -> asyncio.Task[RunHandle]:
+            # H10: register the scheduler's resume task in the SAME
+            # run_tasks registry `spawn_run_task` (api/events.py) uses for
+            # UI-triggered resumes, so `_is_live` (api/runs.py) sees it —
+            # a concurrent `POST /runs/{id}/resume` then correctly 409s
+            # instead of racing a second driver onto the same run. Unlike
+            # `spawn_run_task`, this does NOT swallow the coroutine's
+            # result/exception: the scheduler awaits the returned task
+            # directly and needs the real `RunHandle` (or a
+            # `WorkflowEngineError`/`RunBusyError` to log distinctly).
+            task = asyncio.create_task(coro)
+            app.state.run_tasks[run_id] = task
+            task.add_done_callback(lambda _t: app.state.run_tasks.pop(run_id, None))
+            return task
+
+        scheduler = WakeScheduler(
+            store=runtime.store,
+            engine=runtime.engine,
+            run_task_spawner=_spawn_scheduler_resume,
+        )
+        app.state.scheduler = scheduler
         scheduler_task = asyncio.create_task(scheduler.run_forever())
         app.state.scheduler_task = scheduler_task
 

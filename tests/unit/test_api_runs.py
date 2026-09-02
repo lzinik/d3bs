@@ -136,3 +136,73 @@ async def test_resume_parked_run_via_api(tmp_path: Path) -> None:
             assert (
                 await client.post("/api/runs/ghost/resume", headers=AUTH)
             ).status_code == 404
+
+
+async def test_scheduler_resume_visible_as_live_and_blocks_concurrent_ui_resume(
+    tmp_path: Path,
+) -> None:
+    """H10: while the wake scheduler drives a resume, the API must
+    report the run as live — it now registers into the SAME
+    `app.state.run_tasks` registry `spawn_run_task` (UI resumes) uses —
+    and a concurrent UI resume must 409 instead of racing a second
+    driver onto the same run."""
+    registry = ActionRegistry()
+    _register_recorder(registry, "x.a")
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def hold(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+        started.set()
+        await gate.wait()
+        return {}
+
+    registry.register("hold", hold, idempotent=True)
+    doc = {
+        "workflow": "wf_scheduler_live",
+        "nodes": [
+            {"id": "a", "type": "action", "action": "x.a"},
+            {"id": "nap", "type": "timer", "duration": "5m"},
+            {"id": "b", "type": "action", "action": "hold"},
+        ],
+        "edges": [
+            {"from": "a", "to": "nap"},
+            {"from": "nap", "to": "b"},
+            {"from": "b", "to": "done"},
+        ],
+        "limits": _limits(),
+    }
+    app = create_app(
+        runtime_builder=make_runtime_builder(tmp_path, registry=registry), token=TOKEN
+    )
+    async with app.router.lifespan_context(app):
+        engine = app.state.runtime.engine
+        run_id = await engine.start_run(load_workflow_doc(doc), {})
+        handle = await engine.execute(run_id)
+        assert handle.status == "parked"
+
+        store = app.state.runtime.store
+        past = "2020-01-01T00:00:00+00:00"
+        await store._raw_execute(
+            "UPDATE workflow_runs SET wake_at = ? WHERE run_id = ?", (past, run_id)
+        )
+        await store._raw_execute(
+            "UPDATE node_executions SET wake_at = ?"
+            " WHERE run_id = ? AND node_kind = 'timer'",
+            (past, run_id),
+        )
+
+        async with make_client(app) as client:
+            tick_task = asyncio.create_task(app.state.scheduler.tick())
+            await asyncio.wait_for(started.wait(), timeout=5)
+
+            resp = await client.get(f"/api/runs/{run_id}", headers=AUTH)
+            assert resp.json()["live"] is True
+
+            resp = await client.post(f"/api/runs/{run_id}/resume", headers=AUTH)
+            assert resp.status_code == 409
+
+            gate.set()
+            resumed = await tick_task
+            assert resumed == 1
+            data = await _poll_status(client, run_id, "done")
+            assert data["live"] is False

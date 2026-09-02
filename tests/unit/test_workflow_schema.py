@@ -182,6 +182,29 @@ def test_terminal_edge_required() -> None:
         )
 
 
+def test_self_loop_edge_rejected() -> None:
+    """M17: a self-loop can never fire — the engine discards a node from
+    `active` only after its own edges are already evaluated, so `a->a`
+    always finds `a` still active and coalesces the fire away. Reject at
+    load instead of shipping a dead edge."""
+    with pytest.raises(WorkflowValidationError, match="self-loop"):
+        load_workflow_doc(
+            _doc(edges=[{"from": "a", "to": "a"}, {"from": "a", "to": "done"}])
+        )
+
+
+def test_self_loop_edge_error_anchors_on_the_edge_index() -> None:
+    try:
+        load_workflow_doc(
+            _doc(edges=[{"from": "b", "to": "b"}, {"from": "b", "to": "done"}])
+        )
+    except WorkflowValidationError as e:
+        anchored = [s for s in e.structured if s.get("edge_index") == 0]
+        assert anchored, f"expected an entry anchored on edge[0]: {e.structured}"
+    else:  # pragma: no cover - the load must fail
+        raise AssertionError("expected WorkflowValidationError")
+
+
 def test_unreachable_node_rejected() -> None:
     with pytest.raises(WorkflowValidationError, match="unreachable"):
         load_workflow_doc(
