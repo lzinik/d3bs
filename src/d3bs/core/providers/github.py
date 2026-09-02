@@ -18,16 +18,39 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 from ..config import ProviderConfig
 from ..http_retry import request_with_retry
-from . import RepoRef
+from . import RepoRef, host_of, require_host_match, validate_mr_id, validate_sha
 
 _log = logging.getLogger(__name__)
 
 _API_VERSION = "2022-11-28"
+
+
+def _repo_host_of(base_url: str) -> str:
+    """H1: derive the repo host GitHub PRs/issues live at from the API
+    base URL.
+
+    Public GitHub's API is served from `api.github.com`, but repos (and
+    the `RepoRef.host` a workflow/webhook names) live at `github.com` — so
+    the "configured host" for credential purposes is `github.com`, not the
+    API host. GitHub Enterprise Server serves both the API (under
+    `/api/v3`) and the web UI off the *same* hostname, so stripping a
+    leading `api.` there would be wrong — but GHE hostnames don't start
+    with `api.` in the first place (that prefix is reserved for
+    github.com's own API), so the same rule handles both. This mirrors
+    `ProviderRouter._normalize_provider_host` in
+    `core/workflow/actions.py`, kept in sync by convention rather than
+    a shared import (that module isn't in this PR's owned-file set).
+    """
+    host = host_of(base_url)
+    if host.startswith("api."):
+        return host[len("api.") :]
+    return host
 
 
 class GitHubClient:
@@ -49,6 +72,14 @@ class GitHubClient:
         self._timeout = timeout
         self._client = client
         self._token = config.auth.token
+        # H1: the only host this client will send credentials for.
+        self._configured_host = _repo_host_of(self._base_url)
+
+    def _check_host(self, repo: RepoRef) -> None:
+        """H1: refuse to act on a repo whose host we don't hold credentials
+        for. Called at the top of every method that takes a `RepoRef`.
+        """
+        require_host_match(repo, self._configured_host, provider_name="GitHub")
 
     async def aclose(self) -> None:
         if self._client is not None:
@@ -83,8 +114,12 @@ class GitHubClient:
     # ------------------------------------------------------------------
 
     async def _pull(self, repo: RepoRef, mr_id: str) -> dict[str, Any]:
+        # H1 + M4: host + id validated once here — both `latest_pipeline_status`
+        # and `fetch_mr_state` route through this, so they inherit the guard.
+        self._check_host(repo)
+        mr_id = validate_mr_id(mr_id)
         resp = await self._get(
-            f"/repos/{self._repo_path(repo)}/pulls/{mr_id}",
+            f"/repos/{self._repo_path(repo)}/pulls/{quote(mr_id, safe='')}",
             label=f"github pull {repo.full_path}#{mr_id}",
         )
         data: dict[str, Any] = resp.json()
@@ -103,8 +138,14 @@ class GitHubClient:
         head_sha = (pull.get("head") or {}).get("sha")
         if not head_sha:
             return None
+        # M4: defence in depth — `head_sha` comes from GitHub's own response,
+        # not directly from the caller, but validate it anyway before it
+        # lands in a URL path (a compromised/MITM'd upstream is exactly the
+        # case this is meant to catch).
+        head_sha = validate_sha(head_sha)
         resp = await self._get(
-            f"/repos/{self._repo_path(repo)}/commits/{head_sha}/check-runs?per_page=100",
+            f"/repos/{self._repo_path(repo)}/commits/"
+            f"{quote(head_sha, safe='')}/check-runs?per_page=100",
             label=f"github check-runs {repo.full_path}@{head_sha[:8]}",
         )
         runs: list[dict[str, Any]] = resp.json().get("check_runs", [])
@@ -148,10 +189,12 @@ class GitHubClient:
 
     async def post_mr_comment(self, repo: RepoRef, mr_id: str, body: str) -> None:
         """PR-level comment via the issues API."""
+        self._check_host(repo)
+        mr_id = validate_mr_id(mr_id)
         client = self._get_client()
         resp = await request_with_retry(
             lambda: client.post(
-                f"/repos/{self._repo_path(repo)}/issues/{mr_id}/comments",
+                f"/repos/{self._repo_path(repo)}/issues/{quote(mr_id, safe='')}/comments",
                 json={"body": body},
             ),
             label=f"github comment {repo.full_path}#{mr_id}",

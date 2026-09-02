@@ -160,6 +160,59 @@ def test_token_required() -> None:
 
 
 # ---------------------------------------------------------------------------
+#  Phase 0.4 hardening: host enforcement (H1) + mr_id/sha validation (M4)
+# ---------------------------------------------------------------------------
+
+
+async def test_host_mismatch_rejected_on_pull_and_comment() -> None:
+    from d3bs.core.providers import ProviderError
+
+    gc = _make_client(_handler_with(_pull_json(), []))
+    foreign = RepoRef(host="attacker.example", namespace="lzinik", name="d3bs")
+
+    with pytest.raises(ProviderError, match="does not match"):
+        await gc.fetch_mr_state(foreign, mr_id="5")
+
+    with pytest.raises(ProviderError, match="does not match"):
+        await gc.post_mr_comment(foreign, "5", "hi")
+
+
+async def test_ghe_style_url_uses_same_host_for_api_and_repo() -> None:
+    """GitHub Enterprise Server serves API + web off one hostname (no
+    `api.` split like github.com/api.github.com), so the configured host
+    for credential purposes is the GHE hostname itself."""
+
+    def handler(request):  # noqa: ANN001
+        return httpx.Response(200, json=_pull_json())
+
+    cfg = ProviderConfig(
+        url="https://ghe.corp/api/v3",
+        auth=AuthConfig(type="bearer", token="ghp_test"),
+    )
+    gc = GitHubClient(cfg)
+    gc._client = httpx.AsyncClient(
+        base_url=cfg.url, transport=httpx.MockTransport(handler)
+    )
+    repo = RepoRef(host="ghe.corp", namespace="team", name="app")
+    out = await gc.fetch_mr_state(repo, mr_id="5")
+    assert out["state"] == "opened"
+
+
+async def test_mr_id_with_path_injection_rejected() -> None:
+    from d3bs.core.providers import ProviderError
+
+    gc = _make_client(_handler_with(_pull_json(), []))
+    with pytest.raises(ProviderError):
+        await gc.fetch_mr_state(REPO, mr_id="5/merge?x=")
+
+
+async def test_mr_id_plain_digits_accepted() -> None:
+    gc = _make_client(_handler_with(_pull_json(), []))
+    out = await gc.fetch_mr_state(REPO, mr_id="5")
+    assert out["state"] == "opened"
+
+
+# ---------------------------------------------------------------------------
 #  config_from_env: optional github
 # ---------------------------------------------------------------------------
 

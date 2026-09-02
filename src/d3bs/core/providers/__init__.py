@@ -16,11 +16,138 @@ across many pipeline runs (no per-run mutable state on the client).
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
+
+# ----------------------------------------------------------------------------
+#  Errors + shared validators (Phase 0.4 — H1/H3/M4 hardening)
+# ----------------------------------------------------------------------------
+#
+# These are deliberately provider-agnostic and dependency-free (no httpx, no
+# workflow-engine imports) so both `GitLabClient` and `GitHubClient` — and
+# any future `RepoProvider` — can share exactly one implementation of "is
+# this host/branch/id/sha safe to put in a URL path or a git argv". Putting
+# the checks here (rather than in the callers, e.g. `builtin_actions.py`)
+# means every call path — engine actions, the legacy orchestrator, and the
+# export sidecar — inherits the same guarantee for free.
+
+
+class ProviderError(ValueError):
+    """Raised when a provider client refuses to perform an operation for
+    safety reasons: a repo host that doesn't match the credentials'
+    configured host (H1), or a branch/MR-id/SHA that doesn't look like one
+    (H3, M4). Subclasses `ValueError` so existing `except ValueError` call
+    sites (and `pytest.raises(ValueError, ...)`) keep working unchanged.
+    """
+
+
+def host_of(url: str) -> str:
+    """Extract the bare, lowercased hostname (no scheme, no port) from a URL.
+
+    Accepts both full URLs (``https://host:443/path``) and bare
+    ``host[:port]`` strings — mirrors the tolerant parsing the orchestrator's
+    S1 guard (`d3bs.orchestrator._host_of`) and the workflow path's
+    `ProviderRouter` already do, so all three stay in agreement about what
+    "the configured host" means for a given `ProviderConfig.url`.
+    """
+    parsed = urlparse(url if "://" in url else f"https://{url}")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ProviderError(f"could not determine hostname from URL: {url!r}")
+    return host
+
+
+def require_host_match(repo: RepoRef, configured_host: str, *, provider_name: str) -> None:
+    """H1: refuse to touch a repo whose host isn't the one we hold credentials
+    for. `repo.host` is attacker-controllable (workflow `with:` args, webhook
+    trigger mappings); `configured_host` comes only from `ProviderConfig.url`,
+    which is operator-configured. Call this at the top of every provider
+    method that receives a `RepoRef`, before any network I/O or subprocess.
+    """
+    if repo.host.lower() != configured_host.lower():
+        raise ProviderError(
+            f"repo.host {repo.host!r} does not match the configured "
+            f"{provider_name} host {configured_host!r}; refusing to send "
+            "credentials to an untrusted host"
+        )
+
+
+# H3: git ref-format subset, enforced defensively (mirrors
+# `git check-ref-format --branch` semantics). The character class alone
+# already excludes control chars, space, and every metacharacter git's own
+# rules call out (`: + ~ ^ ? * [ \`) plus `@` (so `@{` can't occur) — the
+# explicit checks below catch the shape violations the class can't (a
+# leading `.` is legal *mid-string* per the class but not per-component,
+# consecutive `..`/`//`, and disallowed trailing sequences).
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+
+
+def validate_branch_name(name: str) -> str:
+    """H3: reject anything that isn't a safe, single git ref name.
+
+    Rejects refspec syntax (`:main`, `+HEAD:...`), option-injection shapes
+    (`--force`), and structurally-invalid ref names (`a..b`, `a//b`,
+    `x.lock`, `x/`, `.hidden`) before the value ever reaches a git argv or a
+    provider URL path.
+    """
+    if not isinstance(name, str) or not _BRANCH_RE.fullmatch(name):
+        raise ProviderError(
+            f"invalid branch name (must match {_BRANCH_RE.pattern}): {name!r}"
+        )
+    if ".." in name:
+        raise ProviderError(f"invalid branch name (contains '..'): {name!r}")
+    if "//" in name:
+        raise ProviderError(f"invalid branch name (contains '//'): {name!r}")
+    if "@{" in name:
+        raise ProviderError(f"invalid branch name (contains '@{{'): {name!r}")
+    if name.endswith("/") or name.endswith("."):
+        raise ProviderError(
+            f"invalid branch name (ends with '/' or '.'): {name!r}"
+        )
+    for component in name.split("/"):
+        if component.startswith("."):
+            raise ProviderError(
+                f"invalid branch name (component {component!r} starts with "
+                f"'.'): {name!r}"
+            )
+        if component.endswith(".lock"):
+            raise ProviderError(
+                f"invalid branch name (component {component!r} ends with "
+                f"'.lock'): {name!r}"
+            )
+    return name
+
+
+_MR_ID_RE = re.compile(r"^\d{1,12}$")
+
+
+def validate_mr_id(value: object) -> str:
+    """M4: MR/PR ids are path segments in every provider URL. Digits only —
+    rejects request-steering shapes like ``"5/merge?x="`` or ``"../../7"``.
+    """
+    s = str(value)
+    if not _MR_ID_RE.fullmatch(s):
+        raise ProviderError(f"invalid MR/PR id (must be digits only): {value!r}")
+    return s
+
+
+_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
+
+
+def validate_sha(value: object) -> str:
+    """M4: commit SHAs interpolated into URL paths — lowercase hex, 7-64
+    chars (short SHA through full SHA-256).
+    """
+    s = str(value)
+    if not _SHA_RE.fullmatch(s):
+        raise ProviderError(f"invalid commit SHA: {value!r}")
+    return s
+
 
 # ----------------------------------------------------------------------------
 #  Data models
