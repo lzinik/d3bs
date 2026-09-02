@@ -37,9 +37,11 @@ from d3bs.core.webhooks.server import DaemonStartupError, create_webhook_app
 
 
 class TestNetworkMode:
-    def test_default_is_bridge(self) -> None:
+    def test_default_is_none(self) -> None:
+        # H14: default flipped from "bridge" to "none" — no host network
+        # unless explicitly opted in.
         cfg = SandboxConfig()
-        assert cfg.network_mode == "bridge"
+        assert cfg.network_mode == "none"
 
     def test_none_accepted(self) -> None:
         cfg = SandboxConfig(network_mode="none")

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -266,6 +267,45 @@ class SandboxConfig(BaseModel):
         Passed to ``docker run --pids-limit``. Default ``512``. Caps
         how many processes the container can spawn — a fork-bomb
         defence. ``None`` to omit.
+    tmpfs_size:
+        Size of the ``/tmp`` tmpfs mounted with ``rw,noexec,nosuid``
+        inside the container (``docker run --tmpfs
+        /tmp:rw,noexec,nosuid,size=<tmpfs_size>``). Default ``"512m"``.
+        Always applied — ``/tmp`` never touches the container's writable
+        layer or the host disk.
+    readonly_rootfs:
+        Passed to ``docker run --read-only``. Default ``False`` — the
+        container's root filesystem stays writable. **Opt-in** because
+        ``pip install`` / ``npm install`` / apt-installing ``git`` (see
+        ``image`` above) write outside the bind-mounted workspace and
+        would fail under a read-only rootfs. Turn this on only for images
+        that pre-install every dependency (e.g. the bundled
+        ``Dockerfile.sandbox`` image) and don't install anything at
+        runtime. Override via ``D3BS_SANDBOX_READONLY_ROOTFS``.
+    run_as_host_user:
+        Passed to ``docker run --user <uid>:<gid>`` using the *host*
+        process's uid/gid, so files the sandbox writes into the
+        bind-mounted workspace are host-owned instead of root-owned.
+        Default: ``True`` on Linux, ``False`` on macOS. Docker Desktop's
+        macOS bind-mount layer (virtiofs/gRPC-FUSE) has not been
+        empirically verified against a non-root container user in this
+        codebase, so it stays off there pending that verification — see
+        ``docker.py`` for the follow-up note. Override via
+        ``D3BS_SANDBOX_RUN_AS_HOST_USER``. No-op (with a logged warning)
+        on platforms without ``os.getuid()``.
+    max_output_bytes:
+        Cap, in bytes, on how much of a single command's stdout/stderr
+        is captured into host memory (default 1 MiB **each**). Excess
+        output is drained and discarded (not buffered) so a runaway
+        command (``yes``, a huge test-failure dump) cannot balloon the
+        host process; a truncation marker is appended to the captured
+        text. Override via ``D3BS_SANDBOX_MAX_OUTPUT_BYTES``.
+    orphan_max_age_hours:
+        Age, in hours, a labelled (``d3bs-run=<id>``) sandbox container
+        must reach before :func:`d3bs.core.sandbox.docker.gc_orphans`
+        will remove it. Default ``6.0``. Containers younger than this
+        are never touched — they may belong to a live process on the
+        same host. Override via ``D3BS_SANDBOX_ORPHAN_MAX_AGE`` (hours).
     cache_root:
         Host filesystem path where d3bs persists its three cache
         tiers (warm clones, project profiles, per-ticket contexts).
@@ -310,16 +350,26 @@ class SandboxConfig(BaseModel):
     cpu_limit: str | None = "2"  # passed to --cpus
     pids_limit: int | None = 512
     # Container network mode (passed to `docker run --network <mode>`):
-    #   - "bridge" (default): full outbound network. Required for repos that
-    #     do `npm install` / `pip install` during tests, but allows a
-    #     malicious LLM-directed curl to exfiltrate data.
-    #   - "none": NO network access at all. Most secure. Use this when the
-    #     sandbox image has the project's deps pre-installed (recommended for
-    #     hardened production deployments).
+    #   - "none" (default): NO network access at all. Closes the
+    #     LLM-directed-curl exfiltration vector by default — a
+    #     prompt-injected agent running Bash inside the sandbox cannot
+    #     reach the network no matter what it's told to run. Requires an
+    #     image with every dependency pre-installed (the bundled
+    #     `Dockerfile.sandbox` image qualifies; see docker.py's
+    #     `_ensure_git` for what happens when it doesn't).
+    #   - "bridge": full outbound network. Opt-in — needed for repos that
+    #     `npm install` / `pip install` during tests, or a bare
+    #     `python:*-slim` image that has to apt-install `git` at startup.
     #   - any other string ("host", a named docker network, etc.) is passed
     #     through verbatim — escape hatch for advanced setups.
     # Override at runtime via `D3BS_SANDBOX_NETWORK` env var or YAML.
-    network_mode: str = "bridge"
+    network_mode: str = "none"
+    # H14/L11 hardening — see docker.py `start()` for how each is applied.
+    tmpfs_size: str = "512m"
+    readonly_rootfs: bool = False
+    run_as_host_user: bool = Field(default_factory=lambda: sys.platform == "linux")
+    max_output_bytes: int = 1_048_576  # 1 MiB per stream
+    orphan_max_age_hours: float = 6.0
     # None → defer to cache.cache_root()'s XDG / env / home-dir fallback
     # chain. An explicit path forces that exact directory (useful in tests
     # and on hosts where $HOME is not a sensible cache location).
@@ -345,6 +395,20 @@ class SandboxConfig(BaseModel):
             raise ValueError(
                 f"image_digest must be 'sha256:<64 hex chars>', got {v!r}"
             )
+        return v
+
+    @field_validator("max_output_bytes")
+    @classmethod
+    def _validate_max_output_bytes(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError(f"max_output_bytes must be positive, got {v!r}")
+        return v
+
+    @field_validator("orphan_max_age_hours")
+    @classmethod
+    def _validate_orphan_max_age_hours(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError(f"orphan_max_age_hours must be >= 0, got {v!r}")
         return v
 
 
@@ -495,6 +559,14 @@ def load_config(
     return config
 
 
+def _env_bool(e: Mapping[str, str], key: str, default: bool) -> bool:
+    """Parse a `1`/`true`/`yes` (case-insensitive) boolean env var."""
+    raw = e.get(key)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 def config_from_env(
     *,
     env: dict[str, str] | None = None,
@@ -517,6 +589,11 @@ def config_from_env(
       - ``D3BS_LLM_BASE_URL``  — optional base-URL override (Azure / proxies)
       - ``D3BS_LOG_LEVEL``     — DEBUG/INFO/WARNING/ERROR (default INFO)
       - ``D3BS_SANDBOX_IMAGE`` — Docker image for the sandbox
+      - ``D3BS_SANDBOX_NETWORK`` — sandbox `--network` mode (default `none`)
+      - ``D3BS_SANDBOX_READONLY_ROOTFS`` — `1`/`true` for `--read-only` (default off)
+      - ``D3BS_SANDBOX_RUN_AS_HOST_USER`` — `1`/`true` for `--user <host uid:gid>`
+      - ``D3BS_SANDBOX_MAX_OUTPUT_BYTES`` — per-stream exec output cap (default 1 MiB)
+      - ``D3BS_SANDBOX_ORPHAN_MAX_AGE`` — orphan GC age threshold, hours (default 6)
     """
     e = env if env is not None else dict(os.environ)
 
@@ -569,13 +646,24 @@ def config_from_env(
             auth=AuthConfig(type="bearer", token=github_token),
         )
 
+    sandbox_kwargs: dict[str, Any] = {
+        "image": e.get("D3BS_SANDBOX_IMAGE", "python:3.12-slim"),
+        "network_mode": e.get("D3BS_SANDBOX_NETWORK", "none"),
+        "readonly_rootfs": _env_bool(e, "D3BS_SANDBOX_READONLY_ROOTFS", False),
+    }
+    if "D3BS_SANDBOX_RUN_AS_HOST_USER" in e:
+        sandbox_kwargs["run_as_host_user"] = _env_bool(
+            e, "D3BS_SANDBOX_RUN_AS_HOST_USER", sys.platform == "linux"
+        )
+    if e.get("D3BS_SANDBOX_MAX_OUTPUT_BYTES"):
+        sandbox_kwargs["max_output_bytes"] = int(e["D3BS_SANDBOX_MAX_OUTPUT_BYTES"])
+    if e.get("D3BS_SANDBOX_ORPHAN_MAX_AGE"):
+        sandbox_kwargs["orphan_max_age_hours"] = float(e["D3BS_SANDBOX_ORPHAN_MAX_AGE"])
+
     return DevflowConfig(
         llm=llm_config_from_env(e),
         log_level=e.get("D3BS_LOG_LEVEL", "INFO"),  # type: ignore[arg-type]
-        sandbox=SandboxConfig(
-            image=e.get("D3BS_SANDBOX_IMAGE", "python:3.12-slim"),
-            network_mode=e.get("D3BS_SANDBOX_NETWORK", "bridge"),
-        ),
+        sandbox=SandboxConfig(**sandbox_kwargs),
         providers=providers,
     )
 

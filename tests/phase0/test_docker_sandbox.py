@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import shutil
 import socket
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -21,10 +22,51 @@ from d3bs.core.sandbox.docker import DockerSandbox
 docker_available = shutil.which("docker") is not None
 pytestmark = pytest.mark.skipif(not docker_available, reason="docker CLI not available")
 
+# H14: network defaults to "none" and every container gets `--cap-drop ALL`.
+# `python:3.12-slim` (the old fixture image) has no git baked in, and its
+# runtime git-bootstrap (`_ensure_git`'s apt-get fallback) is NOT reliable
+# under `--cap-drop ALL` even with network access — verified live: apt's
+# privilege-separation download step needs CAP_SETUID/CAP_CHOWN/
+# CAP_DAC_OVERRIDE, which `--cap-drop ALL` removes unconditionally (see
+# `docker.py::DockerSandbox._ensure_git`'s docstring). So these tests need
+# an image with git preinstalled — the project's own bundled image.
+_SANDBOX_IMAGE = "d3bs-sandbox:latest"
+
+
+def _sandbox_image_available() -> bool:
+    if not docker_available:
+        return False
+    try:
+        result = subprocess.run(
+            ["docker", "image", "inspect", _SANDBOX_IMAGE],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+sandbox_image_available = _sandbox_image_available()
+pytestmark = [
+    pytestmark,
+    pytest.mark.skipif(
+        docker_available and not sandbox_image_available,
+        reason=(
+            f"{_SANDBOX_IMAGE} not built locally — "
+            "docker build -f Dockerfile.sandbox -t d3bs-sandbox:latest ."
+        ),
+    ),
+]
+
 
 @pytest.fixture
 async def sandbox() -> DockerSandbox:
-    sb = DockerSandbox(image="python:3.12-slim")
+    # H14 default posture: network="none", git preinstalled in the image
+    # (see module docstring above for why python:3.12-slim no longer works
+    # here).
+    sb = DockerSandbox(image=_SANDBOX_IMAGE)
     await sb.start()
     try:
         yield sb
@@ -89,7 +131,7 @@ async def test_destroy_is_idempotent(sandbox: DockerSandbox) -> None:
 
 
 async def test_destroy_cleans_up_container() -> None:
-    sb = DockerSandbox(image="python:3.12-slim")
+    sb = DockerSandbox(image=_SANDBOX_IMAGE)
     cid = await sb.start()
     await sb.destroy()
 
@@ -147,6 +189,85 @@ async def test_container_has_no_new_privileges(sandbox: DockerSandbox) -> None:
     )
     stdout, _ = await proc.communicate()
     assert "no-new-privileges" in stdout.decode()
+
+
+# ===========================================================================
+#  H14 — hardening posture: network default, cap-drop, tmpfs, timeout kill
+# ===========================================================================
+
+
+async def test_default_network_is_none_and_blocks_egress(sandbox: DockerSandbox) -> None:
+    """The default sandbox network ("none") must block egress."""
+    result = await sandbox.exec(
+        "curl -s -m 5 -o /dev/null -w '%{http_code}' https://example.com || echo FAILED",
+        timeout=10.0,
+    )
+    assert "FAILED" in result.stdout or not result.ok
+
+
+async def test_exec_timeout_kills_in_container_process() -> None:
+    """A `sleep 30` with a 1s timeout must leave no process running inside
+    the container (H14 item 4) — verified via `docker top`."""
+    sb = DockerSandbox(image=_SANDBOX_IMAGE)
+    try:
+        await sb.start()
+        result = await sb.exec("sleep 30", timeout=1.0)
+        assert not result.ok  # killed
+        import asyncio
+
+        # Give the container a moment to reap the killed process.
+        await asyncio.sleep(1.0)
+        top = await asyncio.create_subprocess_exec(
+            "docker",
+            "top",
+            sb.container_id,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await top.communicate()
+        # The container's own PID 1 (`sleep infinity`, its `docker run`
+        # command) legitimately contains "sleep" — check for the timed-out
+        # `sleep 30` specifically, not the substring.
+        assert "sleep 30" not in stdout.decode()
+    finally:
+        await sb.destroy()
+
+
+async def test_exec_output_is_truncated_without_unbounded_growth() -> None:
+    """A multi-MB command output must come back capped with a truncation
+    marker, not buffered whole (H14 item 3)."""
+    sb = DockerSandbox(image=_SANDBOX_IMAGE, max_output_bytes=65536)
+    try:
+        await sb.start()
+        result = await sb.exec("yes x | head -c 5000000", timeout=30.0)
+        assert len(result.stdout.encode("utf-8")) < 5_000_000
+        assert "truncated" in result.stdout
+    finally:
+        await sb.destroy()
+
+
+async def test_start_failure_after_docker_run_destroys_container() -> None:
+    """If `_ensure_git` fails after `docker run` succeeded (image has no
+    git, network is 'none'), start() must clean up the container itself
+    rather than leaking it (H14 item 5)."""
+    sb = DockerSandbox(image="python:3.12-slim", network_mode="none")
+    with pytest.raises(RuntimeError, match="D3BS_SANDBOX_IMAGE|D3BS_SANDBOX_NETWORK"):
+        await sb.start()
+    assert sb.container_id is None
+
+    import asyncio
+
+    proc = await asyncio.create_subprocess_exec(
+        "docker",
+        "ps",
+        "-aq",
+        "--filter",
+        f"label=d3bs-run={sb._run_id}",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await proc.communicate()
+    assert stdout.decode().strip() == "", "container leaked after start() failure"
 
 
 if __name__ == "__main__":

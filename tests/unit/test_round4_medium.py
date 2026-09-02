@@ -213,13 +213,13 @@ async def test_m5_docker_stop_uses_5s_timeout(monkeypatch) -> None:
 
     import d3bs.core.sandbox.docker as dsmod
 
+    # monkeypatch.setattr saves and restores the class attribute — a manual
+    # `del` after a direct assignment loses the original method for the
+    # rest of the test session if it runs before another test needs it.
+    monkeypatch.setattr(dsmod.DockerSandbox, "_run_host", fake_run_host)
     sb = DockerSandbox()
-    dsmod.DockerSandbox._run_host = fake_run_host  # type: ignore[assignment]
-    try:
-        await sb.start()
-        await sb.destroy()
-    finally:
-        del dsmod.DockerSandbox._run_host
+    await sb.start()
+    await sb.destroy()
 
     stop_call = next((c for c in captured if "stop" in c), None)
     assert stop_call is not None

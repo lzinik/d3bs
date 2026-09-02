@@ -222,3 +222,86 @@ def test_env_and_keyring_tiers_produce_identical_llm(
 
     with _pytest.raises(ConfigError):
         llm_config_from_env({"D3BS_LLM_PROVIDER": "not-a-provider"})
+
+
+# ===========================================================================
+#  H14 — sandbox hardening defaults / env wiring
+# ===========================================================================
+
+_BASE_ENV = {
+    "JIRA_URL": "https://j.example.com",
+    "JIRA_TOKEN": "jt",
+    "GITLAB_URL": "https://gl.example.com",
+    "GITLAB_TOKEN": "glt",
+}
+
+
+def test_sandbox_config_defaults_are_hardened() -> None:
+    from d3bs.core.config import SandboxConfig
+
+    cfg = SandboxConfig()
+    assert cfg.network_mode == "none"
+    assert cfg.tmpfs_size == "512m"
+    assert cfg.readonly_rootfs is False
+    assert cfg.max_output_bytes == 1_048_576
+    assert cfg.orphan_max_age_hours == 6.0
+
+
+def test_config_from_env_sandbox_defaults_to_none_network() -> None:
+    from d3bs.core.config import config_from_env
+
+    cfg = config_from_env(env=dict(_BASE_ENV))
+    assert cfg.sandbox.network_mode == "none"
+    assert cfg.sandbox.readonly_rootfs is False
+
+
+def test_config_from_env_sandbox_network_override() -> None:
+    from d3bs.core.config import config_from_env
+
+    env = {**_BASE_ENV, "D3BS_SANDBOX_NETWORK": "bridge"}
+    cfg = config_from_env(env=env)
+    assert cfg.sandbox.network_mode == "bridge"
+
+
+def test_config_from_env_sandbox_readonly_rootfs_opt_in() -> None:
+    from d3bs.core.config import config_from_env
+
+    for truthy in ("1", "true", "True", "yes", "on"):
+        env = {**_BASE_ENV, "D3BS_SANDBOX_READONLY_ROOTFS": truthy}
+        cfg = config_from_env(env=env)
+        assert cfg.sandbox.readonly_rootfs is True, truthy
+
+    env = {**_BASE_ENV, "D3BS_SANDBOX_READONLY_ROOTFS": "0"}
+    assert config_from_env(env=env).sandbox.readonly_rootfs is False
+
+
+def test_config_from_env_sandbox_output_and_gc_overrides() -> None:
+    from d3bs.core.config import config_from_env
+
+    env = {
+        **_BASE_ENV,
+        "D3BS_SANDBOX_MAX_OUTPUT_BYTES": "2048",
+        "D3BS_SANDBOX_ORPHAN_MAX_AGE": "1.5",
+    }
+    cfg = config_from_env(env=env)
+    assert cfg.sandbox.max_output_bytes == 2048
+    assert cfg.sandbox.orphan_max_age_hours == 1.5
+
+
+def test_sandbox_config_run_as_host_user_platform_default() -> None:
+    import sys
+
+    from d3bs.core.config import SandboxConfig
+
+    cfg = SandboxConfig()
+    assert cfg.run_as_host_user == (sys.platform == "linux")
+
+
+def test_sandbox_config_max_output_bytes_must_be_positive() -> None:
+    import pytest as _pytest
+    from pydantic import ValidationError
+
+    from d3bs.core.config import SandboxConfig
+
+    with _pytest.raises(ValidationError):
+        SandboxConfig(max_output_bytes=0)
