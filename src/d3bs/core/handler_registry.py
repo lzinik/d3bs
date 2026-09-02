@@ -73,17 +73,34 @@ def _guard_file_tools_factory(ctx: RuntimeContext) -> PreToolUseHook:
 _scrub_log = logging.getLogger("d3bs.scrub_secrets")
 
 
+#: Native tools whose `tool_response` shape we know precisely enough to
+#: reconstruct via `updatedToolOutput` (the SDK rejects a mismatched shape
+#: and silently keeps the *original*, unredacted output — so we only use
+#: this path where we're sure of the shape; everything else still falls
+#: back to `block`). Per `claude_agent_sdk.types.PostToolUseHookSpecificOutput`,
+#: Bash's output schema is `{"stdout": str, "stderr": str, "interrupted": bool}`.
+_UPDATABLE_NATIVE_TOOL_OUTPUTS = frozenset({"Bash"})
+
+
 def _scrub_secrets_factory(ctx: RuntimeContext):
     """Build a PostToolUse hook that redacts secrets from tool output.
 
-    Two behaviours depending on tool type:
+    Three behaviours depending on tool type:
       - **MCP tool** (name starts with `mcp__`): return
         `updatedMCPToolOutput` with redacted content. The LLM sees the
         redacted version, not the original.
-      - **Native tool** (Bash, Read, Write, ...): the SDK does not expose
-        a mechanism to rewrite the output of a native tool, so we
-        **block** the tool call via `decision: "block"`. The LLM sees a
-        tool-use-denied message instead of the secret.
+      - **Bash**: the installed SDK (>=0.2.144) exposes `updatedToolOutput`,
+        which *does* work for native tools as long as the replacement
+        matches the tool's own output schema. Bash's schema
+        (`stdout`/`stderr`/`interrupted`) is documented and stable, so we
+        rebuild it from the scrubbed payload.
+      - **Other native tools** (Read, Write, Edit, ...): their exact
+        `updatedToolOutput` schema isn't documented/stable enough to
+        reconstruct safely — a mismatched shape means the SDK silently
+        keeps the ORIGINAL (unredacted) output, which would be worse than
+        doing nothing. For these we keep the old **block** behaviour via
+        `decision: "block"`: the LLM sees a tool-use-denied message
+        instead of the secret.
 
     False positives are possible with pattern-based detection; to avoid
     breaking benign runs, we only block/redact when `detections` is
@@ -124,7 +141,24 @@ def _scrub_secrets_factory(ctx: RuntimeContext):
                 }
             }
 
-        # Native tool: can't modify output; block to prevent leakage.
+        if tool_name in _UPDATABLE_NATIVE_TOOL_OUTPUTS and isinstance(scrubbed, dict):
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "updatedToolOutput": {
+                        "stdout": scrubbed.get("stdout", ""),
+                        "stderr": scrubbed.get("stderr", ""),
+                        "interrupted": bool(scrubbed.get("interrupted", False)),
+                    },
+                    "additionalContext": (
+                        f"[d3bs] Redacted {len(detections)} secret "
+                        "pattern(s) from this tool's output."
+                    ),
+                }
+            }
+
+        # Native tool with an unknown output schema: can't safely rewrite
+        # it, so block to prevent leakage (fallback, per the docstring).
         return {
             "decision": "block",
             "reason": (
@@ -179,4 +213,84 @@ def build_hooks(
                 )
             )
         result[event] = matchers
+    return result
+
+
+# ----------------------------------------------------------------------------
+#  Structural guard hooks (C2) — computed from the tool list, not opt-in
+# ----------------------------------------------------------------------------
+
+# Bash-family tools that must be routed into the sandbox rather than
+# executed on the host.
+_BASH_TOOL_NAMES = frozenset({"Bash", "BashOutput", "KillShell"})
+
+# File-family tools that must be confined to the workspace. The matcher
+# string is intentionally broader than `guard_file_tools_to_workspace`'s
+# own `FILE_TOOL_NAMES` set (`core/hooks.py`): it also covers
+# `NotebookEdit` and `LS` so the hook is *invoked* for those tool calls
+# too. Until that hook body is updated to recognise them (owned
+# separately — see PR notes), those two tool names pass through this
+# hook as a no-op; they remain covered by `disallowed_tools` for any
+# agent that hasn't explicitly whitelisted them, and by the "no
+# sandbox -> refuse" check in the driver.
+_FILE_TOOL_NAMES = frozenset(
+    {"Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS"}
+)
+_FILE_TOOL_MATCHER = "Read|Write|Edit|MultiEdit|NotebookEdit|Glob|Grep|LS"
+
+
+def build_structural_hooks(
+    tools: list[str],
+    ctx: RuntimeContext,
+    *,
+    declared_handlers: set[str] | None = None,
+) -> dict[str, list[Any]]:
+    """Compute the driver-level guard hooks implied by an agent's tool list.
+
+    This is the C2 fix: sandbox routing (`route_bash_to_sandbox`),
+    workspace containment (`guard_file_tools_to_workspace`), and secret
+    scrubbing (`scrub_secrets`) become a *property of the tools an agent
+    whitelists*, computed here — not an opt-in the agent author can
+    silently drop by shipping `hooks: {}` (exactly what `PUT /api/agents`
+    stores for a UI-edited agent today).
+
+    Rules:
+      - Any of `Bash`/`BashOutput`/`KillShell` in `tools` -> `route_bash_to_sandbox`
+        matched on `"Bash"`.
+      - Any file tool in `tools` -> `guard_file_tools_to_workspace` matched
+        on `_FILE_TOOL_MATCHER`.
+      - `scrub_secrets` is always added (`PostToolUse`, `.*`).
+
+    `declared_handlers` is the set of handler names the agent's own
+    `hooks:` block already references (across every event, from
+    `build_hooks`'s input) — a handler already declared there is *not*
+    added again here, so an agent that already wires
+    `route_bash_to_sandbox` doesn't get a second, redundant PreToolUse
+    hook for the same tool (which would double-wrap the rewritten Bash
+    command as `docker exec ... sh -c "docker exec ... sh -c <original>"`).
+
+    Callers must ensure `ctx.sandbox is not None` before calling this with
+    a `tools` list that intersects the Bash/file tool families —
+    `route_bash_to_sandbox` / `guard_file_tools_to_workspace` raise
+    `ConfigError` otherwise (same precondition as `build_hooks`).
+    """
+    from .drivers._sdk import require_claude_sdk
+
+    HookMatcher = require_claude_sdk().HookMatcher
+    declared = declared_handlers or set()
+    toolset = set(tools)
+    result: dict[str, list[Any]] = {}
+
+    def _add(event: str, matcher: str, handler_name: str) -> None:
+        if handler_name in declared:
+            return
+        hook = HANDLER_REGISTRY[handler_name](ctx)
+        result.setdefault(event, []).append(HookMatcher(matcher=matcher, hooks=[hook]))
+
+    if toolset & _BASH_TOOL_NAMES:
+        _add("PreToolUse", "Bash", "route_bash_to_sandbox")
+    if toolset & _FILE_TOOL_NAMES:
+        _add("PreToolUse", _FILE_TOOL_MATCHER, "guard_file_tools_to_workspace")
+    _add("PostToolUse", ".*", "scrub_secrets")
+
     return result
