@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from d3bs.core.workflow.actions import ActionContext, ActionRegistry
@@ -97,3 +98,50 @@ async def test_tick_survives_broken_run(monkeypatch: Any) -> None:
     assert resumed == 1  # the good one; the bad one was skipped, not fatal
     bad_row = await store.get_run(bad)
     assert bad_row is not None and bad_row.status == "failed"
+
+
+async def test_tick_registers_resume_in_spawner_registry_while_running() -> None:
+    """H10a: when a `run_task_spawner` is injected (web mode wires it to
+    the SAME `app.state.run_tasks` `spawn_run_task` uses), the run must
+    be visible in that registry for the whole time the scheduler is
+    driving it — that's what makes `api/runs.py`'s `_is_live` correctly
+    409 a concurrent UI resume instead of racing a second driver onto
+    the same run."""
+    engine, store, registry, _, clock = _engine()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    calls = 0
+
+    async def work(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"finished": False}  # first pass: nap, don't block execute()
+        started.set()
+        await gate.wait()  # second pass (the scheduler's resume): hang here
+        return {"finished": True}
+
+    registry.register("work", work, idempotent=True)
+    doc = load_workflow_doc(_nap_doc())
+    run_id = await engine.start_run(doc, {})
+    await engine.execute(run_id)
+    clock.advance(301)
+
+    run_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def spawner(rid: str, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.ensure_future(coro)
+        run_tasks[rid] = task
+        task.add_done_callback(lambda _t: run_tasks.pop(rid, None))
+        return task
+
+    scheduler = WakeScheduler(store=store, engine=engine, run_task_spawner=spawner)
+    tick_task = asyncio.create_task(scheduler.tick())
+    await asyncio.wait_for(started.wait(), timeout=5)
+    # Mid-resume, before the tick has returned: the registry already
+    # carries this run's task.
+    assert run_id in run_tasks and not run_tasks[run_id].done()
+    gate.set()
+    resumed = await tick_task
+    assert resumed == 1
+    assert run_id not in run_tasks  # cleaned up once the resume finished

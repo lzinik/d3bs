@@ -65,6 +65,13 @@ class WorkflowEngineError(RuntimeError):
     """Engine-level failure (bad run id, terminal run, invalid stored doc)."""
 
 
+class RunBusyError(WorkflowEngineError):
+    """A second concurrent ``execute``/``resume`` of the same run was
+    rejected by this engine instance (H10): an in-memory per-engine set
+    of active run ids is the guard — sufficient for web mode, where the
+    SQLite backend is single-writer and one process owns the engine."""
+
+
 class Clock:
     """Injectable time source — tests swap in a fake."""
 
@@ -109,6 +116,10 @@ class _RunState:
     # last unrouted failed/escalated node: (node_id, status, error)
     unrouted_failure: tuple[str, str, str | None] | None = None
     stalled_node: str | None = None
+    # H7: set the instant an external CancelledError reaches _drive, so
+    # _schedule refuses any further work even from node tasks that are
+    # still unwinding when cancellation is being handled.
+    cancelled: bool = False
 
     def set_terminal(self, status: str, reason: str | None) -> None:
         """First terminal wins — later signals never overwrite it."""
@@ -194,6 +205,10 @@ class WorkflowEngine:
         self._clock = clock or Clock()
         self._router = ProviderRouter(self._providers, self._config)
         self._semaphore = asyncio.Semaphore(max_concurrency)
+        # H10: run ids currently inside execute()/resume() on THIS engine
+        # instance — guards against a second concurrent drive of the same
+        # run in one process (e.g. a UI resume racing the wake scheduler).
+        self._active_runs: set[str] = set()
 
     # ------------------------------------------------------------------
     #  Public API
@@ -204,48 +219,86 @@ class WorkflowEngine:
 
     async def execute(self, run_id: str) -> RunHandle:
         """Drive a fresh run until terminal or parked."""
-        rs = await self._load(run_id)
-        log_event(
-            _log, logging.INFO, "workflow.start",
-            run_id=run_id, workflow=rs.doc.workflow,
-        )
-        assert rs.doc.start is not None
-        self._schedule(rs, rs.doc.start)
-        return await self._drive(rs)
+        self._claim_active(run_id)
+        try:
+            rs = await self._load(run_id)
+            log_event(
+                _log, logging.INFO, "workflow.start",
+                run_id=run_id, workflow=rs.doc.workflow,
+            )
+            assert rs.doc.start is not None
+            self._schedule(rs, rs.doc.start)
+            return await self._drive(rs)
+        finally:
+            self._release_active(run_id)
 
     async def resume(self, run_id: str, *, force: bool = False) -> RunHandle:
         """Resume a running/parked run from its durable state."""
-        rs = await self._load(run_id)
-        rs.resumed = True
-        if rs.run.status not in ("running", "parked"):
-            raise WorkflowEngineError(
-                f"run {run_id} is terminal ({rs.run.status}); nothing to resume"
-            )
-        if self._clock.now() > rs.deadline:
-            return await self._finalize(
-                rs, "escalated", "limit_breached:max_duration"
-            )
-        await self._store.set_run_status(run_id, "running")
-        log_event(_log, logging.INFO, "run.resumed", run_id=run_id, force=force)
+        self._claim_active(run_id)
+        try:
+            rs = await self._load(run_id)
+            rs.resumed = True
+            if rs.run.status not in ("running", "parked"):
+                raise WorkflowEngineError(
+                    f"run {run_id} is terminal ({rs.run.status}); nothing to resume"
+                )
+            if self._clock.now() > rs.deadline:
+                return await self._finalize(
+                    rs, "escalated", "limit_breached:max_duration"
+                )
+            await self._store.set_run_status(run_id, "running")
+            log_event(_log, logging.INFO, "run.resumed", run_id=run_id, force=force)
 
-        frontier = await self._store.frontier(run_id)
-        scheduled_any = False
-        for row in frontier:
-            scheduled_any |= await self._resume_frontier_row(rs, row, force=force)
-        if not scheduled_any and rs.open_timers == 0 and rs.terminal is None:
-            counts = await self._store.counts(run_id)
-            if counts["node_executions"] == 0:
-                # Crash window zero: the driver died between creating the
-                # run and starting its first node (seen via the hosted
-                # reaper; `d3bs web` can hit it too). Begin from the top —
-                # nothing has happened, so this is exactly `execute`.
-                assert rs.doc.start is not None
-                self._schedule(rs, rs.doc.start)
-            else:
-                # Crash window: a node completed but its successors were
-                # never scheduled. Replay unfired edges with a seq guard.
-                await self._replay_unfired_edges(rs)
-        return await self._drive(rs)
+            frontier = await self._store.frontier(run_id)
+            scheduled_any = False
+            # Nodes _resume_frontier_row completed IN-LINE this call (a
+            # due timer, or an action adopted `done` from its journal) —
+            # their edges were already fired live, correctly, just now.
+            # Replay must not re-examine them: it reads `channels()`
+            # AFTER this loop, so a live-fired node is indistinguishable
+            # from one that crashed unfired in a PREVIOUS process unless
+            # excluded explicitly — reprocessing it would double the
+            # edge_fires count for its outgoing edges (the target itself
+            # stays safe via the `active` coalescing guard, but the
+            # max_fires counter would still inflate).
+            fired_live: set[str] = set()
+            for row in frontier:
+                scheduled_any |= await self._resume_frontier_row(
+                    rs, row, force=force, fired_live=fired_live
+                )
+            if not scheduled_any and rs.open_timers == 0 and rs.terminal is None:
+                counts = await self._store.counts(run_id)
+                if counts["node_executions"] == 0:
+                    # Crash window zero: the driver died between creating
+                    # the run and starting its first node (seen via the
+                    # hosted reaper; `d3bs web` can hit it too). Begin from
+                    # the top — nothing has happened, so this is exactly
+                    # `execute`.
+                    assert rs.doc.start is not None
+                    self._schedule(rs, rs.doc.start)
+            # H8: always replay, regardless of whether the frontier loop
+            # scheduled anything or timers are still open elsewhere in the
+            # graph — a completed node's successors may never have been
+            # scheduled (crash between complete_execution and
+            # begin_execution). The seq guard inside
+            # _replay_unfired_edges is what prevents duplicate fires into
+            # a target that already ran, including one still in this
+            # frontier; it is a no-op when nothing has executed yet.
+            if rs.terminal is None:
+                await self._replay_unfired_edges(rs, skip_nodes=fired_live)
+            return await self._drive(rs)
+        finally:
+            self._release_active(run_id)
+
+    def _claim_active(self, run_id: str) -> None:
+        if run_id in self._active_runs:
+            raise RunBusyError(
+                f"run {run_id} is already being driven by this process"
+            )
+        self._active_runs.add(run_id)
+
+    def _release_active(self, run_id: str) -> None:
+        self._active_runs.discard(run_id)
 
     # ------------------------------------------------------------------
     #  Loading
@@ -318,15 +371,34 @@ class WorkflowEngine:
                     rs, "failed", f"stalled: no edge fired from {rs.stalled_node}"
                 )
             return await self._finalize(rs, "failed", "stalled: nothing to run")
+        except asyncio.CancelledError:
+            # H7: this driver itself was cancelled (hosted lease loss,
+            # `d3bs web` shutdown) while awaiting node tasks. Refuse any
+            # further scheduling immediately, then reap every in-flight
+            # task before unwinding — otherwise a node that finishes
+            # after the "cancelled" driver was reaped would still fire
+            # its edges and spawn successors with no parent watching,
+            # silently continuing the whole graph (non-idempotent actions
+            # would then run twice: once under the dead driver's orphaned
+            # task, once under whatever re-claims the run).
+            rs.cancelled = True
+            await self._cancel_tasks(rs)
+            raise
         finally:
             await self._teardown_workspace(rs)
 
-    async def _finalize(self, rs: _RunState, status: str, reason: str | None) -> RunHandle:
+    async def _cancel_tasks(self, rs: _RunState) -> None:
+        """Cancel every in-flight node task and wait for them to unwind.
+        Shared by ``_finalize`` (normal terminal transitions) and
+        ``_drive``'s external-cancellation path (H7)."""
         for t in rs.tasks:
             t.cancel()
         if rs.tasks:
             await asyncio.gather(*rs.tasks, return_exceptions=True)
             rs.tasks.clear()
+
+    async def _finalize(self, rs: _RunState, status: str, reason: str | None) -> RunHandle:
+        await self._cancel_tasks(rs)
         await self._teardown_workspace(rs)
         await self._store.set_edge_fires(rs.run.run_id, rs.edge_fires)
         await self._store.set_run_status(rs.run.run_id, status, reason=reason)  # type: ignore[arg-type]
@@ -363,8 +435,18 @@ class WorkflowEngine:
 
     def _schedule(self, rs: _RunState, node_id: str, *, seq: int | None = None,
                   start_attempt: int = 1) -> bool:
-        """Queue a node for execution. Returns False if coalesced/terminal."""
-        if rs.terminal is not None:
+        """Queue a node for execution. Returns False if coalesced/terminal.
+
+        M11: the exec/LLM budget slot is reserved HERE, synchronously,
+        before the task is created — not later inside ``_run_node`` once
+        the task actually starts running. Fan-out schedules every sibling
+        back to back with no ``await`` in between (see ``_fire_edges``),
+        so a reservation that landed in ``_run_node`` let every sibling
+        read the same stale counter and all pass the check; committing it
+        here makes each subsequent sibling in the same synchronous pass
+        see the prior ones' reservations.
+        """
+        if rs.terminal is not None or rs.cancelled:
             return False
         if node_id in rs.active:
             log_event(
@@ -373,7 +455,8 @@ class WorkflowEngine:
             )
             return False
         node = rs.doc.node(node_id)
-        breach = self._limit_breach(rs, node, new_execution=seq is None)
+        new_execution = seq is None
+        breach = self._limit_breach(rs, node, new_execution=new_execution)
         if breach is not None:
             log_event(
                 _log, logging.WARNING, "run.limit_breached",
@@ -381,6 +464,13 @@ class WorkflowEngine:
             )
             rs.set_terminal("escalated", f"limit_breached:{breach}")
             return False
+        if new_execution:
+            # A resumed frontier row reuses its seq and is already
+            # counted in the store-derived counters loaded at `_load`
+            # time — only a genuinely new execution reserves a fresh slot.
+            rs.exec_count += 1
+            if node.type == "agent" and node.agent:
+                rs.llm_calls += 1
         rs.active.add(node_id)
         task = asyncio.create_task(
             self._run_node(rs, node, seq=seq, start_attempt=start_attempt),
@@ -415,7 +505,8 @@ class WorkflowEngine:
         try:
             async with self._semaphore:
                 if seq is None:
-                    rs.exec_count += 1
+                    # M11: the exec/LLM slot was already reserved in
+                    # _schedule, atomically, before this task existed.
                     wake_at = (
                         self._clock.now() + timedelta(seconds=parse_duration(node.duration))
                         if node.type == "timer" and node.duration
@@ -439,12 +530,20 @@ class WorkflowEngine:
                 status, outputs, error, usage = await self._execute_with_retry(
                     rs, node, seq=seq, start_attempt=start_attempt
                 )
+                # M10: fire edges (in-memory only — updates rs.channels
+                # and rs.edge_fires, schedules successor tasks) BEFORE the
+                # durable write, so the resulting edge_fires map can be
+                # persisted in the SAME store call as the completion —
+                # one durable checkpoint per node instead of leaving
+                # max_fires counters to reset to zero on a crash between
+                # this write and the next park/finalize.
+                await self._complete_node(rs, node, seq, status, outputs, error)
                 await self._store.complete_execution(
                     run_id, seq,
                     status=status,  # type: ignore[arg-type]
                     outputs=outputs, error=error, token_usage=usage,
+                    edge_fires=dict(rs.edge_fires),
                 )
-                await self._complete_node(rs, node, seq, status, outputs, error)
         except asyncio.CancelledError:
             raise
         finally:
@@ -456,16 +555,20 @@ class WorkflowEngine:
         attempt = start_attempt
         while True:
             if attempt > start_attempt:
+                # M11: the first attempt's slot was already reserved by
+                # _schedule; only genuine retries consume an additional
+                # one here — llm cap counts attempts, so a retrying node
+                # still pays per invocation, just not twice for attempt 1.
                 await self._store.update_execution_attempt(rs.run.run_id, seq, attempt)
-            if node.type == "agent" and node.agent:
-                rs.llm_calls += 1
-                if rs.llm_calls > rs.doc.limits.max_llm_calls:
-                    rs.set_terminal("escalated", "limit_breached:max_llm_calls")
-                    log_event(
-                        _log, logging.WARNING, "run.limit_breached",
-                        run_id=rs.run.run_id, node=node.id, limit="max_llm_calls",
-                    )
-                    return "failed", {}, "llm call budget exhausted", None
+                if node.type == "agent" and node.agent:
+                    rs.llm_calls += 1
+                    if rs.llm_calls > rs.doc.limits.max_llm_calls:
+                        rs.set_terminal("escalated", "limit_breached:max_llm_calls")
+                        log_event(
+                            _log, logging.WARNING, "run.limit_breached",
+                            run_id=rs.run.run_id, node=node.id, limit="max_llm_calls",
+                        )
+                        return "failed", {}, "llm call budget exhausted", None
 
             status, outputs, error, usage = await self._execute_once(rs, node, seq)
 
@@ -560,6 +663,19 @@ class WorkflowEngine:
             run_id=rs.run.run_id, idem_key=idem_key, exec_seq=seq, action=node.action
         )
         try:
+            # H7: a CancelledError from _cancel_tasks (drive cancelled,
+            # or this node lost a coalesced race) is a BaseException, so
+            # none of the `except` clauses below catch it — it propagates
+            # through _run_node's `except asyncio.CancelledError: raise`
+            # untouched, and the journal row this action began is
+            # deliberately LEFT `pending`, matching a mid-action crash
+            # (kill9). Resume's existing idempotency check on `pending`
+            # rows already does the right thing: re-run if the action is
+            # idempotent, escalate for manual review otherwise. Marking
+            # it `failed` here instead would bypass that non-idempotent
+            # escalation and let a cancelled side effect silently re-run.
+            # Real idempotency *classes* (safe-to-retry vs
+            # safe-after-unknown-state vs never) are PR 2.4's job.
             result = await self._registry.execute(node.action, ctx, args)
         except ActionEscalation as e:
             await self._store.journal_complete(
@@ -644,9 +760,15 @@ class WorkflowEngine:
     # ------------------------------------------------------------------
 
     async def _resume_frontier_row(
-        self, rs: _RunState, row: ExecRow, *, force: bool
+        self, rs: _RunState, row: ExecRow, *, force: bool, fired_live: set[str]
     ) -> bool:
-        """Handle one in-flight row. Returns True if work was scheduled."""
+        """Handle one in-flight row. Returns True if work was scheduled.
+
+        ``fired_live`` collects the node ids this call completes AND
+        fires in-line (timer-due, action-adopted-done) — the caller
+        excludes them from ``_replay_unfired_edges`` (H8), which would
+        otherwise double-count their outgoing edges' ``edge_fires``.
+        """
         node = rs.doc.node(row.node_id)
         if row.node_kind == "timer":
             due = row.wake_at is not None and (
@@ -655,13 +777,12 @@ class WorkflowEngine:
             if not due:
                 rs.open_timers += 1
                 return False
+            fired_at = {"fired_at": self._clock.now().isoformat()}
+            await self._complete_node(rs, node, row.seq, "ok", fired_at, None)
+            fired_live.add(row.node_id)
             await self._store.complete_execution(
-                rs.run.run_id, row.seq, status="ok",
-                outputs={"fired_at": self._clock.now().isoformat()},
-            )
-            await self._complete_node(
-                rs, node, row.seq, "ok",
-                {"fired_at": self._clock.now().isoformat()}, None,
+                rs.run.run_id, row.seq, status="ok", outputs=fired_at,
+                edge_fires=dict(rs.edge_fires),
             )
             return True
         if row.node_kind == "action":
@@ -671,10 +792,12 @@ class WorkflowEngine:
             if journal is not None and journal.status == "done":
                 # The action completed before the crash: adopt its result.
                 result = journal.result or {}
-                await self._store.complete_execution(
-                    rs.run.run_id, row.seq, status="ok", outputs=result
-                )
                 await self._complete_node(rs, node, row.seq, "ok", result, None)
+                fired_live.add(row.node_id)
+                await self._store.complete_execution(
+                    rs.run.run_id, row.seq, status="ok", outputs=result,
+                    edge_fires=dict(rs.edge_fires),
+                )
                 return True
             if journal is not None and journal.status == "pending":
                 registered = (
@@ -693,7 +816,9 @@ class WorkflowEngine:
             # idempotent pending: safe to re-execute, reusing the seq.
         return self._schedule(rs, row.node_id, seq=row.seq, start_attempt=row.attempt)
 
-    async def _replay_unfired_edges(self, rs: _RunState) -> None:
+    async def _replay_unfired_edges(
+        self, rs: _RunState, *, skip_nodes: set[str] | None = None
+    ) -> None:
         """Crash window: a node completed but its successors were never
         scheduled (crash between complete_execution and begin_execution).
 
@@ -702,7 +827,14 @@ class WorkflowEngine:
         source row — that fire clearly happened. A `first`-mode node whose
         firing demonstrably happened (any non-sentinel target ran after
         it) is skipped wholesale, since only one of its edges may fire.
+
+        ``skip_nodes`` excludes nodes this SAME ``resume()`` call already
+        fired in-line (see ``_resume_frontier_row``'s ``fired_live``) —
+        reprocessing them here would double their outgoing edges'
+        ``edge_fires`` count even though the coalescing guard keeps the
+        actual re-execution from happening twice.
         """
+        skip = skip_nodes or set()
         stored = await self._store.channels(rs.run.run_id)
         all_rows = await self._store.list_executions(rs.run.run_id)
         latest_seq_per_node: dict[str, int] = {}
@@ -711,6 +843,8 @@ class WorkflowEngine:
                 latest_seq_per_node.get(row.node_id, 0), row.seq
             )
         for node_id, row in stored.items():
+            if node_id in skip:
+                continue
             node = rs.doc.node(node_id)
             ran_after = {
                 edge.to

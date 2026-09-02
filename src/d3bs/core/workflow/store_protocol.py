@@ -185,7 +185,13 @@ class WorkflowStore(Protocol):
         outputs: dict[str, Any] | None = None,
         error: str | None = None,
         token_usage: dict[str, Any] | None = None,
-    ) -> None: ...
+        edge_fires: dict[str, int] | None = None,
+    ) -> None:
+        """``edge_fires``, when given, is persisted to the run row in the
+        SAME call (M10) — the max_fires cycle cap otherwise only synced
+        at park/finalize, so a crash mid-drive silently reset it. ``None``
+        (the default) skips that write entirely."""
+        ...
     async def list_executions(
         self, run_id: str, *, limit: int | None = None
     ) -> list[ExecRow]: ...

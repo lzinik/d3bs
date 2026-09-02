@@ -45,6 +45,10 @@ def fake_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ActionRegis
 
     registry.register("test.ping", ping, idempotent=True)
     monkeypatch.setattr(cli_mod, "_build_workflow_runtime", _fake_runtime_builder(tmp_path, registry))
+    # `workflow watch` now takes the same web.lock `d3bs web` holds
+    # (H10c), keyed off default_db_path() regardless of --db — isolate
+    # it to tmp_path so CLI tests never touch the real state dir.
+    monkeypatch.setenv("D3BS_STATE_DIR", str(tmp_path / "state"))
     return registry
 
 
@@ -171,6 +175,28 @@ def test_resume_unknown_run_exits_1(tmp_path: Path, fake_runtime: ActionRegistry
 def test_watch_bad_interval_exits_2(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
     result = runner.invoke(app, ["workflow", "watch", "--interval", "soon", "--db", str(tmp_path / "wf.db")])
     assert result.exit_code == 2
+
+
+def test_watch_refuses_when_web_lock_held(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    """H10c: `workflow watch` must take the same web.lock `d3bs web`
+    holds — previously it ran unguarded, so a UI-driven `d3bs web`
+    process and a foreground `workflow watch` could both resume the
+    same parked run."""
+    import fcntl
+
+    from d3bs.core.workflow.store import default_db_path
+
+    lock_path = default_db_path().parent / "web.lock"
+    held = lock_path.open("w")
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        result = runner.invoke(
+            app, ["workflow", "watch", "--once", "--db", str(tmp_path / "wf.db")]
+        )
+        assert result.exit_code == 2
+        assert "d3bs web" in result.output
+    finally:
+        held.close()
 
 
 # ---------------------------------------------------------------------------

@@ -41,6 +41,30 @@ class StoreContractMixin:
         assert run.status_reason == "limit_breached:max_duration"
         assert run.edge_fires == {"validate->implement[12]": 2}
 
+    async def test_complete_execution_edge_fires_kwarg(self, store: WorkflowStore) -> None:
+        """M10: complete_execution's optional `edge_fires` kwarg persists
+        the run's cycle-cap counter in the SAME call as the exec row —
+        omitting it (the default `None`) must leave edge_fires untouched."""
+        await _mk_run(store)
+        await store.set_edge_fires("r1", {"a->b[0]": 1})
+        s1 = await store.begin_execution(run_id="r1", node_id="a", node_kind="action")
+        # no edge_fires kwarg: existing map is left alone
+        await store.complete_execution("r1", s1, status="ok", outputs={})
+        run = await store.get_run("r1")
+        assert run is not None and run.edge_fires == {"a->b[0]": 1}
+
+        s2 = await store.begin_execution(run_id="r1", node_id="b", node_kind="action")
+        await store.complete_execution(
+            "r1", s2, status="ok", outputs={},
+            edge_fires={"a->b[0]": 1, "b->a[0]": 1},
+        )
+        run = await store.get_run("r1")
+        assert run is not None
+        assert run.edge_fires == {"a->b[0]": 1, "b->a[0]": 1}
+        # the exec row itself still got written in the same call
+        row = (await store.channels("r1"))["b"]
+        assert row.status == "ok"
+
     async def test_seq_monotonic_per_run(self, store: WorkflowStore) -> None:
         # The CONTRACT is monotonically-increasing per run — gaps are
         # fine, reuse is not. (SQLite restarts each run at 1; Postgres

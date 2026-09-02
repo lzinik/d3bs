@@ -342,6 +342,18 @@ class WorkflowDoc(BaseModel):
                 raise ValueError(
                     f"edge[{i}] to {edge.to!r}: not a node id or terminal sentinel"
                 )
+            if edge.to == edge.from_:
+                # M17: a self-loop can never fire — `_run_node`'s finally
+                # discards the node from `active` only after its edges
+                # have already been evaluated, so the node is still
+                # "active" at that point and the fire coalesces (dropped
+                # silently, `node.skip reason=coalesced`). Reject at load
+                # instead of shipping a dead edge.
+                raise ValueError(
+                    f"edge[{i}] ({edge.from_}->{edge.to}): self-loop edges are "
+                    "never fireable (the source node is still active when its "
+                    "own edges are evaluated, so the fire always coalesces)"
+                )
             if edge.to in TERMINAL_SENTINELS:
                 has_terminal_edge = True
             if edge.if_ is not None:

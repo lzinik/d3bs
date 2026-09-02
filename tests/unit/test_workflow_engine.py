@@ -12,7 +12,12 @@ import pytest
 
 from d3bs.core.pipeline import StageResult
 from d3bs.core.workflow.actions import ActionContext, ActionError, ActionRegistry
-from d3bs.core.workflow.engine import Clock, WorkflowEngine, WorkflowEngineError
+from d3bs.core.workflow.engine import (
+    Clock,
+    RunBusyError,
+    WorkflowEngine,
+    WorkflowEngineError,
+)
 from d3bs.core.workflow.schema import load_workflow_doc
 from d3bs.core.workflow.store import WorkflowStore
 
@@ -682,3 +687,376 @@ async def test_node_model_overrides_agent_spec() -> None:
     }
     await _run(engine, doc)
     assert [s.model for s in captured] == ["special-model", "agent_default"]
+
+
+# ---------------------------------------------------------------------------
+#  H7: cancelling the drive must stop in-flight node tasks too
+# ---------------------------------------------------------------------------
+
+
+async def test_cancel_drive_stops_the_graph_not_just_the_driver() -> None:
+    """An external CancelledError on the drive (hosted lease loss, `d3bs
+    web` shutdown) must stop every in-flight node task, not just unwind
+    the awaiting driver — otherwise a node that finishes after the
+    "cancelled" driver was reaped keeps firing edges and spawning
+    successors with no parent watching, silently continuing the graph."""
+    engine, store, registry, _, _ = _engine()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        started.set()
+        await gate.wait()
+        return {}
+
+    registry.register("slow", slow, idempotent=True)
+    next_calls = _register_recorder(registry, "next.act")
+    doc = load_workflow_doc(
+        {
+            "workflow": "cancel",
+            "nodes": [
+                {"id": "slow", "type": "action", "action": "slow"},
+                {"id": "next", "type": "action", "action": "next.act"},
+            ],
+            "edges": [{"from": "slow", "to": "next"}, {"from": "next", "to": "done"}],
+            "limits": _limits(),
+        }
+    )
+    run_id = await engine.start_run(doc, {})
+    drive_task = asyncio.create_task(engine.execute(run_id))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    drive_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await drive_task
+    # Release the slow action AFTER the driver was cancelled. If H7 were
+    # unfixed, "slow"'s task would keep running independently and its
+    # completion would fire the edge to "next" with no parent driver.
+    gate.set()
+    await asyncio.sleep(0.05)
+    assert next_calls == []
+    run = await store.get_run(run_id)
+    assert run is not None and run.status == "running"  # never finalized
+
+
+# ---------------------------------------------------------------------------
+#  H8: crash-resume must always replay unfired edges
+# ---------------------------------------------------------------------------
+
+
+async def test_resume_replays_edges_when_sibling_in_flight() -> None:
+    """H8: A -> {B, C}; B completed but its edge to D never fired
+    (crash between complete_execution and scheduling D); C is still
+    `started` (in the frontier). The old code skipped
+    _replay_unfired_edges whenever the frontier loop scheduled
+    anything — here it reschedules C, so D was silently dropped and the
+    run ended `done` without ever running D."""
+    engine, store, registry, _, _ = _engine()
+    _register_recorder(registry, "act.c")
+    d_calls = _register_recorder(registry, "act.d")
+    e_calls = _register_recorder(registry, "act.e")
+    doc = load_workflow_doc(
+        {
+            "workflow": "h8-sibling",
+            "nodes": [
+                {"id": "a", "type": "action", "action": "act.a"},
+                {"id": "b", "type": "action", "action": "act.b"},
+                {"id": "c", "type": "action", "action": "act.c"},
+                {"id": "d", "type": "action", "action": "act.d"},
+                {"id": "e", "type": "action", "action": "act.e"},
+            ],
+            "edges": [
+                {"from": "a", "to": "b"},
+                {"from": "a", "to": "c"},
+                {"from": "b", "to": "d"},
+                {"from": "c", "to": "e"},
+                {"from": "d", "to": "done"},
+                {"from": "e", "to": "done"},
+            ],
+            "limits": _limits(),
+        }
+    )
+    run_id = await engine.start_run(doc, {})
+    # Craft the crash snapshot directly: A and B completed (B's edge to D
+    # never fired — the crash window this finding is about), C left
+    # `started` in the frontier.
+    seq_a = await store.begin_execution(run_id=run_id, node_id="a", node_kind="action")
+    await store.complete_execution(run_id, seq_a, status="ok", outputs={})
+    seq_b = await store.begin_execution(run_id=run_id, node_id="b", node_kind="action")
+    await store.complete_execution(run_id, seq_b, status="ok", outputs={})
+    await store.begin_execution(run_id=run_id, node_id="c", node_kind="action")
+
+    handle = await engine.resume(run_id)
+    assert handle.status == "done"
+    assert d_calls == [{}]
+    assert e_calls == [{}]
+
+
+async def test_resume_replays_edges_with_open_timer_elsewhere() -> None:
+    """H8 (open-timer variant): same shape, but instead of C being a
+    crashed in-flight action it is a timer not yet due. The old guard
+    (`not scheduled_any and rs.open_timers == 0`) skipped replay
+    entirely whenever ANY open timer existed anywhere in the graph, so
+    D was dropped forever even though nothing about D's own branch was
+    parked."""
+    engine, store, registry, _, clock = _engine()
+    d_calls = _register_recorder(registry, "act.d")
+    doc = load_workflow_doc(
+        {
+            "workflow": "h8-timer",
+            "nodes": [
+                {"id": "a", "type": "action", "action": "act.a"},
+                {"id": "b", "type": "action", "action": "act.b"},
+                {"id": "t", "type": "timer", "duration": "1h"},
+                {"id": "d", "type": "action", "action": "act.d"},
+            ],
+            "edges": [
+                {"from": "a", "to": "b"},
+                {"from": "a", "to": "t"},
+                {"from": "b", "to": "d"},
+                {"from": "d", "to": "done"},
+                {"from": "t", "to": "done"},
+            ],
+            "limits": _limits(),
+        }
+    )
+    run_id = await engine.start_run(doc, {})
+    seq_a = await store.begin_execution(run_id=run_id, node_id="a", node_kind="action")
+    await store.complete_execution(run_id, seq_a, status="ok", outputs={})
+    seq_b = await store.begin_execution(run_id=run_id, node_id="b", node_kind="action")
+    await store.complete_execution(run_id, seq_b, status="ok", outputs={})
+    # 't' still open, far from due — resume() must not treat that as a
+    # reason to skip replaying b's unfired edge to d.
+    await store.begin_execution(
+        run_id=run_id, node_id="t", node_kind="timer",
+        wake_at=clock.now() + timedelta(hours=1),
+    )
+
+    handle = await engine.resume(run_id)
+    # d->done reaches a terminal sentinel once replay lets d run, which
+    # takes priority over the still-open (undue) timer — the real proof
+    # here is that d ran at all: under the old guard, the open timer
+    # alone was enough to skip _replay_unfired_edges entirely and d
+    # would never have been scheduled.
+    assert d_calls == [{}]
+    assert handle.status == "done"
+
+
+# ---------------------------------------------------------------------------
+#  M10: edge_fires (max_fires cycle cap) must be durable per-completion
+# ---------------------------------------------------------------------------
+
+
+async def test_edge_fires_survive_a_crash_before_any_park_or_finalize() -> None:
+    """Before this fix, edge_fires synced to the store only at
+    park/finalize — a crash mid-drive (neither reached) lost every fire
+    recorded since the last one, resetting a feedback edge's max_fires
+    cap to zero on resume. Now every node completion persists the map."""
+    store = WorkflowStore(":memory:")
+    registry = ActionRegistry()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def a(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    async def b(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        started.set()
+        await gate.wait()
+        return {}
+
+    registry.register("loop.a", a, idempotent=True)
+    registry.register("loop.b", b, idempotent=True)
+    doc = load_workflow_doc(
+        {
+            "workflow": "fires-crash",
+            "nodes": [
+                {"id": "a", "type": "action", "action": "loop.a"},
+                {"id": "b", "type": "action", "action": "loop.b"},
+            ],
+            "edges": [
+                {"from": "a", "to": "b", "max_fires": 1},
+                {"from": "b", "to": "a", "max_fires": 1},
+                {"from": "a", "to": "done", "if": "false"},
+            ],
+            "limits": _limits(max_node_executions=10),
+        }
+    )
+    engine1, *_ = _engine(store=store, registry=registry)
+    run_id = await engine1.start_run(doc, {})
+    drive_task = asyncio.create_task(engine1.execute(run_id))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    # 'a' has completed and fired a->b (persisted mid-drive by the fix —
+    # 'b' is still hanging, no park/finalize has happened). Simulate a
+    # crash: cancel the driver, as H7's fix would leave it.
+    drive_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await drive_task
+    gate.set()  # let the (now-cancelled) hung action's closure go, harmless
+
+    run = await store.get_run(run_id)
+    assert run is not None
+    assert run.edge_fires.get("a->b[0]") == 1  # NOT lost by the crash
+
+    # Fresh engine ("new process"), same store: resume must not reset
+    # a->b's cap back to zero.
+    engine2, *_ = _engine(store=store, registry=registry)
+    handle = await engine2.resume(run_id)
+    # b re-runs (idempotent, journal was `pending`), fires b->a (fresh);
+    # a re-runs, but a->b is already spent (1/1, persisted) and a->done
+    # is always false — nothing fires from a, so the run stalls. That
+    # stall IS the proof: if the cap had reset to zero, a->b would have
+    # fired again instead.
+    assert handle.status == "failed"
+    assert handle.reason is not None and "stalled" in handle.reason
+    run = await store.get_run(run_id)
+    assert run is not None
+    assert run.edge_fires.get("a->b[0]") == 1
+
+
+# ---------------------------------------------------------------------------
+#  M11: fan-out must not overshoot max_node_executions / max_llm_calls
+# ---------------------------------------------------------------------------
+
+
+async def test_schedule_reserves_exec_slot_atomically_across_fan_out() -> None:
+    """The old code checked exec_count in _schedule but only incremented
+    it later inside _run_node (once the task actually started running).
+    Fan-out schedules every sibling back to back with no `await` in
+    between, so N siblings all read the same stale counter and all
+    passed. Reproduced directly here: cap 2, three back-to-back
+    _schedule() calls — the third must see the first two's reservations."""
+    engine, store, registry, _, _ = _engine()
+    _register_recorder(registry, "noop")
+    doc = load_workflow_doc(
+        {
+            "workflow": "raw-schedule",
+            "nodes": [
+                {"id": "a", "type": "action", "action": "noop"},
+                {"id": "b", "type": "action", "action": "noop"},
+                {"id": "c", "type": "action", "action": "noop"},
+            ],
+            "edges": [
+                {"from": "a", "to": "b"},
+                {"from": "a", "to": "c"},
+                {"from": "b", "to": "done"},
+                {"from": "c", "to": "done"},
+            ],
+            "limits": _limits(max_node_executions=2),
+        }
+    )
+    run_id = await engine.start_run(doc, {})
+    rs = await engine._load(run_id)  # noqa: SLF001
+    assert engine._schedule(rs, "a") is True  # noqa: SLF001
+    assert rs.exec_count == 1
+    assert engine._schedule(rs, "b") is True  # noqa: SLF001
+    assert rs.exec_count == 2
+    assert engine._schedule(rs, "c") is False  # noqa: SLF001 — cap already spent
+    assert rs.exec_count == 2
+    assert rs.terminal == ("escalated", "limit_breached:max_node_executions")
+    for t in rs.tasks:
+        t.cancel()
+    await asyncio.gather(*rs.tasks, return_exceptions=True)
+
+
+async def test_schedule_reserves_llm_slot_atomically_across_fan_out() -> None:
+    engine, store, registry, runner, _ = _engine()
+    doc = load_workflow_doc(
+        {
+            "workflow": "raw-schedule-llm",
+            "nodes": [
+                {"id": "a", "type": "agent", "agent": "x"},
+                {"id": "b", "type": "agent", "agent": "y"},
+                {"id": "c", "type": "agent", "agent": "z"},
+            ],
+            "edges": [
+                {"from": "a", "to": "b"},
+                {"from": "a", "to": "c"},
+                {"from": "b", "to": "done"},
+                {"from": "c", "to": "done"},
+            ],
+            "limits": _limits(max_llm_calls=2),
+        }
+    )
+    run_id = await engine.start_run(doc, {})
+    rs = await engine._load(run_id)  # noqa: SLF001
+    assert engine._schedule(rs, "a") is True  # noqa: SLF001
+    assert rs.llm_calls == 1
+    assert engine._schedule(rs, "b") is True  # noqa: SLF001
+    assert rs.llm_calls == 2
+    assert engine._schedule(rs, "c") is False  # noqa: SLF001
+    assert rs.llm_calls == 2
+    assert rs.terminal == ("escalated", "limit_breached:max_llm_calls")
+    for t in rs.tasks:
+        t.cancel()
+    await asyncio.gather(*rs.tasks, return_exceptions=True)
+
+
+async def test_fan_out_overshoot_end_to_end_max_node_executions() -> None:
+    """Behavioral (timing-independent) companion to the white-box test
+    above: with the fix the run must escalate on the breach; under the
+    old code it silently ran all four nodes to `done`."""
+    engine, store, registry, _, _ = _engine()
+    _register_recorder(registry, "split")
+    _register_recorder(registry, "b.act")
+    _register_recorder(registry, "c.act")
+    _register_recorder(registry, "d.act")
+    doc = {
+        "workflow": "overshoot-e2e",
+        "nodes": [
+            {"id": "split", "type": "action", "action": "split"},
+            {"id": "b", "type": "action", "action": "b.act"},
+            {"id": "c", "type": "action", "action": "c.act"},
+            {"id": "d", "type": "action", "action": "d.act"},
+        ],
+        "edges": [
+            {"from": "split", "to": "b"},
+            {"from": "split", "to": "c"},
+            {"from": "split", "to": "d"},
+            {"from": "b", "to": "done"},
+            {"from": "c", "to": "done"},
+            {"from": "d", "to": "done"},
+        ],
+        "limits": _limits(max_node_executions=2),
+    }
+    run_id, handle = await _run(engine, doc)
+    assert handle.status == "escalated"
+    assert handle.reason == "limit_breached:max_node_executions"
+    assert (await store.counts(run_id))["node_executions"] <= 2
+
+
+# ---------------------------------------------------------------------------
+#  H10(b): a second concurrent drive of the same run, one process
+# ---------------------------------------------------------------------------
+
+
+async def test_concurrent_resume_same_process_rejected() -> None:
+    """A second concurrent execute()/resume() of the SAME run on the
+    SAME engine instance must be rejected — otherwise a UI resume racing
+    the wake scheduler (or two racing UI clicks) drives one run with two
+    drivers in one process (H10)."""
+    engine, store, registry, _, _ = _engine()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        started.set()
+        await gate.wait()
+        return {}
+
+    registry.register("slow", slow, idempotent=True)
+    doc = load_workflow_doc(
+        {
+            "workflow": "busy",
+            "nodes": [{"id": "a", "type": "action", "action": "slow"}],
+            "edges": [{"from": "a", "to": "done"}],
+            "limits": _limits(),
+        }
+    )
+    run_id = await engine.start_run(doc, {})
+    drive_task = asyncio.create_task(engine.execute(run_id))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    with pytest.raises(RunBusyError):
+        await engine.resume(run_id)
+    gate.set()
+    handle = await drive_task
+    assert handle.status == "done"

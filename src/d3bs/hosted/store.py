@@ -484,19 +484,43 @@ class PostgresWorkflowStore:
         outputs: dict[str, Any] | None = None,
         error: str | None = None,
         token_usage: dict[str, Any] | None = None,
+        edge_fires: dict[str, int] | None = None,
     ) -> None:
         pool = await self._pool()
+        now = _now()
+        if edge_fires is None:
+            await pool.execute(
+                "UPDATE node_executions SET status = $3, outputs_json = $4,"
+                " error = $5, token_usage_json = $6, finished_at = $7, wake_at = NULL"
+                " WHERE run_id = $1 AND seq = $2",
+                run_id,
+                seq,
+                status,
+                json.dumps(outputs) if outputs is not None else None,
+                error,
+                json.dumps(token_usage) if token_usage is not None else None,
+                now,
+            )
+            return
+        # M10: one round trip for both the exec row and the run's
+        # edge_fires cycle-cap counter, via a data-modifying CTE, instead
+        # of a second network hop to set_edge_fires.
         await pool.execute(
-            "UPDATE node_executions SET status = $3, outputs_json = $4,"
+            "WITH exec_upd AS ("
+            " UPDATE node_executions SET status = $3, outputs_json = $4,"
             " error = $5, token_usage_json = $6, finished_at = $7, wake_at = NULL"
-            " WHERE run_id = $1 AND seq = $2",
+            " WHERE run_id = $1 AND seq = $2 RETURNING run_id"
+            " )"
+            " UPDATE workflow_runs SET edge_fires_json = $8, updated_at = $7"
+            " WHERE run_id = $1",
             run_id,
             seq,
             status,
             json.dumps(outputs) if outputs is not None else None,
             error,
             json.dumps(token_usage) if token_usage is not None else None,
-            _now(),
+            now,
+            json.dumps(edge_fires),
         )
 
     async def list_executions(

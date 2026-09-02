@@ -1949,6 +1949,35 @@ def _build_workflow_runtime(config_path: Path | None, db: Path | None, overrides
     return build_runtime(config, db_path=db, overrides_dir=overrides_dir)
 
 
+def _acquire_web_lock_or_exit(*, holder: str):
+    """Take the same non-blocking flock `d3bs web` holds on the workflow
+    DB directory (see ``web()`` above, ``cli.py:~1386``), refusing with a
+    clear pointer when `d3bs web` already owns it (H10): `d3bs web` runs
+    its own in-process wake scheduler, so a second writer driving resumes
+    against the same SQLite file races it. Returns the open lock file —
+    caller closes it (or lets process exit do so) to release.
+    """
+    import fcntl
+
+    from .core.workflow.store import default_db_path
+
+    lock_path = default_db_path().parent / "web.lock"
+    lock_file = lock_path.open("w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock_file.close()
+        typer.secho(
+            f"`d3bs web` holds {lock_path} — refusing to start {holder} "
+            "alongside it (two writers would race the workflow DB; `d3bs web` "
+            "already runs its own wake scheduler).",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2) from None
+    return lock_file
+
+
 @workflow_app.command("list")
 def workflow_list() -> None:
     """List built-in workflow documents."""
@@ -2120,10 +2149,16 @@ def workflow_watch(
         except ValueError as e:
             typer.secho(str(e), fg=typer.colors.RED, err=True)
             return 2
+        # H10: refuse to run alongside `d3bs web`, which drives its own
+        # wake scheduler in-process — two writers resuming the same
+        # SQLite-backed runs race each other (this command previously
+        # took no lock at all).
+        lock_file = _acquire_web_lock_or_exit(holder="`d3bs workflow watch`")
         try:
             runtime = _build_workflow_runtime(config_path, db, overrides_dir)
         except ConfigError as e:
             typer.secho(f"config error: {e}", fg=typer.colors.RED, err=True)
+            lock_file.close()
             return 2
         scheduler = WakeScheduler(
             store=runtime.store, engine=runtime.engine, interval_seconds=seconds
@@ -2140,6 +2175,7 @@ def workflow_watch(
             return 0
         finally:
             await runtime.aclose()
+            lock_file.close()
 
     sys.exit(asyncio.run(run()))
 

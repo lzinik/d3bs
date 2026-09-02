@@ -573,9 +573,12 @@ class SqliteWorkflowStore:
         outputs: dict[str, Any] | None = None,
         error: str | None = None,
         token_usage: dict[str, Any] | None = None,
+        edge_fires: dict[str, int] | None = None,
     ) -> None:
         def _do() -> None:
-            self._ensure_conn().execute(
+            conn = self._ensure_conn()
+            now = _now()
+            conn.execute(
                 "UPDATE node_executions SET status = ?, outputs_json = ?,"
                 " error = ?, token_usage_json = ?, finished_at = ?, wake_at = NULL"
                 " WHERE run_id = ? AND seq = ?",
@@ -584,11 +587,19 @@ class SqliteWorkflowStore:
                     json.dumps(outputs) if outputs is not None else None,
                     error,
                     json.dumps(token_usage) if token_usage is not None else None,
-                    _now(),
+                    now,
                     run_id,
                     seq,
                 ),
             )
+            if edge_fires is not None:
+                # M10: same lock/thread dispatch as the row update above —
+                # one durable checkpoint, not a second round trip.
+                conn.execute(
+                    "UPDATE workflow_runs SET edge_fires_json = ?, updated_at = ?"
+                    " WHERE run_id = ?",
+                    (json.dumps(edge_fires), now, run_id),
+                )
 
         await self._run_locked(_do)
 
