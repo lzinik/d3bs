@@ -169,7 +169,11 @@ Three config tiers, evaluated in this order:
 | `D3BS_LOG_LEVEL` / `D3BS_LOG_FORMAT` | `INFO` / `text` | Logging; `json` recommended for servers. |
 | `D3BS_SANDBOX_IMAGE` | `python:3.12-slim` | Docker image for workspace-using workflows. |
 | `D3BS_SANDBOX_IMAGE_DIGEST` | — | Pin sandbox image to a `sha256:…` digest (supply-chain). |
-| `D3BS_SANDBOX_NETWORK` | `bridge` | `none` to block container network access (hardened). |
+| `D3BS_SANDBOX_NETWORK` | `none` | No container network by default; `bridge` opts into full outbound. Does NOT by itself fix `python:*-slim`'s missing `git` — see "Sandbox image" below. |
+| `D3BS_SANDBOX_READONLY_ROOTFS` | `false` | `1`/`true` for `--read-only` rootfs. Opt-in: breaks images that `pip install`/`npm install`/apt-install at runtime. |
+| `D3BS_SANDBOX_RUN_AS_HOST_USER` | `linux`: on, `macOS`: off | `--user <host uid:gid>` so sandbox-written files are host-owned, not root-owned. Off by default on macOS pending Docker Desktop bind-mount verification. |
+| `D3BS_SANDBOX_MAX_OUTPUT_BYTES` | `1048576` | Per-stream (stdout/stderr) cap on captured `exec()` output; excess is streamed and discarded, not buffered. |
+| `D3BS_SANDBOX_ORPHAN_MAX_AGE` | `6` | Hours a labelled sandbox container must age before the orphan-GC sweep removes it (containers younger than this are never touched). |
 | `D3BS_CACHE_ROOT` | `~/.cache/d3bs` | Override cache directory. |
 
 Stored workflow documents support `${VAR}` env expansion, and — in hosted
@@ -236,8 +240,24 @@ docker build -f Dockerfile.sandbox -t d3bs-sandbox:latest .
 # or let `d3bs init` build + smoke-test it for you
 ```
 
-In production, pin the image digest and consider `D3BS_SANDBOX_NETWORK=none`
-(see the Configuration table above).
+The sandbox network defaults to `none`, so a base image that lacks `git`
+(the stock `D3BS_SANDBOX_IMAGE=python:3.12-slim` default) cannot
+apt-install it at startup — `start()` fails fast rather than hang or
+silently run without git. The reliable fix is
+`D3BS_SANDBOX_IMAGE=d3bs-sandbox:latest` (build it above; ships git
+preinstalled, needs no network). `D3BS_SANDBOX_NETWORK=bridge` is also
+offered in the error message, but for Debian/Ubuntu-derived images
+(`python:*-slim` included) it usually still fails: `apt-get`'s
+privilege-separated download step needs `CAP_SETUID`/`CAP_CHOWN`/
+`CAP_DAC_OVERRIDE`, which the sandbox's unconditional `--cap-drop ALL`
+removes (verified live) — reopening the network alone doesn't restore
+those capabilities, and we don't reopen them, since doing so would undo
+most of what `--cap-drop ALL` buys on a container with the host
+workspace bind-mounted in. Alpine/Fedora-derived custom images (`apk`/
+`microdnf`, no privilege-separated install step) may still work with
+`bridge`. In production, pin the image digest (`D3BS_SANDBOX_IMAGE_DIGEST`)
+and use the pre-built image rather than relying on runtime install (see
+the Configuration table above).
 
 ---
 

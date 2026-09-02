@@ -63,9 +63,14 @@ async def workspace_setup(ctx: ActionContext, args: dict[str, Any]) -> dict[str,
     use_cache = bool(args.get("use_cache", True))
     refresh = bool(args.get("refresh_cache", False))
 
+    # H14: record the handle before start() so that any cleanup path keyed
+    # off ctx.state["workspace_handle"] can find it even if start() raises.
+    # The primary defense against a leaked container is inside
+    # DockerSandbox.start() itself (it self-destroys on failure after
+    # `docker run` succeeds) — this ordering is cheap, additional safety.
     sandbox = ctx.sandbox_factory()
-    await sandbox.start()
     ctx.state["workspace_handle"] = sandbox
+    await sandbox.start()
     workspace = sandbox.workspace_path()
 
     cloned = False

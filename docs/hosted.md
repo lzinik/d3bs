@@ -60,7 +60,13 @@ Per-run runtimes (`tenant_runtime.py`) are built fresh for each drive —
 deliberately not cached — so the audit trail is truthful per run.
 Each tenant also gets isolated sandbox/cache roots
 (`$D3BS_TENANT_RUN_ROOT/<tenant>/…`, 0700), closing the shared
-clone-cache read surface.
+clone-cache read surface. The sandbox container itself defaults to
+`network_mode=none`, `--cap-drop ALL`, and a `noexec,nosuid` `/tmp`
+tmpfs (H14) — the same `SandboxConfig` knobs as standalone `d3bs`, so a
+tenant workflow with a prompt-injected agent cannot exfiltrate over the
+network by default. A killed worker's orphaned containers/run-dirs are
+swept by a best-effort GC (`gc_orphans`, 6 h default age floor) run once
+per process when the sandbox factory is built.
 
 ## Connectors API
 

@@ -63,7 +63,12 @@ SECRET_PHRASE = "peregrine-falcon-2027"
 
 
 async def test_full_sandbox_redirect_spike() -> None:
-    sandbox = DockerSandbox(image="python:3.12-slim")
+    # python:3.12-slim has no git baked in, and start() always runs
+    # _ensure_git(). H14's --cap-drop ALL (always applied) breaks apt-get's
+    # runtime git install even with network access (see
+    # DockerSandbox._ensure_git's docstring), so this spike — which doesn't
+    # otherwise need git — uses the bundled image that has it preinstalled.
+    sandbox = DockerSandbox(image="d3bs-sandbox:latest")
     try:
         await sandbox.start()
 

@@ -278,9 +278,20 @@ The invariants, in one place (the legacy doc details their origin):
    either the tenant's own LLM credential or the platform endpoint
    (`llm_managed`), never both; the resolution is explicit and metered.
 6. **Sandboxed repo work.** Workflows that touch repos do so in a
-   per-run, `--rm` Docker container with no host network by default and
-   optional digest pinning (`D3BS_SANDBOX_IMAGE_DIGEST`,
-   `D3BS_SANDBOX_NETWORK=none`).
+   per-run, `--rm` Docker container with no host network by default
+   (`network_mode=none`; opt in per deployment with
+   `D3BS_SANDBOX_NETWORK=bridge`), `--cap-drop ALL`, and a dedicated
+   `noexec,nosuid` tmpfs for `/tmp`. Root filesystem read-only and
+   running as the host uid/gid are both opt-in (`D3BS_SANDBOX_READONLY_ROOTFS`,
+   `D3BS_SANDBOX_RUN_AS_HOST_USER`) — many images `pip install`/`npm
+   install` at runtime and would break under either. `exec()` output is
+   captured with a bounded, streamed cap (default 1 MiB/stream) and every
+   in-container command runs under its own `timeout -s KILL`, so a timed-out
+   process is actually killed rather than merely detached from. Containers
+   and run directories orphaned by a killed host process (labelled
+   `d3bs-run=<id>`) are swept by a best-effort GC (`gc_orphans`, default
+   6 h age floor) run once per process at sandbox-factory construction.
+   Supply-chain pinning is available via `D3BS_SANDBOX_IMAGE_DIGEST`.
 
 ---
 

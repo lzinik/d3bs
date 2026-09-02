@@ -670,7 +670,7 @@ def test_h4_sandbox_config_has_resource_limit_defaults() -> None:
     assert cfg.pids_limit == 512
 
 
-def test_h4_docker_argv_includes_resource_flags() -> None:
+def test_h4_docker_argv_includes_resource_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify `DockerSandbox.start()` builds an argv that passes the limits
     to `docker run`. We assert on the argv directly via a monkeypatched
     `_run_host`."""
@@ -686,16 +686,15 @@ def test_h4_docker_argv_includes_resource_flags() -> None:
 
     import d3bs.core.sandbox.docker as dsmod
 
-    # Temporarily override _run_host.
+    # monkeypatch.setattr saves and restores the class attribute for us —
+    # a manual `del` after a direct assignment (the old pattern here) loses
+    # the original method for the rest of the test session if it runs
+    # before another test needs the real `_run_host`.
+    monkeypatch.setattr(dsmod.DockerSandbox, "_run_host", fake_run_host)
     sb = DockerSandbox(memory_limit="1g", cpu_limit="1.5", pids_limit=256)
-    dsmod.DockerSandbox._run_host = fake_run_host  # type: ignore[assignment]
-    try:
-        import asyncio
+    import asyncio
 
-        asyncio.run(sb.start())
-    finally:
-        # Restore original.
-        del dsmod.DockerSandbox._run_host
+    asyncio.run(sb.start())
 
     assert captured, "docker run was not invoked"
     run_argv = captured[0]
@@ -704,7 +703,7 @@ def test_h4_docker_argv_includes_resource_flags() -> None:
     assert "--pids-limit" in run_argv and "256" in run_argv
 
 
-def test_h4_none_values_skip_the_corresponding_flag() -> None:
+def test_h4_none_values_skip_the_corresponding_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     """Callers can opt out of any limit individually (e.g. in tests)."""
     from d3bs.core.sandbox import ExecResult
     from d3bs.core.sandbox.docker import DockerSandbox
@@ -717,14 +716,11 @@ def test_h4_none_values_skip_the_corresponding_flag() -> None:
 
     import d3bs.core.sandbox.docker as dsmod
 
+    monkeypatch.setattr(dsmod.DockerSandbox, "_run_host", fake_run_host)
     sb = DockerSandbox(memory_limit=None, cpu_limit=None, pids_limit=None)
-    dsmod.DockerSandbox._run_host = fake_run_host  # type: ignore[assignment]
-    try:
-        import asyncio
+    import asyncio
 
-        asyncio.run(sb.start())
-    finally:
-        del dsmod.DockerSandbox._run_host
+    asyncio.run(sb.start())
 
     run_argv = captured[0]
     assert "--memory" not in run_argv

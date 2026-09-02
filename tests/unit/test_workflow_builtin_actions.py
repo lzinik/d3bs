@@ -138,6 +138,33 @@ async def test_workspace_setup_cache_failure_degrades(registry: ActionRegistry, 
     gitlab.clone.assert_awaited_once()
 
 
+async def test_workspace_setup_records_handle_before_start_completes(
+    registry: ActionRegistry,
+) -> None:
+    """H14: ctx.state["workspace_handle"] must be set before awaiting
+    start(), so a caller keyed off ctx.state can still find (and destroy)
+    the sandbox even if start() raises. The primary leak defense is inside
+    DockerSandbox.start() itself (see tests/unit/test_sandbox_docker.py),
+    but this ordering is a cheap second line of defense specific to
+    workspace_setup."""
+
+    class FailingSandbox(FakeSandbox):
+        async def start(self) -> str:
+            self.started = True
+            raise RuntimeError("docker run succeeded but _ensure_git failed")
+
+    sandbox = FailingSandbox()
+    gitlab = _client_with(clone=None)
+    ctx = _ctx({"gitlab": gitlab})
+    ctx.sandbox_factory = lambda: sandbox  # type: ignore[assignment]
+
+    with pytest.raises(RuntimeError, match="_ensure_git failed"):
+        await registry.execute("workspace.setup", ctx, {**REPO_ARGS, "use_cache": False})
+
+    assert ctx.state["workspace_handle"] is sandbox
+    assert sandbox.started
+
+
 async def test_workspace_teardown(registry: ActionRegistry) -> None:
     sandbox = FakeSandbox()
     ctx = _ctx({})

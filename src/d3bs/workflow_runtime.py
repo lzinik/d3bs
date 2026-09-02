@@ -8,9 +8,12 @@ CLI commands call :func:`build_runtime`; tests inject their own pieces.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -182,7 +185,58 @@ def build_agent_resolver(
     return resolve_with_store
 
 
+_log = logging.getLogger(__name__)
+
+# L11: guarantee at most one orphan-GC sweep per process, no matter how many
+# times `build_sandbox_factory` is called (once per CLI invocation, once at
+# web lifespan startup, but potentially once *per run* on the hosted worker
+# path via `tenant_runtime.build_tenant_runtime`, which also calls this).
+_orphan_gc_scheduled = False
+
+
+def _schedule_orphan_gc(config: DevflowConfig) -> None:
+    """Best-effort, once-per-process sweep of orphaned sandbox containers
+    and run directories (L11) — see `core.sandbox.docker.gc_orphans`.
+
+    Fire-and-forget on the current event loop; never raises into the
+    caller. If there is no running loop (e.g. a synchronous CLI setup path
+    that hasn't entered `asyncio.run()` yet), this is a no-op — orphan GC
+    matters most for long-running `serve`/`worker` processes, which do have
+    a running loop by the time they build a runtime.
+    """
+    global _orphan_gc_scheduled
+    if _orphan_gc_scheduled:
+        return
+    _orphan_gc_scheduled = True
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _run() -> None:
+        try:
+            from .core.sandbox.docker import gc_orphans
+
+            sc = config.sandbox
+            result = await gc_orphans(
+                timedelta(hours=sc.orphan_max_age_hours), run_root=sc.run_root
+            )
+            if result.removed_containers or result.removed_dirs:
+                _log.info(
+                    "sandbox orphan GC: removed %d container(s), %d run dir(s)",
+                    len(result.removed_containers),
+                    len(result.removed_dirs),
+                )
+        except Exception:
+            # Never let housekeeping take down the caller.
+            _log.warning("sandbox orphan GC failed (non-fatal)", exc_info=True)
+
+    loop.create_task(_run())
+
+
 def build_sandbox_factory(config: DevflowConfig) -> Callable[[], Sandbox]:
+    _schedule_orphan_gc(config)
+
     def factory() -> Sandbox:
         from .core.sandbox.docker import DockerSandbox
 
@@ -195,6 +249,10 @@ def build_sandbox_factory(config: DevflowConfig) -> Callable[[], Sandbox]:
             cpu_limit=sc.cpu_limit,
             pids_limit=sc.pids_limit,
             network_mode=sc.network_mode,
+            tmpfs_size=sc.tmpfs_size,
+            readonly_rootfs=sc.readonly_rootfs,
+            run_as_host_user=sc.run_as_host_user,
+            max_output_bytes=sc.max_output_bytes,
         )
 
     return factory
