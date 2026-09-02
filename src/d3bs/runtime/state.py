@@ -40,6 +40,12 @@ _NODE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")  # mirrors schema.py's _ID_R
 _NODE_STATUSES = frozenset({"ok", "failed", "escalated"})
 _RUN_STATUSES = frozenset({"done", "failed", "escalated"})
 
+# Mirrors builtin_actions._RUN_ID_RE — the run id this file hands back via
+# current_run_id() ends up unquoted-adjacent in git_commit_all's shell
+# string (C1); a state file a foreign harness's model can edit must never
+# be able to smuggle something that regex wouldn't already accept.
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
 
 class StateError(RuntimeError):
     """A checkpoint operation was invalid (bad status, wrong workflow, ...)."""
@@ -66,6 +72,14 @@ class RunStateFile:
         if not self._path.exists():
             return None
         data: dict[str, Any] = json.loads(self._path.read_text(encoding="utf-8"))
+        run_id = data.get("run_id")
+        if run_id is not None and not _RUN_ID_RE.match(str(run_id)):
+            # The harness's model can edit this file; a run_id that fails
+            # this shape check must never reach git_commit_all (C1).
+            raise StateError(
+                f"state file {self._path} has an invalid run_id {run_id!r}; "
+                f"expected to match {_RUN_ID_RE.pattern}"
+            )
         return data
 
     def _write(self, state: dict[str, Any]) -> None:
@@ -75,7 +89,13 @@ class RunStateFile:
         os.replace(tmp, self._path)
 
     def current_run_id(self) -> str | None:
-        """Best-effort synchronous read (used for the D3bs-Run-Id trailer)."""
+        """Best-effort synchronous read (used for the D3bs-Run-Id trailer).
+
+        "Best-effort" covers a missing/unreadable/corrupt file only — an
+        invalid run_id is a hard StateError, not silently swallowed, so a
+        tampered state file can never hand git_commit_all a value that
+        skipped validation.
+        """
         try:
             state = self._load()
         except (OSError, json.JSONDecodeError):

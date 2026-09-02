@@ -166,9 +166,11 @@ async def test_git_commit_all_paths(registry: ActionRegistry) -> None:
     ctx = _ctx({})
     dirty = FakeSandbox({"status --porcelain": ExecResult(0, " M f.py\n", "")})
     ctx.workspace = dirty  # type: ignore[assignment]
-    out = await registry.execute("git.commit_all", ctx, {"message": "fix: x", "run_id": "run-1"})
+    out = await registry.execute("git.commit_all", ctx, {"message": "fix: x"})
     assert out == {"committed": True, "already_committed": False}
-    assert any("D3bs-Run-Id: run-1" in c for c in dirty.cmds)
+    # trailer is shell-quoted (belt-and-braces on top of the run_id shape
+    # check) — the whole "D3bs-Run-Id: run-1" argument is one quoted token
+    assert any("D3bs-Run-Id: run-1" in c and "'D3bs-Run-Id: run-1'" in c for c in dirty.cmds)
 
     already = FakeSandbox({
         "status --porcelain": ExecResult(0, "", ""),
@@ -185,6 +187,32 @@ async def test_git_commit_all_paths(registry: ActionRegistry) -> None:
     ctx.workspace = clean  # type: ignore[assignment]
     with pytest.raises(ActionError, match="nothing to commit"):
         await registry.execute("git.commit_all", ctx, {"message": "fix: x"})
+
+
+async def test_git_commit_all_rejects_run_id_in_args(registry: ActionRegistry) -> None:
+    """C1: run_id is ctx state, never a caller-supplied action argument."""
+    ctx = _ctx({})
+    sandbox = FakeSandbox({"status --porcelain": ExecResult(0, " M f.py\n", "")})
+    ctx.workspace = sandbox  # type: ignore[assignment]
+    with pytest.raises(ActionError, match="run_id is not an action argument"):
+        await registry.execute(
+            "git.commit_all", ctx, {"message": "fix: x", "run_id": "attacker-supplied"}
+        )
+    # never even touched the sandbox
+    assert sandbox.cmds == []
+
+
+async def test_git_commit_all_rejects_invalid_ctx_run_id(registry: ActionRegistry) -> None:
+    """C1 reproduction: a tampered run_id must never reach the shell command,
+    even though the trailer is also shlex.quote'd (belt-and-braces)."""
+    ctx = _ctx({})
+    ctx.run_id = "x'; echo INJECTED; echo '"
+    sandbox = FakeSandbox({"status --porcelain": ExecResult(0, " M f.py\n", "")})
+    ctx.workspace = sandbox  # type: ignore[assignment]
+    with pytest.raises(ActionError, match="invalid run_id"):
+        await registry.execute("git.commit_all", ctx, {"message": "fix: x"})
+    # the sandbox exec was never called with the malicious run_id
+    assert sandbox.cmds == []
 
 
 async def test_jira_fetch_and_comment(registry: ActionRegistry) -> None:

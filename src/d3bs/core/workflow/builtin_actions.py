@@ -16,11 +16,17 @@ Conventions:
 
 from __future__ import annotations
 
+import re
 import shlex
 from typing import Any
 
 from ..providers import RepoRef
 from .actions import ActionContext, ActionError, ActionRegistry
+
+# git_commit_all only: shape check on ctx.run_id (engine/state-assigned,
+# e.g. "exp-<hex>" from the export sidecar or the engine's own run ids).
+# Belt-and-braces on top of the shlex.quote below — see C1.
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 def _repo_ref(args: dict[str, Any]) -> RepoRef:
@@ -125,7 +131,16 @@ async def git_commit_all(ctx: ActionContext, args: dict[str, Any]) -> dict[str, 
     message = args.get("message")
     if not message:
         raise ActionError("message is required")
-    run_id = str(args.get("run_id") or ctx.run_id)
+    # run_id is engine state, never a caller-supplied argument (C1: an
+    # unquoted, action-args-controlled run_id was a host shell-injection
+    # reachable from the export sidecar's run_action escape hatch).
+    if "run_id" in args:
+        raise ActionError("run_id is not an action argument")
+    run_id = str(ctx.run_id)
+    if not _RUN_ID_RE.match(run_id):
+        raise ActionError(
+            f"invalid run_id {run_id!r}: must match {_RUN_ID_RE.pattern}"
+        )
     sandbox = ctx.require_workspace()
     status = await sandbox.exec("git status --porcelain")
     if not status.stdout.strip():
@@ -136,9 +151,11 @@ async def git_commit_all(ctx: ActionContext, args: dict[str, Any]) -> dict[str, 
         if f"D3bs-Run-Id: {run_id}" in head.stdout:
             return {"committed": False, "already_committed": True}
         raise ActionError("nothing to commit: working tree is clean")
+    # shlex.quote the trailer too, belt-and-braces on top of the run_id
+    # shape check above (C1).
+    trailer = shlex.quote(f"D3bs-Run-Id: {run_id}")
     result = await sandbox.exec(
-        f"git add -A && git commit -m {shlex.quote(str(message))} "
-        f"-m 'D3bs-Run-Id: {run_id}'"
+        f"git add -A && git commit -m {shlex.quote(str(message))} -m {trailer}"
     )
     if not result.ok:
         raise ActionError(f"git commit failed: {result.stderr.strip()}")
