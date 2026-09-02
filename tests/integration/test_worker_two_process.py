@@ -16,6 +16,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +78,12 @@ def _spawn_worker(dsn: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
     return subprocess.Popen(
         [
             sys.executable,
+            # Piped (non-tty) stdout is block-buffered by default, so a
+            # log line can sit in the child's userspace buffer well
+            # past when it was actually written — -u forces line
+            # buffering, which _spawn_ready_workers's readiness read
+            # depends on.
+            "-u",
             "-m",
             "d3bs",
             "worker",
@@ -95,6 +102,82 @@ def _spawn_worker(dsn: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
+
+
+def _drain_until_ready(
+    proc: subprocess.Popen[bytes],
+    loop: asyncio.AbstractEventLoop,
+    ready: asyncio.Event,
+) -> None:
+    """Background-thread target: continuously reads a worker's merged
+    stdout/stderr for the process's whole life. Two jobs in one loop —
+    (1) flip ``ready`` the moment the "worker.started" log line proves
+    this worker has finished setup and is on its own tick cadence, and
+    (2) keep draining afterward so the pipe never fills and blocks the
+    child (a real risk once 40 events' worth of log lines accumulate;
+    unlike a one-shot readline-until-marker read, this never stops)."""
+    assert proc.stdout is not None
+    seen = False
+    for line in iter(proc.stdout.readline, b""):
+        if not seen and b"worker.started" in line:
+            seen = True
+            loop.call_soon_threadsafe(ready.set)
+
+
+async def _spawn_ready_workers(
+    dsn: str,
+    env: dict[str, str],
+    *,
+    count: int = 2,
+    timeout: float = 15.0,
+    attempts: int = 3,
+) -> list[subprocess.Popen[bytes]]:
+    """Spawn ``count`` workers and wait until each has logged
+    "worker.started" (setup done, ticking on its own cadence) before
+    returning — a deterministic readiness gate instead of a fixed
+    sleep, which under load proved too short often enough that one
+    worker could claim + drive an entire batch before the other's
+    first tick ever fired (a startup race, not anything this module's
+    tests mean to assert on).
+
+    Retries the whole batch (bounded) if a worker exits or the gate
+    times out: a fresh-database `d3bs worker` startup runs
+    `hosted.pg.init_pg`'s full idempotent schema DDL under an advisory
+    lock, and two such startups racing against the SAME brand-new
+    database have been observed to hit a genuine Postgres
+    `DeadlockDetectedError` inside that DDL — a pre-existing bug in
+    `hosted/pg.py`'s locking (outside this module's scope), not
+    something these tests mean to characterize. Retrying sidesteps it
+    without weakening what "both workers actually participated" means.
+    """
+    loop = asyncio.get_running_loop()
+    last_exc: BaseException | None = None
+    for attempt in range(1, attempts + 1):
+        workers = [_spawn_worker(dsn, env) for _ in range(count)]
+        ready_events = [asyncio.Event() for _ in workers]
+        for proc, ready in zip(workers, ready_events, strict=True):
+            threading.Thread(
+                target=_drain_until_ready, args=(proc, loop, ready), daemon=True
+            ).start()
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(ready.wait() for ready in ready_events)), timeout
+            )
+        except TimeoutError as exc:
+            last_exc = exc
+        else:
+            if all(w.poll() is None for w in workers):
+                return workers
+            last_exc = RuntimeError(
+                f"a worker exited during startup (attempt {attempt}/{attempts}); "
+                f"exit codes: {[w.poll() for w in workers]}"
+            )
+        for w in workers:
+            w.kill()
+        for w in workers:
+            w.wait(timeout=10)
+    assert last_exc is not None
+    raise last_exc
 
 
 async def _wait_status(pool: Any, run_pred: str, want: str, timeout: float = 30) -> str:
@@ -202,27 +285,36 @@ async def test_two_workers_share_the_load(env_stack: dict[str, Any], pg_store) -
     pool = env_stack["pool"]
     await _store_workflow(pg_store, WF_FAST, "fasty")
     queue = PostgresWorkQueue(pool)
-    for i in range(10):
-        await queue.put(
-            QueueEvent(
-                tenant_id="acme",
-                event_id=f"d-load-{i}:fasty",
-                payload={"provider": "github", "event_type": "x",
-                         "workflow_name": "fasty", "body": {"n": i}},
-            )
-        )
-    workers = [
-        _spawn_worker(env_stack["dsn"], env_stack["env"]),
-        _spawn_worker(env_stack["dsn"], env_stack["env"]),
-    ]
+    # dispatch_event now acks (and hands the queue claim back) almost
+    # immediately instead of holding it for the whole drive (C3), so a
+    # worker with even a modest process-startup head start can drain a
+    # batch across a couple of its own 0.3s ticks before the other
+    # worker's first tick ever fires — a startup race, not something
+    # this test means to assert on. `_spawn_ready_workers` waits for
+    # both processes to report "worker.started" (past setup, on their
+    # own tick cadence) before any event exists to race over; a batch
+    # much larger than one worker's per-tick concurrency (default 4)
+    # adds margin against any residual scheduling jitter on top.
+    workers = await _spawn_ready_workers(env_stack["dsn"], env_stack["env"])
+    n_events = 40
     try:
+        for i in range(n_events):
+            await queue.put(
+                QueueEvent(
+                    tenant_id="acme",
+                    event_id=f"d-load-{i}:fasty",
+                    payload={"provider": "github", "event_type": "x",
+                             "workflow_name": "fasty", "body": {"n": i}},
+                )
+            )
+
         async def _all_done() -> None:
             while True:
                 n = await pool.fetchval(
                     "SELECT COUNT(*) FROM workflow_runs"
                     " WHERE workflow_name = 'fasty' AND status = 'done'"
                 )
-                if int(n) == 10:
+                if int(n) == n_events:
                     return
                 await asyncio.sleep(0.3)
 
@@ -241,4 +333,4 @@ async def test_two_workers_share_the_load(env_stack: dict[str, Any], pg_store) -
     rows = await pool.fetch(
         "SELECT attempts FROM queue_events WHERE event_id LIKE 'd-load-%'"
     )
-    assert len(rows) == 10 and all(r["attempts"] == 1 for r in rows)
+    assert len(rows) == n_events and all(r["attempts"] == 1 for r in rows)

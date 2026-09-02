@@ -8,6 +8,7 @@ resolves), and the engine drives the stored workflow to terminal.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -23,6 +24,7 @@ from httpx import ASGITransport
 from d3bs.api import create_app
 from d3bs.hosted import tenants as hosted_tenants
 from d3bs.hosted.dispatch import DispatchError, dispatch_event
+from d3bs.hosted.fakes import RecordingProviderClient
 from d3bs.hosted.queue import PostgresWorkQueue
 
 pytestmark = pytest.mark.requires_postgres
@@ -123,7 +125,8 @@ async def test_webhook_to_done_run(stack: dict[str, Any]) -> None:
         assert resp.status_code == 200, resp.text
         assert resp.json()["workflows"] == ["pr_triage"]
 
-    # a worker's tick: claim + dispatch + ack
+    # a worker's tick: claim + dispatch (which now creates + leases the
+    # run and acks the event itself, BEFORE driving — C3/H11)
     queue = PostgresWorkQueue(stack["pool"])
     events = await queue.claim(owner="w-test", limit=5, lease=timedelta(seconds=60))
     assert len(events) == 1
@@ -131,11 +134,15 @@ async def test_webhook_to_done_run(stack: dict[str, Any]) -> None:
         events[0],
         base_store=app.state.base_store,
         cred_store=app.state.cred_store,
+        queue=queue,
         owner="w-test",
     )
     assert result.status == "done"
-    assert events[0].event_seq is not None
-    await queue.ack(events[0].event_seq)
+    row = await stack["pool"].fetchrow(
+        "SELECT status, run_id FROM queue_events WHERE event_seq = $1",
+        events[0].event_seq,
+    )
+    assert row is not None and row["status"] == "done" and row["run_id"] == result.run_id
 
     # the run is tenant-scoped, its inputs mapped from the payload
     scoped = app.state.base_store.scoped("acme")
@@ -187,6 +194,7 @@ async def test_poison_event_dead_letters(stack: dict[str, Any]) -> None:
                 events[0],
                 base_store=app.state.base_store,
                 cred_store=app.state.cred_store,
+                queue=queue,
                 owner="w",
             )
         assert events[0].event_seq is not None
@@ -237,6 +245,7 @@ async def test_platform_fallback_flags_dispatched_run(
         events[0],
         base_store=app.state.base_store,
         cred_store=app.state.cred_store,
+        queue=queue,
         owner="w-m",
         on_run_started=on_run_started,
     )
@@ -261,8 +270,152 @@ async def test_platform_fallback_flags_dispatched_run(
         events[0],
         base_store=app.state.base_store,
         cred_store=app.state.cred_store,
+        queue=queue,
         owner="w-m",
         on_run_started=on_run_started,
     )
     run = await app.state.base_store.scoped("acme").get_run(result.run_id)
     assert run is not None and run.llm_managed is False
+
+
+async def test_slow_run_outlives_queue_lease_without_duplicating(
+    stack: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C3: a node slower than the queue claim lease used to be
+    re-claimed and re-dispatched as a brand-new run every lease period.
+    ``dispatch_event`` now acks (with run_id recorded) BEFORE driving,
+    so the event is durably 'done' long before the slow node finishes —
+    a second claim attempt while the drive is still in flight must find
+    nothing, and only one run must ever exist for this delivery."""
+
+    async def _slow_fetch_mr_state(
+        self: RecordingProviderClient, repo: Any, *, mr_id: str
+    ) -> dict[str, Any]:
+        await asyncio.sleep(3)
+        return {"state": "merged", "has_conflicts": False, "approved": True,
+                "behind_count": 0}
+
+    monkeypatch.setattr(
+        RecordingProviderClient, "fetch_mr_state", _slow_fetch_mr_state
+    )
+
+    app = stack["app"]
+    auth = {"Authorization": f"Bearer {stack['token']}"}
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://t"
+    ) as client:
+        resp = await client.put(
+            "/api/workflows/pr_triage", headers=auth, json={"yaml": WF_YAML}
+        )
+        assert resp.status_code == 200
+        body = {"action": "opened", "pull_request": {"number": 99},
+                "repository": {"full_name": "acme/web"}}
+        raw, headers = _signed(body, "delivery-slow")
+        resp = await client.post(
+            f"/webhooks/github/{stack['webhook_token']}", content=raw, headers=headers
+        )
+        assert resp.status_code == 200
+
+    queue = PostgresWorkQueue(stack["pool"])
+    # A 1s queue claim lease — far shorter than the 3s the node sleeps.
+    events = await queue.claim(owner="w-slow", limit=1, lease=timedelta(seconds=1))
+    assert len(events) == 1
+
+    drive = asyncio.create_task(
+        dispatch_event(
+            events[0],
+            base_store=app.state.base_store,
+            cred_store=app.state.cred_store,
+            queue=queue,
+            owner="w-slow",
+        )
+    )
+    try:
+        # Give the queue claim time to expire (1s) while the node is
+        # still sleeping (3s total) — the old code would have let this
+        # event be re-claimed and re-dispatched right here.
+        await asyncio.sleep(1.5)
+        again = await queue.claim(owner="w-other", limit=5, lease=timedelta(seconds=60))
+        assert again == [], "event was re-claimed while still driving (C3 regression)"
+
+        row = await stack["pool"].fetchrow(
+            "SELECT status, run_id, attempts FROM queue_events"
+            " WHERE event_id LIKE 'delivery-slow%'"
+        )
+        assert row is not None
+        assert row["status"] == "done"  # acked well before the drive finished
+        assert row["run_id"] is not None
+        assert row["attempts"] == 1
+    finally:
+        result = await drive
+
+    assert result.status == "done"
+    runs = await stack["pool"].fetch(
+        "SELECT run_id FROM workflow_runs WHERE trigger_json::jsonb->>'mr_id' = '99'"
+    )
+    assert len(runs) == 1
+
+
+async def test_redelivery_with_run_id_adopts_without_duplicating(
+    stack: dict[str, Any],
+) -> None:
+    """If an already-acked event somehow comes back for redelivery (its
+    ``run_id`` is still set — nack itself refuses to reopen a 'done'
+    row, so this simulates whatever else might), dispatch_event must
+    adopt the existing run rather than create a second one."""
+    app = stack["app"]
+    auth = {"Authorization": f"Bearer {stack['token']}"}
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://t"
+    ) as client:
+        resp = await client.put(
+            "/api/workflows/pr_triage", headers=auth, json={"yaml": WF_YAML}
+        )
+        assert resp.status_code == 200
+        body = {"action": "opened", "pull_request": {"number": 5},
+                "repository": {"full_name": "acme/web"}}
+        raw, headers = _signed(body, "delivery-redeliver")
+        resp = await client.post(
+            f"/webhooks/github/{stack['webhook_token']}", content=raw, headers=headers
+        )
+        assert resp.status_code == 200
+
+    queue = PostgresWorkQueue(stack["pool"])
+    events = await queue.claim(owner="w1", limit=1, lease=timedelta(seconds=60))
+    assert len(events) == 1
+    first = await dispatch_event(
+        events[0],
+        base_store=app.state.base_store,
+        cred_store=app.state.cred_store,
+        queue=queue,
+        owner="w1",
+    )
+    assert first.status == "done"
+
+    # Simulate redelivery of the already-acked, run_id-bearing row (the
+    # module docstring's "something reopened it" case) rather than
+    # going through nack, which refuses this on purpose.
+    await stack["pool"].execute(
+        "UPDATE queue_events SET status = 'ready', visible_at = now()"
+        " WHERE event_id LIKE 'delivery-redeliver%'"
+    )
+    redelivered = await queue.claim(owner="w2", limit=1, lease=timedelta(seconds=60))
+    assert len(redelivered) == 1
+    assert redelivered[0].run_id == first.run_id
+
+    second = await dispatch_event(
+        redelivered[0],
+        base_store=app.state.base_store,
+        cred_store=app.state.cred_store,
+        queue=queue,
+        owner="w2",
+    )
+    # Adopted the existing (terminal) run — no new run_id, no drive.
+    assert second.run_id == first.run_id
+
+    runs = await stack["pool"].fetch(
+        "SELECT run_id FROM workflow_runs WHERE trigger_json::jsonb->>'mr_id' = '5'"
+    )
+    assert len(runs) == 1
+    execs = await app.state.base_store.scoped("acme").list_executions(first.run_id)
+    assert [(e.node_id, e.status) for e in execs] == [("check", "ok")]

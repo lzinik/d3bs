@@ -362,16 +362,25 @@ class SqliteWorkflowStore:
         doc_json: str,
         trigger: dict[str, Any],
         created_at: datetime | None = None,
+        start_parked: bool = False,
+        # Single-tenant SQLite has no distributed lease columns; these
+        # exist only for Protocol parity with the hosted Postgres store
+        # (see store_protocol.py) and are otherwise unused here.
+        lease_owner: str | None = None,
+        lease_expires_at: datetime | None = None,
     ) -> None:
         def _do() -> None:
             # The engine passes its (injectable) clock's time so semantic
             # timestamps (max_duration deadlines) share one time source.
             now = created_at.isoformat() if created_at else _now()
+            status = "parked" if start_parked else "running"
+            wake_at = now if start_parked else None
             self._ensure_conn().execute(
                 "INSERT INTO workflow_runs "
-                "(run_id, workflow_name, doc_json, trigger_json, status,"
-                " created_at, updated_at) VALUES (?, ?, ?, ?, 'running', ?, ?)",
-                (run_id, workflow_name, doc_json, json.dumps(trigger), now, now),
+                "(run_id, workflow_name, doc_json, trigger_json, status, wake_at,"
+                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (run_id, workflow_name, doc_json, json.dumps(trigger), status,
+                 wake_at, now, now),
             )
 
         await self._run_locked(_do)

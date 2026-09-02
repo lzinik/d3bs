@@ -97,3 +97,64 @@ async def test_expired_claim_is_redelivered(queue: PostgresWorkQueue) -> None:
     assert len(second) == 1
     assert second[0].event_id == "stalled"
     assert second[0].attempts == 2  # redelivery counted
+
+
+async def test_exhausted_claim_is_dead_lettered_not_reclaimed_forever(
+    queue: PostgresWorkQueue, pg_store  # type: ignore[no-untyped-def]
+) -> None:
+    """M14: a claimed row already at its attempts budget must not be
+    handed out again just because its claim expired — ``claim()``'s
+    reclaim predicate now excludes it, and ``dead_letter_exhausted``
+    finally resolves it instead of leaving it stuck 'claimed' forever."""
+    await queue.put(_evt("acme", "poison"))
+    for _ in range(4):  # max_attempts default = 5 → drive attempts to 4
+        batch = await queue.claim(owner="w", limit=1, lease=timedelta(seconds=30))
+        assert len(batch) == 1
+        assert batch[0].event_seq is not None
+        await queue.nack(batch[0].event_seq, retry_in=timedelta(0), error="boom")
+
+    # 5th claim: at budget, and its claim lease is already expired.
+    last = await queue.claim(owner="w-stuck", limit=1, lease=timedelta(seconds=-1))
+    assert len(last) == 1 and last[0].attempts == 5
+    last_seq = last[0].event_seq
+    assert last_seq is not None
+
+    # claim() must NOT reclaim it — attempts >= max_attempts excludes
+    # it from the reclaim predicate even though its claim expired.
+    assert await queue.claim(owner="w2", limit=1, lease=timedelta(seconds=30)) == []
+    pool = await pg_store._pool()
+    row = await pool.fetchrow("SELECT status FROM queue_events WHERE event_id = 'poison'")
+    assert row is not None and row["status"] == "claimed"
+
+    swept = await queue.dead_letter_exhausted()
+    assert swept == [last_seq]
+    row = await pool.fetchrow(
+        "SELECT status, last_error FROM queue_events WHERE event_id = 'poison'"
+    )
+    assert row is not None and row["status"] == "dead" and row["last_error"]
+
+    # idempotent: nothing left to sweep
+    assert await queue.dead_letter_exhausted() == []
+
+
+async def test_nack_is_a_no_op_once_acked(
+    queue: PostgresWorkQueue, pg_store  # type: ignore[no-untyped-def]
+) -> None:
+    """A stray/late nack racing an ack must never reopen a done event —
+    the redelivery-adoption path (hosted.dispatch) depends on an acked
+    row staying acked."""
+    await queue.put(_evt("acme", "raced"))
+    batch = await queue.claim(owner="w", limit=1, lease=timedelta(seconds=30))
+    assert len(batch) == 1 and batch[0].event_seq is not None
+    seq = batch[0].event_seq
+    await queue.ack(seq, run_id="run-123")
+
+    await queue.nack(seq, retry_in=timedelta(0), error="late")
+
+    pool = await pg_store._pool()
+    row = await pool.fetchrow(
+        "SELECT status, run_id FROM queue_events WHERE event_seq = $1", seq
+    )
+    assert row is not None
+    assert row["status"] == "done"  # nack did not reopen it
+    assert row["run_id"] == "run-123"

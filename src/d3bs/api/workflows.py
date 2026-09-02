@@ -409,7 +409,7 @@ async def trigger_workflow(
     doc = await _resolve_doc(request, name)
     inputs = body.inputs if body is not None else {}
     if _serve_mode(request):
-        from ..core.workflow.engine import start_run
+        from ..hosted.dispatch import create_leased_run
 
         # Admission control: a run that would drive on the PLATFORM
         # credential is refused while the tenant's monthly managed
@@ -425,11 +425,15 @@ async def trigger_workflow(
 
         scoped = _store(request)
         try:
-            run_id = await start_run(scoped, doc, inputs)
+            # H11: created directly as 'parked', wake_at=now() in ONE
+            # insert — immediately claimable by any worker's claim-due
+            # loop, with no follow-up statement (the old start_run() +
+            # make_claimable() pair) a crash between the two could land
+            # inside, leaving a 'running'-with-no-lease row that no
+            # claim path could ever pick back up.
+            run_id = await create_leased_run(scoped, doc, inputs, start_parked=True)
         except WorkflowEngineError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        # Immediately claimable: any worker's claim-due loop picks it up.
-        await request.app.state.base_store.make_claimable(run_id)
         return TriggerResponse(run_id=run_id)
     engine = request.app.state.runtime.engine
     try:

@@ -176,18 +176,52 @@ class PostgresWorkflowStore:
         doc_json: str,
         trigger: dict[str, Any],
         created_at: datetime | None = None,
+        start_parked: bool = False,
+        lease_owner: str | None = None,
+        lease_expires_at: datetime | None = None,
     ) -> None:
+        """Create the run row. Additive knobs close H11 (a run 'running'
+        with no lease, unrecoverable by any claim path) at the source —
+        every field a caller needs is set in this ONE insert instead of
+        a follow-up statement that could be lost to a crash in between:
+
+        - ``start_parked``: create directly as 'parked', wake_at=now()
+          (immediately claimable by ``claim_due_runs``) instead of
+          'running' — the API trigger path uses this; it never drives
+          locally, so 'running'-with-nothing-driving-it would itself be
+          an H11 instance.
+        - ``lease_owner``/``lease_expires_at``: stamp the lease the
+          dispatching worker already holds, so it can drive the row
+          immediately (via ``engine.resume``) without a separate
+          lease-stamping statement. Compatible with ``start_parked`` —
+          a parked-but-self-leased row is invisible to every OTHER
+          worker's ``claim_due_runs`` until the lease lapses.
+        """
         now = created_at if created_at is not None else _now()
+        status: RunStatus = "parked" if start_parked else "running"
+        wake_at = now if start_parked else None
+        # Computed in Python rather than a SQL CASE: a CASE arm mixing a
+        # bare NULL literal with a $-param confuses asyncpg/Postgres's
+        # parameter type inference (it fell back to `text` for a
+        # TIMESTAMPTZ column) — passing the already-resolved value
+        # sidesteps that entirely.
+        claimed_at = now if lease_owner is not None else None
         pool = await self._pool()
         await pool.execute(
             "INSERT INTO workflow_runs (run_id, tenant_id, workflow_name, doc_json,"
-            " trigger_json, status, created_at, updated_at)"
-            " VALUES ($1, $2, $3, $4, $5, 'running', $6, $6)",
+            " trigger_json, status, wake_at, owner_id, lease_expires_at, claimed_at,"
+            " created_at, updated_at)"
+            " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)",
             run_id,
             self._write_tenant(),
             workflow_name,
             doc_json,
             json.dumps(trigger),
+            status,
+            wake_at,
+            lease_owner,
+            lease_expires_at,
+            claimed_at,
             now,
         )
 
@@ -330,19 +364,38 @@ class PostgresWorkflowStore:
             run_id,
         )
 
-    async def request_resume(self, run_id: str, *, force: bool) -> None:
+    async def request_resume(self, run_id: str, *, force: bool) -> bool:
         """Record resume intent; a worker claims it and clears the flag.
 
         Replaces run.resume queue events: the run row itself carries the
-        request, so resume shares the claim-due machinery."""
+        request, so resume shares the claim-due machinery.
+
+        Also matches the H11 orphan: ``status='running' AND
+        lease_expires_at IS NULL`` (a dispatch or drive crashed before
+        ever stamping — or after clearing — the lease; the row is
+        legitimately stuck, unreachable by ``claim_due_runs`` because it
+        isn't 'parked'). That case is nudged all the way to 'parked' +
+        resume-requested in the same statement, not just flagged, since
+        nothing else will ever move it off 'running'.
+
+        Returns whether a row actually matched — callers that used to
+        get a bare 202 with zero rows updated (H11) can now tell."""
         pool = await self._pool()
-        await pool.execute(
-            "UPDATE workflow_runs SET resume_requested_at = now(),"
-            " resume_force = $2, wake_at = COALESCE(wake_at, now()),"
-            " updated_at = now() WHERE run_id = $1 AND status = 'parked'",
+        tag = await pool.execute(
+            """
+            UPDATE workflow_runs
+            SET status = 'parked',
+                resume_requested_at = now(), resume_force = $2,
+                wake_at = COALESCE(wake_at, now()), updated_at = now()
+            WHERE run_id = $1
+              AND (status = 'parked'
+                   OR (status = 'running' AND lease_expires_at IS NULL))
+            """,
             run_id,
             force,
         )
+        # asyncpg command tags look like "UPDATE <n>".
+        return tag.rsplit(" ", 1)[-1] != "0"
 
     async def mark_llm_managed(self, run_id: str) -> None:
         """Flag a run as driven on the platform LLM credential. Set-only
@@ -363,6 +416,21 @@ class PostgresWorkflowStore:
             )
         )
 
+    async def is_orphaned_running(self, run_id: str) -> bool:
+        """The H11 crash window: ``status='running'`` with NO lease at
+        all — distinct from a normal in-flight run whose lease merely
+        expired (``reap_expired`` already handles that on its own
+        schedule). Used by a queue-event redelivery to decide whether
+        the run it already dispatched needs a nudge back to claimable
+        rather than a no-op (see ``hosted.dispatch``)."""
+        pool = await self._pool()
+        return bool(
+            await pool.fetchval(
+                "SELECT status = 'running' AND lease_expires_at IS NULL"
+                " FROM workflow_runs WHERE run_id = $1",
+                run_id,
+            )
+        )
 
     # -- usage metering ------------------------------------------------
 

@@ -6,6 +6,20 @@ task pool. A heartbeat task renews leases for everything in flight;
 losing a lease (0-row renew) cancels the local driving task — the run
 was reaped and another worker owns it now.
 
+``dispatch_event`` (see ``hosted.dispatch``) creates + leases + acks a
+webhook-triggered run BEFORE driving it, so nothing here ever drives
+while holding an unrenewed queue claim (C3) — the claim is done in a
+few statements; the run's own lease (renewed by the heartbeat below,
+same as any resumed run) owns the drive from then on.
+
+The heartbeat is fail-stop (H9): a DB error renewing leases no longer
+silently kills the heartbeat task while this worker keeps driving with
+leases nobody is renewing. After a few consecutive failures every
+active drive is cancelled (the same path as an ordinary lease loss) and
+``run_forever`` exits with an exception — a process supervisor restarts
+a clean worker rather than one that has quietly stopped protecting its
+runs.
+
 Events emitted while driving are scrubbed with the tenant's redactor
 and fanned out over LISTEN/NOTIFY so any serve instance's SSE clients
 see them.
@@ -33,7 +47,6 @@ from .lease import (
     ClaimedRun,
     claim_due_runs,
     heartbeat,
-    mark_running,
     reap_expired,
     release_run,
 )
@@ -46,6 +59,9 @@ _log = logging.getLogger(__name__)
 
 CAPTURE_LOGGER = "d3bs"
 
+#: H9: consecutive heartbeat-renewal failures before fail-stop.
+DEFAULT_HEARTBEAT_MAX_FAILURES = 3
+
 
 class HostedWorker:
     def __init__(
@@ -57,6 +73,7 @@ class HostedWorker:
         lease: timedelta = DEFAULT_LEASE,
         heartbeat_seconds: float = 15.0,
         grace: timedelta = DEFAULT_GRACE,
+        heartbeat_max_failures: int = DEFAULT_HEARTBEAT_MAX_FAILURES,
     ) -> None:
         master = os.environ.get("D3BS_MASTER_KEY")
         if not master:
@@ -68,13 +85,20 @@ class HostedWorker:
         self._lease = lease
         self._hb_seconds = heartbeat_seconds
         self._grace = grace
+        self._hb_max_failures = heartbeat_max_failures
         self.owner = f"{socket.gethostname()}:{os.getpid()}:{pysecrets.token_hex(2)}"
         self._active: dict[str, asyncio.Task[Any]] = {}
         self._tenant_redactors: dict[str, Any] = {}
         self._stopping = False
+        self._healthy = True
         self._cred_store: PostgresCredentialStore | None = None
         self._queue: PostgresWorkQueue | None = None
         self._pool: Any = None
+
+    @property
+    def healthy(self) -> bool:
+        """False once the heartbeat has fail-stopped (H9)."""
+        return self._healthy
 
     # -- lifecycle -----------------------------------------------------
 
@@ -109,6 +133,19 @@ class HostedWorker:
             known.append(runtime.config.llm.api_key)
         self._tenant_redactors[tenant_id] = SecretRedactor(known)
 
+    def _cancel_active(self, run_id: str, *, reason: str) -> None:
+        task = self._active.pop(run_id, None)
+        if task is not None and not task.done():
+            log_event(
+                _log, logging.WARNING, "worker.lease_lost",
+                run_id=run_id, owner=self.owner, reason=reason,
+            )
+            task.cancel()
+
+    def _cancel_all_active(self, *, reason: str) -> None:
+        for run_id in list(self._active):
+            self._cancel_active(run_id, reason=reason)
+
     # -- drives --------------------------------------------------------
 
     async def _drive_event(self, event: QueueEvent) -> None:
@@ -118,10 +155,11 @@ class HostedWorker:
         run_id_holder: list[str] = []
 
         async def on_run_started(run_id: str, runtime: Any) -> None:
+            # dispatch_event already created this run leased-and-acked
+            # in one insert (H11/C3) — nothing left to stamp here.
             run_id_holder.append(run_id)
             current_run_id.set(run_id)
             self._register_redactor(event.tenant_id, runtime)
-            await mark_running(self._pool, run_id, owner=self.owner, lease=self._lease)
             if getattr(runtime, "llm_managed", False):
                 await self._store.mark_llm_managed(run_id)
             self._active[run_id] = asyncio.current_task()  # type: ignore[assignment]
@@ -131,16 +169,18 @@ class HostedWorker:
                 event,
                 base_store=self._store,
                 cred_store=self._cred_store,
+                queue=self._queue,
                 owner=self.owner,
+                lease=self._lease,
                 on_run_started=on_run_started,
             )
-            assert event.event_seq is not None
-            await self._queue.ack(event.event_seq)
             log_event(
                 _log, logging.INFO, "worker.event_done",
                 run_id=result.run_id, status=result.status, owner=self.owner,
             )
         except DispatchError as exc:
+            # Nothing was ever created/acked for this event (DispatchError
+            # is raised before any run exists) — nack toward the DLQ.
             assert event.event_seq is not None
             await self._queue.nack(
                 event.event_seq, retry_in=timedelta(seconds=30), error=str(exc)
@@ -153,6 +193,15 @@ class HostedWorker:
             raise
         except Exception:
             _log.exception("worker.event_crashed")
+            # dispatch_event acks (or adopts-and-acks) the event before
+            # any drive starts, so by the time an exception surfaces
+            # here the queue side is very likely already durable; nack
+            # is still safe to attempt — it is a no-op unless the event
+            # is still 'claimed' (hosted.queue.PostgresWorkQueue.nack),
+            # so it can never reopen an already-acked/dead row. A run
+            # that crashed mid-drive keeps its own lease and is
+            # recovered via the normal claim_due_runs/reaper path, not
+            # via queue redelivery.
             if event.event_seq is not None:
                 await self._queue.nack(
                     event.event_seq, retry_in=timedelta(seconds=60), error="crash"
@@ -230,6 +279,9 @@ class HostedWorker:
         """One pass (the test seam, mirroring WakeScheduler.tick)."""
         assert self._queue is not None
         reaped = await reap_expired(self._pool, grace=self._grace)
+        # M14: poison claims (attempts exhausted, claim expired) never
+        # satisfy claim()'s reclaim predicate again — dead-letter them.
+        await self._queue.dead_letter_exhausted()
         free = max(0, self._concurrency - len(self._active))
         events: list[QueueEvent] = []
         runs: list[ClaimedRun] = []
@@ -249,22 +301,40 @@ class HostedWorker:
         return {"reaped": len(reaped), "events": len(events), "runs": len(runs)}
 
     async def _heartbeat_forever(self) -> None:
+        """H9: fail-stop instead of dying silently. A transient DB error
+        renewing leases is logged and retried on the next tick; after
+        ``self._hb_max_failures`` consecutive failures every active
+        drive is cancelled (same as an ordinary lease loss) and this
+        task raises, so ``run_forever`` can exit non-zero rather than
+        keep driving runs whose leases nobody is renewing."""
+        consecutive_failures = 0
         while True:
             await asyncio.sleep(self._hb_seconds)
             in_flight = list(self._active.keys())
             if not in_flight:
                 continue
-            renewed = await heartbeat(
-                self._pool, owner=self.owner, run_ids=in_flight, lease=self._lease
-            )
+            try:
+                renewed = await heartbeat(
+                    self._pool, owner=self.owner, run_ids=in_flight, lease=self._lease
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                consecutive_failures += 1
+                _log.exception(
+                    "worker.heartbeat_failed (consecutive=%d)", consecutive_failures
+                )
+                if consecutive_failures < self._hb_max_failures:
+                    continue
+                self._healthy = False
+                self._cancel_all_active(reason="heartbeat failing")
+                raise RuntimeError(
+                    f"heartbeat failed {consecutive_failures} consecutive times; "
+                    "leases may be unrenewed"
+                ) from exc
+            consecutive_failures = 0
             for run_id in set(in_flight) - renewed:
-                task = self._active.pop(run_id, None)
-                if task is not None:
-                    log_event(
-                        _log, logging.WARNING, "worker.lease_lost",
-                        run_id=run_id, owner=self.owner,
-                    )
-                    task.cancel()
+                self._cancel_active(run_id, reason="lease lost")
 
     async def run_forever(self) -> None:
         handler = await self._setup()
@@ -276,7 +346,18 @@ class HostedWorker:
                     await self.tick()
                 except Exception:
                     _log.exception("worker.tick_failed")
-                await asyncio.sleep(self._tick_seconds)
+                if hb_task.done():
+                    # Fail-stopped (H9) or otherwise finished — do not
+                    # keep ticking with an unmonitored heartbeat.
+                    break
+                # Sleep for tick_seconds, but wake early if the
+                # heartbeat task finishes — observing its completion is
+                # the point (rather than ignoring it, as before).
+                done, _pending = await asyncio.wait(
+                    {hb_task}, timeout=self._tick_seconds
+                )
+                if hb_task in done:
+                    break
         finally:
             hb_task.cancel()
             self._publisher_task.cancel()
@@ -292,6 +373,11 @@ class HostedWorker:
             )
             logging.getLogger(CAPTURE_LOGGER).removeHandler(handler)
             await self._store.close()
+
+        if not hb_task.cancelled():
+            hb_exc = hb_task.exception()
+            if hb_exc is not None:
+                raise hb_exc
 
     def stop(self) -> None:
         self._stopping = True

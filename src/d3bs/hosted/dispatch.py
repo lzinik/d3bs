@@ -2,24 +2,51 @@
 
 ``dispatch_event`` takes one claimed ``webhook.trigger`` event, builds
 the tenant's per-run runtime (audited credential resolves carry the
-run id), maps the delivery payload into run inputs, creates the run,
-and drives it. The caller (the PR5 worker loop; tests directly) acks
-on success and nacks with backoff on failure — a structurally bad
-event (unknown workflow, unmappable payload) is nacked toward the
+run id), maps the delivery payload into run inputs, creates the run
+ALREADY leased to this worker, and — in the SAME call — records the
+run id on the queue event and acks it. Only THEN does it drive the run
+(``engine.resume`` on the parked-at-start row it just created).
+
+This ordering is the fix for C3: a queue claim is held only for the
+brief "create + lease + ack" prelude, never for the drive, so a run
+that outlives the queue lease (an agent node that runs longer than the
+claim) can no longer be re-claimed and re-dispatched as a duplicate
+run. It closes H11 too: the run row is never 'running' (or, here,
+'parked'-and-about-to-run) without a lease for longer than one INSERT
+— see ``PostgresWorkflowStore.create_run``.
+
+On redelivery of an event that already carries a ``run_id`` (only
+reachable if something reopened an already-acked row — ``nack`` itself
+refuses to; see ``hosted.queue``), no new run is created: the existing
+run is adopted — nudged back to claimable if it needs it, otherwise
+left alone — and the event is re-acked. Per-tenant idempotency
+(``UNIQUE (tenant_id, event_id)`` on ``queue_events``) is unaffected —
+this is about redelivery of ONE already-queued event, not duplicate
+insertion.
+
+The caller (the worker loop; tests directly) still nacks a
+``DispatchError`` (a structurally bad event: unknown workflow,
+unmappable payload — raised before any run exists) toward the
 dead-letter budget rather than crash-looping.
 """
 
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from ..core.log import log_event
-from ..core.workflow.engine import start_run
+from ..core.workflow.engine import WorkflowEngineError
+from ..core.workflow.schema import WorkflowDoc
+from ..core.workflow.store_protocol import WorkflowStore
 from ..core.workflow.trigger_map import TriggerMapError, resolve_map
-from ..core.workflow.work_queue import QueueEvent
+from ..core.workflow.work_queue import QueueEvent, WorkQueue
 from ..tenant_runtime import build_tenant_runtime
+from .lease import DEFAULT_LEASE
 from .secrets import TenantCredentialStore
 from .store import PostgresWorkflowStore
 
@@ -36,19 +63,93 @@ class DispatchResult:
     status: str
 
 
+async def create_leased_run(
+    store: WorkflowStore,
+    doc: WorkflowDoc,
+    trigger: dict[str, Any],
+    *,
+    created_at: datetime | None = None,
+    start_parked: bool = False,
+    lease_owner: str | None = None,
+    lease_expires_at: datetime | None = None,
+) -> str:
+    """Like the engine's module-level ``start_run`` (same validation,
+    same run_id/doc_json construction) but creates the row already in
+    its final pre-drive state — parked and/or leased — in the SAME
+    insert (``store.create_run``'s additive kwargs), instead of a
+    follow-up statement a crash could land between (H11).
+
+    Kept here rather than added to ``engine.start_run`` so this file
+    stays the one place that owns the dispatch-time crash window;
+    ``engine.py`` is untouched.
+    """
+    missing = [k for k in doc.trigger.required_inputs() if k not in trigger]
+    if missing:
+        raise WorkflowEngineError(
+            f"missing required trigger inputs: {missing} (workflow {doc.workflow!r})"
+        )
+    payload = {**doc.trigger.defaults(), **trigger}
+    run_id = uuid.uuid4().hex
+    await store.create_run(
+        run_id=run_id,
+        workflow_name=doc.workflow,
+        doc_json=doc.model_dump_json(by_alias=True),
+        trigger=payload,
+        created_at=created_at,
+        start_parked=start_parked,
+        lease_owner=lease_owner,
+        lease_expires_at=lease_expires_at,
+    )
+    return run_id
+
+
+async def _adopt_redelivered(
+    base_store: PostgresWorkflowStore, tenant_id: str, run_id: str
+) -> str:
+    """A redelivered event already has a run — never create a second
+    one. Nudge it back to claimable if it's parked or orphaned (H11);
+    otherwise it's either being actively driven (valid lease) or
+    already terminal — no-op either way."""
+    scoped = base_store.scoped(tenant_id)
+    run = await scoped.get_run(run_id)
+    if run is None:
+        log_event(
+            _log, logging.WARNING, "dispatch.redelivery_unknown_run",
+            run_id=run_id, tenant_id=tenant_id,
+        )
+        return "unknown"
+    if run.status == "parked" or await base_store.is_orphaned_running(run_id):
+        await base_store.request_resume(run_id, force=False)
+        return "adopted"
+    return run.status
+
+
 async def dispatch_event(
     event: QueueEvent,
     *,
     base_store: PostgresWorkflowStore,
     cred_store: TenantCredentialStore,
+    queue: WorkQueue,
     owner: str,
+    lease: timedelta = DEFAULT_LEASE,
     on_run_started: Callable[[str, object], Awaitable[None]] | None = None,
 ) -> DispatchResult:
-    """``on_run_started(run_id, runtime)`` fires after the run row exists
-    and before the drive — the worker's hook for lease-stamping and
-    heartbeat registration."""
+    """``on_run_started(run_id, runtime)`` fires after the run row is
+    created, leased, and the event acked — the worker's hook for
+    heartbeat/redactor registration before the drive starts."""
     if event.kind != "webhook.trigger":
         raise DispatchError(f"unknown event kind {event.kind!r}")
+
+    if event.run_id is not None:
+        assert event.event_seq is not None
+        status = await _adopt_redelivered(base_store, event.tenant_id, event.run_id)
+        await queue.ack(event.event_seq)
+        log_event(
+            _log, logging.INFO, "dispatch.redelivery_adopted",
+            run_id=event.run_id, tenant_id=event.tenant_id, status=status,
+        )
+        return DispatchResult(run_id=event.run_id, status=status)
+
     workflow_name = event.payload.get("workflow_name")
     body = event.payload.get("body")
     if not isinstance(workflow_name, str) or not isinstance(body, dict):
@@ -84,45 +185,52 @@ async def dispatch_event(
         accessor=f"worker:{owner}",
     )
     try:
-        run_id = await start_run(runtime.store, doc, inputs)
+        run_id = await create_leased_run(
+            runtime.store,
+            doc,
+            inputs,
+            start_parked=True,
+            lease_owner=owner,
+            lease_expires_at=datetime.now(UTC) + lease,
+        )
+        # Record run_id + ack NOW — before any driving. A slow node
+        # (longer than the queue lease) can no longer cause this event
+        # to be re-claimed and re-dispatched as a duplicate run (C3):
+        # from here on the run is the durable unit, not the event.
+        assert event.event_seq is not None
+        await queue.ack(event.event_seq, run_id=run_id)
+        log_event(
+            _log, logging.INFO, "dispatch.run_started",
+            run_id=run_id, tenant_id=event.tenant_id,
+            workflow=workflow_name, event_id=event.event_id,
+        )
+
         if getattr(runtime, "llm_managed", False):
             # Admission control: a managed run over quota parks until
             # the billing period resets (visible, durable, auto-wakes
             # via the claim-due loop) instead of driving now.
-            from .billing import BillingService, quota_reason
+            from .billing import BillingService, next_reset, quota_reason
 
             billing = BillingService(await base_store._pool())
             detail = await billing.quota_error_if_exhausted(event.tenant_id)
             if detail is not None:
-                from datetime import UTC, datetime
-
-                from .billing import next_reset
-
                 now = datetime.now(UTC)
                 await base_store.park_run(
                     run_id, wake_at=next_reset(now), reason=quota_reason(now)
                 )
                 log_event(
-                    _log,
-                    logging.INFO,
-                    "dispatch.run_quota_parked",
-                    run_id=run_id,
-                    tenant_id=event.tenant_id,
-                    workflow=workflow_name,
+                    _log, logging.INFO, "dispatch.run_quota_parked",
+                    run_id=run_id, tenant_id=event.tenant_id, workflow=workflow_name,
                 )
                 return DispatchResult(run_id=run_id, status="parked")
+
         if on_run_started is not None:
             await on_run_started(run_id, runtime)
-        log_event(
-            _log,
-            logging.INFO,
-            "dispatch.run_started",
-            run_id=run_id,
-            tenant_id=event.tenant_id,
-            workflow=workflow_name,
-            event_id=event.event_id,
-        )
-        handle = await runtime.engine.execute(run_id)
+        # The row was created parked-at-start (with our lease already
+        # on it) — resume() picks that up via the same crash-window-zero
+        # path a reaped/reclaimed run uses, i.e. exactly how the worker
+        # drives every OTHER claimed run.
+        handle = await runtime.engine.resume(run_id)
         return DispatchResult(run_id=run_id, status=handle.status)
     finally:
         await runtime.aclose()

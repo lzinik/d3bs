@@ -200,26 +200,105 @@ lexical path. Web mode has no context store (the endpoints answer
 - Serve-mode API scrubbing is pattern-only; per-tenant known-literal
   scrubbing happens where events originate (the worker, which resolves
   the credentials — PR5).
-- The residual double-driver window: a worker stalled longer than
-  lease+grace is reaped and its run reclaimed; on waking it may
-  complete one more node before its next failed heartbeat cancels it.
-  The journal's per-`node_id:seq` idempotency and the global sequence
-  bound the blast radius to one non-idempotent action inside that
-  window; task-per-run sandboxing (docs/sandbox-decision.md) closes it
-  fully.
+- The residual double-driver window is now much narrower than it was:
+  a worker stalled longer than lease+grace is reaped and its run
+  reclaimed; on waking it may complete one more node before its next
+  failed heartbeat cancels it. The journal's per-`node_id:seq`
+  idempotency and the global sequence bound the blast radius to one
+  non-idempotent action inside that window; task-per-run sandboxing
+  (docs/sandbox-decision.md) closes it fully. (Phase0-0.3 removed a
+  *separate* window this used to share a name with — a webhook run
+  driven inside the queue claim, re-dispatched as a brand-new run every
+  claim lease period; see "Dispatch" below. What remains is only the
+  ordinary run-lease stall, same as a resumed run's.)
+- A queue-event redelivery landing between "run created + leased" and
+  "event acked" (a crash inside that narrow window, not a stalled
+  drive) can still produce a genuine duplicate run — bounded by the
+  same at-least-once tradeoff every step of this pipeline makes, not
+  eliminated by this PR. It is rare (one specific statement's failure
+  window, not a run's entire duration) and self-heals: the orphaned
+  leased-but-unacked-for row expires its own lease and becomes
+  claimable normally.
 - Global agent concurrency = workers × per-worker `--concurrency`.
+
+## Dispatch: the run is the durable unit, not the event
+
+A claimed `webhook.trigger` event used to be driven to completion
+*inside* the queue claim, with the event acked only afterward. Nothing
+ever renewed `queue_events.claim_expires_at` while that drive was in
+flight, so an agent node slower than the claim lease got re-claimed —
+by any worker, including the same one — and re-dispatched as a **new**
+run, repeating every lease period until the first ack finally landed.
+
+Fixed: `hosted.dispatch.dispatch_event` now creates the run **already
+parked-and-leased to itself** (`PostgresWorkflowStore.create_run`'s
+`start_parked`/`lease_owner`/`lease_expires_at` kwargs — one INSERT,
+not a create-then-stamp pair a crash could land inside), records the
+run id on the queue event, and **acks it — all before driving**. Only
+then does it call `engine.resume()` on that parked-at-start row, the
+same call path (and lease-loss cancellation, via the worker's
+`_active` registration and heartbeat) used to drive any other claimed
+run. Nothing in this pipeline drives while holding an unrenewed queue
+claim anymore — the claim's whole job is done in a handful of
+statements before the (possibly long) drive even starts.
+
+If an already-acked event somehow comes back for redelivery (its
+`run_id` is set — `nack` itself refuses to reopen a 'done' row, so
+this is only reachable if something else does), `dispatch_event` does
+not create a second run: it adopts the existing one, nudging it back
+to claimable if it is parked or orphaned (see below), and re-acks. Per
+tenant idempotency (`UNIQUE (tenant_id, event_id)`) is a separate
+mechanism and is unaffected.
+
+The API's synchronous trigger endpoint (`POST
+/api/workflows/{name}/trigger` in serve mode) had the same two-statement
+shape (`start_run` then a separate `make_claimable`) with the same
+crash window; it now creates the run `parked, wake_at=now()` in the
+one insert too.
+
+**Orphan recovery (H11).** A run row is never `running` (or
+parked-and-about-to-run) without a lease for longer than one INSERT —
+closed at the source above. As a second line of defense (a worker
+alive-but-crashing mid-drive can still leave a run `running` with its
+lease cleared by `release_run` before it re-parks or finalizes), the
+reaper additionally sweeps `status='running' AND lease_expires_at IS
+NULL`, aged past grace via `updated_at` (there is no lease timestamp to
+check in that case). `POST /runs/{id}/resume` → `request_resume` now
+matches this same orphan condition, not just `status='parked'`, and
+reports truthfully whether it changed anything — it used to return 202
+while updating zero rows for exactly this state.
+
+**Poison claims (M14).** A claimed row already at its attempts budget
+is excluded from the reclaim predicate (`AND attempts < max_attempts`)
+instead of being handed out forever once its claim expires; a sweep
+(`dead_letter_exhausted`, run every tick) moves such rows to `dead`,
+mirroring `nack`'s own dead-lettering.
+
+**Heartbeat fail-stop (H9).** The heartbeat loop used to have no
+try/except at all — one transient `asyncpg` error killed the task
+silently, and the worker kept driving with leases nobody was renewing
+until every run it held was reaped out from under it. It now retries
+transient failures, and after 3 consecutive failures cancels every
+active drive (the same path as an ordinary lease loss), marks the
+worker unhealthy, and raises — `run_forever` observes that (via
+`asyncio.wait` on the heartbeat task alongside the tick sleep, not a
+bare `asyncio.sleep`) and propagates the failure so a process
+supervisor restarts a clean worker instead of babysitting one that
+silently stopped protecting its runs.
 
 ## Execution topology
 
-Workers tick (default 5s): reap expired leases → claim queue events
-(webhook triggers → dispatch → engine) → claim due runs (elapsed
-timers + resume requests; resume intent rides the claim and is
-consumed by it). Leases (60s default) renew via batched heartbeats
-(15s); a failed renewal cancels the local drive — another worker owns
-the run now. Run events fan out over Postgres LISTEN/NOTIFY into every
-serve instance's SSE bus (payloads scrubbed with the tenant's redactor
-before publish; >7.5KB slimmed with `truncated: true` — the SSE
-snapshot-on-connect reconciles).
+Workers tick (default 5s): reap expired leases (+ orphan sweep) →
+dead-letter exhausted queue claims → claim queue events (webhook
+triggers → dispatch: create + lease + ack, THEN drive) → claim due
+runs (elapsed timers + resume requests; resume intent rides the claim
+and is consumed by it). Leases (60s default) renew via batched
+heartbeats (15s, fail-stop after 3 consecutive failures); a failed
+renewal cancels the local drive — another worker owns the run now. Run
+events fan out over Postgres LISTEN/NOTIFY into every serve instance's
+SSE bus (payloads scrubbed with the tenant's redactor before publish;
+>7.5KB slimmed with `truncated: true` — the SSE snapshot-on-connect
+reconciles).
 
 ## Adapter mappings (documented, not built)
 

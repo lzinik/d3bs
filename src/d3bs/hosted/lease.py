@@ -7,6 +7,19 @@ lease expired past a grace period to the claimable pool. Resume intent
 (``resume_requested_at``/``resume_force``, written by the serve API)
 rides the same claim — no separate queue events.
 
+A dispatching worker (``hosted.dispatch``) stamps the lease in the SAME
+insert that creates the run (``PostgresWorkflowStore.create_run`` with
+``lease_owner``/``lease_expires_at``), so ``running``/``parked``-and-
+leased rows never exist without a lease for longer than one statement
+— H11's crash window between "row created" and "row leased" is closed
+at the source. ``reap_expired`` still additionally sweeps rows that
+somehow end up ``running`` with NO lease at all (``lease_expires_at IS
+NULL``) — e.g. a worker process alive-but-crashing inside a drive after
+``set_run_status(..., "running")`` but before it re-parks or finalizes,
+whose ``finally`` still runs ``release_run`` and clears the lease.
+``updated_at`` (present since schema v1) stands in for "how long has
+this been sitting orphaned" since there is no lease timestamp to check.
+
 Residual double-driver window (documented in docs/hosted.md): a worker
 stalled longer than lease+grace can be reaped and its run reclaimed;
 when it wakes it may complete one more node before its next failed
@@ -108,33 +121,34 @@ async def reap_expired(
 ) -> list[str]:
     """Expired-lease 'running' rows go back to claimable 'parked'.
 
+    Two cases share one sweep:
+      - the ordinary one: a lease was stamped and it expired past grace.
+      - the orphan (H11): status is 'running' but ``lease_expires_at``
+        is NULL — nobody holds this run at all, and it will never
+        satisfy the ordinary case's ``< now() - grace`` check because
+        that compares against a timestamp that doesn't exist. Use
+        ``updated_at`` (present since schema v1) as the "how long has
+        this sat orphaned" clock instead, with the same grace window.
+
     ``wake_at`` is NULL while running (store invariant), so COALESCE
     re-wakes reclaimed runs immediately without clobbering a real timer.
     """
     rows = await pool.fetch(
         """
         UPDATE workflow_runs
-        SET status = 'parked', status_reason = 'lease expired; reclaimed',
+        SET status = 'parked',
+            status_reason = CASE
+                WHEN lease_expires_at IS NULL THEN 'orphaned (no lease); reclaimed'
+                ELSE 'lease expired; reclaimed'
+            END,
             wake_at = COALESCE(wake_at, now()),
             owner_id = NULL, lease_expires_at = NULL, updated_at = now()
-        WHERE status = 'running' AND lease_expires_at IS NOT NULL
-          AND lease_expires_at < now() - $1::interval
+        WHERE (status = 'running' AND lease_expires_at IS NOT NULL
+               AND lease_expires_at < now() - $1::interval)
+           OR (status = 'running' AND lease_expires_at IS NULL
+               AND updated_at < now() - $1::interval)
         RETURNING run_id
         """,
         grace,
     )
     return [r["run_id"] for r in rows]
-
-
-async def mark_running(
-    pool: asyncpg.Pool, run_id: str, *, owner: str, lease: timedelta = DEFAULT_LEASE
-) -> None:
-    """Stamp a freshly-created run (webhook dispatch path) with a lease
-    before driving it, so the reaper can recover a crashed dispatch."""
-    await pool.execute(
-        "UPDATE workflow_runs SET owner_id = $2, lease_expires_at = now() + $3::interval,"
-        " claimed_at = now(), updated_at = now() WHERE run_id = $1",
-        run_id,
-        owner,
-        lease,
-    )
