@@ -67,8 +67,13 @@ def _tool_errors[F: Callable[..., Coroutine[Any, Any, Any]]](fn: F) -> F:
     """Every tool body funnels errors through ToolError.
 
     mcp masks unhandled exceptions as 'Error executing tool X' with the
-    cause hidden — this wrapper preserves the message. Action errors keep
-    the engine's error contract text.
+    cause hidden — this wrapper preserves the message for the errors the
+    engine's contract already means the model to see (ActionError /
+    ActionEscalation / StateError). Anything else is an unmodelled
+    internal failure: only its type name reaches the model — the model is
+    an untrusted party across this boundary in export mode, and a raw
+    exception message can leak host paths, stack detail, or provider
+    response bodies. The full detail is logged server-side instead.
     """
 
     @wraps(fn)
@@ -79,8 +84,9 @@ def _tool_errors[F: Callable[..., Coroutine[Any, Any, Any]]](fn: F) -> F:
             raise
         except (ActionError, ActionEscalation, StateError) as e:
             raise ToolError(str(e)) from e
-        except Exception as e:  # keep the cause visible to the harness
-            raise ToolError(f"action raised: {e}") from e
+        except Exception as e:
+            _log.exception("tool %s raised an unmodelled exception", fn.__name__)
+            raise ToolError(f"internal error: {type(e).__name__}") from e
 
     return wrapper  # type: ignore[return-value]
 
@@ -91,9 +97,21 @@ def build_server(
     providers: dict[str, Any] | None = None,
     state: RunStateFile | None = None,
     registry: ActionRegistry | None = None,
+    workspace_root: str | Path | None = None,
     log_level: str = "ERROR",
 ) -> MCPServer:
-    """Assemble the sidecar. Every piece is injectable for tests."""
+    """Assemble the sidecar. Every piece is injectable for tests.
+
+    ``workspace_root`` pins the one subtree every ``workspace=<path>``
+    tool argument is allowed to resolve into (C1) — defaults to the
+    launch cwd, which is also where the pack's README tells the harness
+    to run from.
+    """
+    root = (
+        Path(workspace_root).expanduser().resolve()
+        if workspace_root is not None
+        else Path.cwd().resolve()
+    )
     if config is None:
         from ..workflow_runtime import resolve_config_lenient
 
@@ -147,7 +165,16 @@ def build_server(
         )
 
     async def _run(action: str, args: dict[str, Any], workspace: str | None = None) -> dict[str, Any]:
-        ws = HostWorkspace(Path(workspace)) if workspace else None
+        ws = None
+        if workspace:
+            try:
+                ws = HostWorkspace(Path(workspace), root=root)
+            except ValueError as e:
+                # HostWorkspace's own validation (missing dir / outside the
+                # pinned root) is a clear, model-actionable error, not an
+                # internal failure — surface it via the ActionError path so
+                # _tool_errors keeps the message instead of genericizing it.
+                raise ActionError(str(e)) from e
         result = await registry.execute(action, _ctx(action, ws), args)
         return result
 
@@ -357,26 +384,14 @@ def build_server(
             args["labels"] = labels
         return await _run("gitlab.create_mr", args)
 
-    @server.tool(
-        name="run_action",
-        description=(
-            "Escape hatch: run any registered d3bs action by name with raw "
-            "args (e.g. escalate.post_needs_human, gitlab.post_mr_comment). "
-            "Pass workspace=<path> for actions that need the working copy. "
-            "workspace.* actions are refused — the harness's own working "
-            "copy IS the workspace in export mode."
-        ),
-        structured_output=True,
-    )
-    @_tool_errors
-    async def run_action(
-        action: str, args: dict[str, Any], workspace: str | None = None
-    ) -> dict[str, Any]:
-        if action.startswith("workspace."):
-            raise ToolError(
-                "export packs run in the harness's own working copy; use the "
-                "git_*/push tools with a workspace path instead of workspace.*"
-            )
-        return await _run(action, args, workspace=workspace)
+    # NOTE: there used to be a `run_action` escape hatch here that ran any
+    # registered d3bs action by name with raw, model-supplied args. It was
+    # removed (C1): it forwarded unvalidated args straight to the
+    # registry, which is how an attacker-controlled `run_id` reached
+    # git_commit_all's shell string. Every action a pack legitimately
+    # needs is one of the curated tools above; anything else is not
+    # reachable from export mode (see export/runbook.py's non-curated
+    # branch, which tells the harness so explicitly instead of routing
+    # through an escape hatch).
 
     return server

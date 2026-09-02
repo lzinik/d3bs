@@ -44,6 +44,9 @@ def _server(tmp_path: Path, providers: dict[str, Any] | None = None):
         config=_config(),
         providers=providers if providers is not None else {"github": _github_mock()},
         state=RunStateFile(tmp_path / ".d3bs-run.json"),
+        # Pin the workspace root to tmp_path so tests' own repo dirs
+        # (always under tmp_path) resolve as "inside the root" (C1).
+        workspace_root=tmp_path,
     )
 
 
@@ -71,8 +74,12 @@ async def test_tool_inventory(tmp_path: Path) -> None:
         "validate_output", "checkpoint_init", "checkpoint_node", "checkpoint_read",
         "repo_check_mr", "repo_post_mr_comment", "jira_fetch_ticket",
         "jira_post_comment", "jira_link_mr", "git_create_branch",
-        "git_commit_all", "gitlab_push_branch", "gitlab_create_mr", "run_action",
+        "git_commit_all", "gitlab_push_branch", "gitlab_create_mr",
     } <= tools
+    # C1: the run_action escape hatch (raw action name + args forwarded
+    # straight to the registry) is gone — every action a pack needs is one
+    # of the 9 curated tools above.
+    assert "run_action" not in tools
 
 
 async def test_validate_output_ok_and_exact_bounce(tmp_path: Path) -> None:
@@ -215,26 +222,46 @@ async def test_git_tools_against_real_repo(tmp_path: Path) -> None:
         assert again.structured_content["already_committed"] is True
 
 
-async def test_run_action_escape_hatch_and_workspace_refusal(tmp_path: Path) -> None:
+async def test_run_action_is_not_a_callable_tool(tmp_path: Path) -> None:
+    """C1: the run_action escape hatch (raw action name + args forwarded
+    to the registry — how an attacker-controlled run_id reached
+    git_commit_all's shell string) was removed outright, not allowlisted."""
     gh = _github_mock()
     async with Client(_server(tmp_path, providers={"github": gh})) as client:
-        ok = await client.call_tool(
+        result = await client.call_tool(
             "run_action",
             {"action": "repo.post_mr_comment",
              "args": {"repo_host": "github.com", "repo_path": "a/b",
                       "mr_id": "1", "body": "hi"}},
         )
-        assert ok.structured_content["posted"] is True
+    assert result.is_error
+    assert "Unknown tool" in _text(result) or "run_action" in _text(result)
 
-        refused = await client.call_tool(
-            "run_action", {"action": "workspace.setup", "args": {}}
+
+async def test_git_tool_workspace_outside_pinned_root_refused(tmp_path: Path) -> None:
+    """C1: the sidecar pins a workspace root at startup; a workspace path
+    outside that root — however the harness's model came up with it — is
+    refused, not executed."""
+    root = tmp_path / "pack"
+    root.mkdir()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    import subprocess
+
+    subprocess.run(["git", "init", "-q"], cwd=outside, check=True, capture_output=True)
+
+    server = build_server(
+        config=_config(),
+        providers={"github": _github_mock()},
+        state=RunStateFile(root / ".d3bs-run.json"),
+        workspace_root=root,
+    )
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "git_create_branch", {"workspace": str(outside), "branch": "b"}
         )
-        assert refused.is_error
-        assert "harness's own working copy" in _text(refused)
-
-        unknown = await client.call_tool("run_action", {"action": "no.such", "args": {}})
-        assert unknown.is_error
-        assert "unknown action" in _text(unknown)
+    assert result.is_error
+    assert "outside the pinned root" in _text(result)
 
 
 async def test_git_tool_bad_workspace_path(tmp_path: Path) -> None:

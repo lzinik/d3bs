@@ -30,6 +30,15 @@ def main() -> None:
         default=None,
         help="Explicit d3bs YAML config path (default: lenient env resolution).",
     )
+    parser.add_argument(
+        "--workspace",
+        default=None,
+        help=(
+            "Pin every workspace=<path> tool argument to this directory and "
+            "its subtree (default: the launch cwd, i.e. run d3bs-runtime "
+            "from the pack directory as the README instructs)."
+        ),
+    )
     parser.add_argument("--verbose", action="store_true")
     ns = parser.parse_args()
 
@@ -44,9 +53,12 @@ def main() -> None:
 
         config = workflow_runtime.resolve_config_lenient(config_path=Path(ns.config))
 
+    workspace_root = Path(ns.workspace).resolve() if ns.workspace is not None else None
+
     server = build_server(
         config=config,
         state=RunStateFile(Path(ns.state_file).resolve()),
+        workspace_root=workspace_root,
         log_level="INFO" if ns.verbose else "ERROR",
     )
     server.run("stdio")

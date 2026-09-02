@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -114,3 +115,42 @@ async def test_read_before_init(state: RunStateFile) -> None:
 def test_current_run_id_sync(tmp_path: Path) -> None:
     state = RunStateFile(tmp_path / "s.json")
     assert state.current_run_id() is None
+
+
+async def test_generated_run_id_matches_shape_check(state: RunStateFile) -> None:
+    """Whatever the sidecar generates must satisfy the same regex
+    builtin_actions.git_commit_all validates ctx.run_id against (C1)."""
+    from d3bs.runtime.state import _RUN_ID_RE
+
+    s = await state.init("wf")
+    assert _RUN_ID_RE.match(s["run_id"])
+
+
+async def test_invalid_run_id_in_state_file_rejected(tmp_path: Path) -> None:
+    """C1: the harness's model can edit .d3bs-run.json; a run_id that
+    doesn't match the shape git_commit_all requires must be rejected on
+    load rather than silently handed to callers."""
+    path = tmp_path / ".d3bs-run.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 0,
+                "workflow": "wf",
+                "run_id": "x'; echo INJECTED; echo '",
+                "status": "running",
+                "trigger": {},
+                "limits": {},
+                "counts": {"node_executions": 0},
+                "nodes": {},
+                "history": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = RunStateFile(path)
+    with pytest.raises(StateError, match="invalid run_id"):
+        await state.read()
+    with pytest.raises(StateError, match="invalid run_id"):
+        await state.init("wf")
+    with pytest.raises(StateError, match="invalid run_id"):
+        state.current_run_id()

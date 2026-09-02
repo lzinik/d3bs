@@ -66,8 +66,10 @@ def test_ticket_to_mr_runbook_content() -> None:
     assert "test suite and linter" in text    # validator
     # workspace-bound curated tools mention the workspace arg
     assert "`git_create_branch`" in text and "working copy" in text
-    # escape hatch rendering for non-curated actions
-    assert 'run_action' in text and 'escalate.post_needs_human' in text
+    # non-curated actions are rendered as explicitly unavailable, not
+    # routed through a run_action escape hatch (removed — C1)
+    assert 'Not available in export mode' in text and 'escalate.post_needs_human' in text
+    assert 'run_action' not in text
     # agent nodes point at their cards
     assert "agents/implementer.md" in text
 

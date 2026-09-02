@@ -55,3 +55,16 @@ d3bs workflow export ci_babysitter --out ./pack
   your own git identity.
 - Budgets are restated as instructions and the sidecar **warns loudly**
   when the execution budget is exhausted (it never bricks mid-run).
+- **The sidecar's action surface is a fixed, curated set of tools** —
+  `repo_check_mr`, `repo_post_mr_comment`, `jira_fetch_ticket`,
+  `jira_post_comment`, `jira_link_mr`, `git_create_branch`,
+  `git_commit_all`, `gitlab_push_branch`, `gitlab_create_mr` — plus
+  `validate_output` and the `checkpoint_*` state tools. There is no
+  general "run any action by name" escape hatch: a workflow node whose
+  action isn't one of the above is not reachable in export mode, and the
+  runbook says so explicitly at that node instead of silently routing
+  around it.
+- `git_create_branch` / `git_commit_all` / `gitlab_push_branch` only ever
+  touch the directory `d3bs-runtime` was launched in (or the directory
+  named by its `--workspace` flag) and its subtree — a `workspace` path
+  outside that root is refused.

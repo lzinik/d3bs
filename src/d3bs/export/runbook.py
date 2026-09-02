@@ -16,8 +16,11 @@ from typing import Any
 from ..core.workflow.schema import EdgeSpec, NodeSpec, WorkflowDoc
 from .conditions_text import describe_condition
 
-#: doc action name -> curated runtime tool name. Anything else renders as
-#: the `run_action {action, args}` escape-hatch form.
+#: doc action name -> curated runtime tool name. Anything else is not
+#: reachable from export mode — the sidecar's `run_action` escape hatch
+#: (which forwarded raw model args straight to the action registry) was
+#: removed as a host shell-injection vector (C1); _action_node below
+#: tells the harness plainly instead of routing through it.
 CURATED_TOOLS: dict[str, str] = {
     "repo.check_mr": "repo_check_mr",
     "repo.post_mr_comment": "repo_post_mr_comment",
@@ -94,18 +97,24 @@ def _action_node(node: NodeSpec) -> list[str]:
             lines.append(
                 "  | `workspace` | the absolute path of your working copy |"
             )
-    else:
         lines.append(
-            f"Call the `run_action` tool with `action: \"{node.action}\"` and `args`:"
+            f"Then record it: `checkpoint_node {{node_id: \"{node.id}\", "
+            "status: \"ok\"|\"failed\", outputs: <the tool's result>}}`."
         )
-        lines.extend(_args_table(node.with_))
+        retry = _retry_line(node)
+        if retry:
+            lines.append(retry)
+        return lines
     lines.append(
-        f"Then record it: `checkpoint_node {{node_id: \"{node.id}\", "
-        "status: \"ok\"|\"failed\", outputs: <the tool's result>}}`."
+        f"**Not available in export mode.** The `{node.action}` action has "
+        "no runtime tool in the d3bs-runtime sidecar — only these are: "
+        f"{', '.join(sorted(CURATED_TOOLS.values()))}. Do not attempt this "
+        "step. Record it as `checkpoint_node "
+        f"{{node_id: \"{node.id}\", status: \"failed\", error: \"{node.action} "
+        "is not available in export mode\"}}` and follow the failure routing "
+        "below (or, if the routing does not cover this, stop and tell the "
+        "user this step needs to be done manually)."
     )
-    retry = _retry_line(node)
-    if retry:
-        lines.append(retry)
     return lines
 
 
