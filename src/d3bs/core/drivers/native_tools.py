@@ -134,6 +134,16 @@ def check_workspace_containment(
                 f"File tool {tool_name} targeted {resolved} (from {t!r}), "
                 f"which is outside the sandbox workspace {ws}."
             )
+        # H2: `.git/` is off-limits even inside the workspace (both read
+        # and write) — see the identical check in
+        # `core.hooks.guard_file_tools_to_workspace` for the rationale
+        # (rewriting `.git/config` or dropping a `.git/hooks/pre-push`
+        # that later runs on the host with the PAT in its environment).
+        if ".git" in Path(resolved).parts:
+            return (
+                f"File tool {tool_name} targeted {resolved} (from {t!r}): "
+                "access to .git internals is not allowed; use git commands."
+            )
     return None
 
 

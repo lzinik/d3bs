@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import shlex
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from .sandbox import Sandbox
@@ -184,6 +185,27 @@ def guard_file_tools_to_workspace(sandbox: Sandbox) -> PreToolUseHook:
                             f"File tool {tool_name} targeted {resolved} "
                             f"(from {t!r}), which is outside the sandbox "
                             f"workspace {workspace}."
+                        ),
+                    }
+                }
+            # H2: `.git/` is off-limits even inside the workspace, for both
+            # read and write tools. Writes there can rewrite `.git/config`
+            # (redirect the push target, add credential-stealing config) or
+            # drop a `.git/hooks/pre-push` that runs on the HOST with the
+            # PAT in its environment when `push_branch` later runs. Reads
+            # are denied too — `.git/config` briefly held a PAT during
+            # clone in older builds, and there's no legitimate reason for
+            # an agent to inspect git internals directly; git plumbing
+            # commands via Bash remain available for anything legitimate.
+            if ".git" in Path(resolved).parts:
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": (
+                            f"File tool {tool_name} targeted {resolved} "
+                            f"(from {t!r}): access to .git internals is not "
+                            "allowed; use git commands."
                         ),
                     }
                 }

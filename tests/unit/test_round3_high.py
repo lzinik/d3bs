@@ -289,13 +289,19 @@ async def test_h2_clone_scrubs_remote_url_in_git_config(tmp_path, monkeypatch) -
 
 
 async def test_h2_push_branch_uses_http_extraheader_from_host(tmp_path, monkeypatch) -> None:
-    """`push_branch` passes the token via `-c http.extraHeader` on a single
-    git invocation. The token is NEVER written to the repo's config."""
+    """`push_branch` (post phase-0.4 hardening) passes the token via an
+    env-scoped `GIT_CONFIG_*` triple — NEVER on argv, and NEVER via a
+    global `-c http.extraHeader`. It targets an explicit URL + refspec
+    (not the `origin` remote name), and runs with the hooks/credential-
+    helper/ssh/proxy/fsmonitor neutralised so a model-written
+    `.git/hooks/pre-push` in `workspace` cannot run with the PAT visible.
+    """
     from d3bs.core.config import AuthConfig, ProviderConfig
     from d3bs.core.providers import RepoRef
     from d3bs.core.providers.gitlab import GitLabClient
 
     git_invocations: list[list[str]] = []
+    git_envs: list[dict[str, str]] = []
 
     class _FakeProc:
         returncode = 0
@@ -305,6 +311,159 @@ async def test_h2_push_branch_uses_http_extraheader_from_host(tmp_path, monkeypa
 
     async def fake_subprocess_exec(*argv, **kwargs):
         git_invocations.append(list(argv))
+        git_envs.append(dict(kwargs.get("env") or {}))
+        return _FakeProc()
+
+    import d3bs.core.providers.gitlab as glmod
+
+    monkeypatch.setattr(glmod.asyncio, "create_subprocess_exec", fake_subprocess_exec)
+
+    TOKEN = "glpat\x2dPUSH1234567890abcdef"
+    client = GitLabClient(
+        ProviderConfig(
+            url="https://gitlab.example.com",
+            auth=AuthConfig(type="token", token=TOKEN),
+        )
+    )
+    repo = RepoRef(host="gitlab.example.com", namespace="team/foo", name="app")
+    await client.push_branch(repo, workspace=tmp_path, branch="d3bs/x-1")
+
+    assert len(git_invocations) == 1
+    argv = git_invocations[0]
+    combined = " ".join(argv)
+
+    # The token must NEVER appear on argv — not raw, not inside a
+    # `-c http.extraHeader=...` token, nowhere.
+    assert TOKEN not in combined
+    assert not any(a.startswith("http.extraHeader=") for a in argv)
+
+    # Explicit URL + explicit refspec, after `--`, not the `origin` name.
+    assert "--" in argv
+    dash_dash = argv.index("--")
+    assert argv[dash_dash + 1] == "https://gitlab.example.com/team/foo/app.git"
+    assert argv[dash_dash + 2] == "refs/heads/d3bs/x-1:refs/heads/d3bs/x-1"
+    assert "origin" not in argv
+    assert "-u" not in argv  # explicit-URL push can't set upstream to origin
+
+    # Hardening flags neutralise a model-written .git/hooks/.git/config.
+    assert "core.hooksPath=/dev/null" in argv
+    assert "credential.helper=" in argv
+    assert "core.sshCommand=" in argv
+    assert "http.proxy=" in argv
+    assert "core.fsmonitor=false" in argv
+
+    assert "-C" in argv and str(tmp_path) in argv
+    assert "push" in argv
+
+    # The credential lives in the env instead, scoped to our own host.
+    env = git_envs[0]
+    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://gitlab.example.com/.extraHeader"
+    assert env["GIT_CONFIG_VALUE_0"] == f"PRIVATE-TOKEN: {TOKEN}"
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert env["GIT_CONFIG_GLOBAL"] == "/dev/null"
+
+
+async def test_h2_push_branch_rejects_foreign_host(tmp_path) -> None:
+    """H1, applied to push: the client refuses to push to a repo whose
+    host doesn't match the credentials' configured GitLab host."""
+    from d3bs.core.config import AuthConfig, ProviderConfig
+    from d3bs.core.providers import ProviderError, RepoRef
+    from d3bs.core.providers.gitlab import GitLabClient
+
+    client = GitLabClient(
+        ProviderConfig(
+            url="https://gitlab.example.com",
+            auth=AuthConfig(type="token", token="glpat\x2dx1234567890abcdef"),
+        )
+    )
+    repo = RepoRef(host="attacker.example", namespace="team", name="app")
+    with pytest.raises(ProviderError, match="does not match"):
+        await client.push_branch(repo, workspace=tmp_path, branch="d3bs/x-1")
+
+
+async def test_h2_push_branch_rejects_bad_branch(tmp_path) -> None:
+    """H3: an unvalidated refspec never reaches git argv."""
+    from d3bs.core.config import AuthConfig, ProviderConfig
+    from d3bs.core.providers import ProviderError, RepoRef
+    from d3bs.core.providers.gitlab import GitLabClient
+
+    client = GitLabClient(
+        ProviderConfig(
+            url="https://gitlab.example.com",
+            auth=AuthConfig(type="token", token="glpat\x2dx1234567890abcdef"),
+        )
+    )
+    repo = RepoRef(host="gitlab.example.com", namespace="team", name="app")
+    with pytest.raises(ProviderError):
+        await client.push_branch(repo, workspace=tmp_path, branch=":main")
+
+
+async def test_h2_fetch_origin_uses_env_credential_and_checks_origin_host(
+    tmp_path, monkeypatch
+) -> None:
+    """`fetch_origin` verifies the cache dir's existing `origin` URL host
+    before attaching credentials, and attaches them via env, not argv."""
+    from d3bs.core.config import AuthConfig, ProviderConfig
+    from d3bs.core.providers.gitlab import GitLabClient
+
+    calls: list[list[str]] = []
+    envs: list[dict[str, str]] = []
+
+    class _FakeProc:
+        def __init__(self, *, returncode: int = 0, stdout: bytes = b"") -> None:
+            self.returncode = returncode
+            self._stdout = stdout
+
+        async def communicate(self):
+            return self._stdout, b""
+
+    async def fake_subprocess_exec(*argv, **kwargs):
+        calls.append(list(argv))
+        envs.append(dict(kwargs.get("env") or {}))
+        if "get-url" in argv:
+            return _FakeProc(stdout=b"https://gitlab.example.com/team/foo/app.git\n")
+        return _FakeProc()
+
+    import d3bs.core.providers.gitlab as glmod
+
+    monkeypatch.setattr(glmod.asyncio, "create_subprocess_exec", fake_subprocess_exec)
+
+    TOKEN = "glpat\x2dFETCH1234567890abcdef"
+    client = GitLabClient(
+        ProviderConfig(
+            url="https://gitlab.example.com",
+            auth=AuthConfig(type="token", token=TOKEN),
+        )
+    )
+    await client.fetch_origin(tmp_path)
+
+    assert len(calls) == 2
+    assert "get-url" in calls[0]
+    fetch_argv = calls[1]
+    assert TOKEN not in " ".join(fetch_argv)
+    assert "core.hooksPath=/dev/null" in fetch_argv
+    assert "origin" in fetch_argv
+
+    fetch_env = envs[1]
+    assert fetch_env["GIT_CONFIG_KEY_0"] == "http.https://gitlab.example.com/.extraHeader"
+    assert fetch_env["GIT_CONFIG_VALUE_0"] == f"PRIVATE-TOKEN: {TOKEN}"
+
+
+async def test_h2_fetch_origin_rejects_foreign_origin_host(tmp_path, monkeypatch) -> None:
+    """If the cache dir's `origin` somehow points at a different host than
+    our configured GitLab host, refuse to attach the credential."""
+    from d3bs.core.config import AuthConfig, ProviderConfig
+    from d3bs.core.providers import ProviderError
+    from d3bs.core.providers.gitlab import GitLabClient
+
+    class _FakeProc:
+        returncode = 0
+
+        async def communicate(self):
+            return b"https://attacker.example/team/foo/app.git\n", b""
+
+    async def fake_subprocess_exec(*argv, **kwargs):
         return _FakeProc()
 
     import d3bs.core.providers.gitlab as glmod
@@ -314,21 +473,11 @@ async def test_h2_push_branch_uses_http_extraheader_from_host(tmp_path, monkeypa
     client = GitLabClient(
         ProviderConfig(
             url="https://gitlab.example.com",
-            auth=AuthConfig(type="token", token="glpat\x2dPUSH1234567890abcdef"),
+            auth=AuthConfig(type="token", token="glpat\x2dx1234567890abcdef"),
         )
     )
-    repo = RepoRef(host="gitlab.example.com", namespace="team/foo", name="app")
-    await client.push_branch(repo, workspace=tmp_path, branch="d3bs/x-1")
-
-    assert len(git_invocations) == 1
-    argv = git_invocations[0]
-    # Must use `-c http.extraHeader=PRIVATE-TOKEN: <token>`.
-    combined = " ".join(argv)
-    assert "-c" in argv
-    assert "http.extraHeader=PRIVATE-TOKEN: glpat\x2dPUSH1234567890abcdef" in combined
-    # And must run `-C <workspace> push -u origin <branch>`.
-    assert "-C" in argv and str(tmp_path) in argv
-    assert "push" in argv and "-u" in argv and "origin" in argv and "d3bs/x-1" in argv
+    with pytest.raises(ProviderError, match="does not match"):
+        await client.fetch_origin(tmp_path)
 
 
 async def test_h2_clone_error_redacts_token_in_message(tmp_path, monkeypatch) -> None:

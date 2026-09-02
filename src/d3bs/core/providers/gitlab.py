@@ -30,7 +30,17 @@ from pydantic import TypeAdapter
 
 from ..config import ProviderConfig
 from ..http_retry import request_with_retry
-from . import MR, RepoProvider, RepoRef, ReviewComment
+from . import (
+    MR,
+    ProviderError,
+    RepoProvider,
+    RepoRef,
+    ReviewComment,
+    host_of,
+    require_host_match,
+    validate_branch_name,
+    validate_mr_id,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -46,13 +56,35 @@ _GIT_ENV_ALLOWLIST = frozenset(
         "LC_ALL",
         # Force-set below:
         # "GIT_TERMINAL_PROMPT"
+        # "GIT_CONFIG_NOSYSTEM"
+        # "GIT_CONFIG_GLOBAL"
     }
+)
+
+# Hardening flags applied to every git invocation that touches a workspace
+# the agent may have written to (H2). `core.hooksPath=/dev/null` neutralises
+# a model-written `.git/hooks/pre-push` (etc.); `credential.helper=` and
+# `core.sshCommand=` stop a rewritten `.git/config` from redirecting auth
+# through an attacker binary; `http.proxy=` blocks a config-set proxy from
+# seeing the request; `core.fsmonitor=false` disables an fsmonitor hook.
+_GIT_HARDENING_ARGS = (
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "credential.helper=",
+    "-c", "core.sshCommand=",
+    "-c", "http.proxy=",
+    "-c", "core.fsmonitor=false",
 )
 
 
 def _minimal_git_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k in _GIT_ENV_ALLOWLIST}
     env["GIT_TERMINAL_PROMPT"] = "0"
+    # H2: a model-written `.git/config` cannot smuggle in a `[include]` or an
+    # `insteadOf` from the user/system config, and can't lean on a system-
+    # wide config either — every config source but this process's explicit
+    # `-c` flags and `GIT_CONFIG_*` env vars is neutralised.
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     return env
 
 
@@ -233,6 +265,19 @@ class GitLabClient(RepoProvider):
         self._client = client
         self._auth = _auth_for(config)
         self._token = config.auth.token  # kept for clone URL auth
+        # H1: the ONLY host this client will ever send credentials to. For
+        # GitLab the API host and the repo host are the same (self-hosted
+        # GitLab serves both `/api/v4/...` and the web UI off one host).
+        self._configured_host = host_of(config.url)
+
+    def _check_host(self, repo: RepoRef) -> None:
+        """H1: refuse to act on a repo whose host we don't hold credentials
+        for. Called at the top of every method that takes a `RepoRef` —
+        before any network I/O or subprocess — so every caller (engine
+        actions, the legacy orchestrator, the export sidecar) inherits the
+        guard regardless of how it reached this client.
+        """
+        require_host_match(repo, self._configured_host, provider_name="GitLab")
 
     async def aclose(self) -> None:
         if self._client is not None:
@@ -269,12 +314,20 @@ class GitLabClient(RepoProvider):
         the token via `http.extraHeader` on a host-level git invocation that
         the sandbox (and therefore the LLM) never sees.
         """
+        self._check_host(repo)
         if not self._token:
             raise ValueError("GitLab clone requires a token in the ProviderConfig.")
+        if branch is not None:
+            branch = validate_branch_name(branch)
 
         bare_url = _bare_https_url(repo)
         auth_url = _auth_url_from_bare(bare_url, self._token)
 
+        # No `_GIT_HARDENING_ARGS` here: `dest` does not exist yet, so there
+        # is no agent-written `.git/hooks/` or `.git/config` for this
+        # invocation to be tricked by (that's the H2 threat push_branch and
+        # fetch_origin guard against, on a workspace the agent has had a
+        # chance to write to). `_minimal_git_env()` still applies below.
         argv = ["git", "clone", "--quiet"]
         if branch is not None:
             argv += ["--branch", branch]
@@ -290,34 +343,85 @@ class GitLabClient(RepoProvider):
             label="git remote set-url",
         )
 
+    def _credential_env(self) -> dict[str, str]:
+        """H2: attach the PAT via a per-host `http.extraHeader` in the
+        environment, not on the argv (argv is visible to any other process
+        on the host reading `/proc/<pid>/cmdline`, and to anything logging
+        the command). Scoping the config key to `https://<host>/` (rather
+        than the bare `http.extraHeader` used previously) means the header
+        is only attached to requests to our own configured host — even if a
+        rewritten `.git/config` later adds a second remote or an
+        `insteadOf` rewrite, this env var doesn't hand the token to it.
+        """
+        assert self._token  # checked by callers before this is used
+        return {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"http.https://{self._configured_host}/.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"PRIVATE-TOKEN: {self._token}",
+        }
+
     async def push_branch(
         self,
         repo: RepoRef,
         workspace: Path,
         branch: str,
     ) -> None:
-        """Push a branch from the host — token stays out of the sandbox.
+        """Push a branch from the host — token stays out of the sandbox
+        AND out of argv.
 
-        Since we stripped the token from `.git/config` after clone (see
-        `clone` above), a plain `git push` would fail with 401. We re-attach
-        the token only on this single invocation via `-c http.extraHeader`,
-        from the orchestrator (host) — the sandbox / LLM never see it.
+        H2: `workspace` is the agent's own working tree — the sandbox's
+        file guards deny writes under `.git/`, but defence in depth assumes
+        that guard can be bypassed some other way (e.g. a symlink dropped
+        before the guard existed, or a future driver that forgets to wire
+        it up). So this push:
+
+        - targets an explicit URL built from *our own configured host* +
+          `repo.path` (not the `origin` remote, whose URL lives in a file
+          the agent could in principle have rewritten to point somewhere
+          else, or to add an `insteadOf` redirect);
+        - pushes an explicit `refs/heads/<b>:refs/heads/<b>` refspec after
+          `--`, so `branch` can never be parsed as an option or a
+          delete/force refspec (H3 also validates it before we get here);
+        - attaches the PAT via `GIT_CONFIG_*` env vars scoped to our host,
+          never as a `-c` argv token;
+        - runs with `core.hooksPath=/dev/null` and friends
+          (`_GIT_HARDENING_ARGS`) so a model-written `.git/hooks/pre-push`
+          does not execute with the PAT in its environment.
+
+        Residual: a model-written `.git/config` could still add a
+        `url.<our-base-url>.insteadOf <anything>` rewrite that fires even
+        on an explicit URL push — `GIT_CONFIG_NOSYSTEM`/`GIT_CONFIG_GLOBAL`
+        in `_minimal_git_env()` don't touch the *repo-local* config. The
+        actual fix for that is denying agents write access to `.git/` at
+        all (`guard_file_tools_to_workspace` / `check_workspace_containment`,
+        both updated alongside this).
+
+        Does not pass `-u`: `-u` sets the branch's upstream to whatever
+        remote name you pushed to, but we no longer push to a remote name
+        (`origin`) — we push to an explicit URL, and git has no concept of
+        "set upstream to a bare URL". Nothing downstream relies on the
+        local branch having an upstream (this workspace is torn down after
+        the run), so dropping it is a straight simplification, not a
+        feature loss.
         """
+        self._check_host(repo)
+        branch = validate_branch_name(branch)
         if not self._token:
             raise ValueError("GitLab push requires a token in the ProviderConfig.")
 
+        push_url = _bare_https_url(repo)
+        refspec = f"refs/heads/{branch}:refs/heads/{branch}"
         argv = [
             "git",
             "-C",
             str(workspace),
-            "-c",
-            f"http.extraHeader=PRIVATE-TOKEN: {self._token}",
+            *_GIT_HARDENING_ARGS,
             "push",
-            "-u",
-            "origin",
-            branch,
+            "--",
+            push_url,
+            refspec,
         ]
-        await self._run_git(argv, label="git push")
+        await self._run_git(argv, label="git push", extra_env=self._credential_env())
 
     async def fetch_origin(
         self,
@@ -326,17 +430,28 @@ class GitLabClient(RepoProvider):
         prune: bool = True,
         refspec: str | None = None,
     ) -> None:
-        """Fetch ``origin`` from the host, injecting the PAT via header.
+        """Fetch ``origin`` from the host, injecting the PAT via a
+        host-scoped env var (never argv, never a global git-config key).
 
         Companion to :meth:`clone` and :meth:`push_branch`. Used by the
         warm-clone cache (:mod:`d3bs.core.cache.clone_cache`) to keep
         a cached working tree up to date without having to re-clone.
 
-        Same security posture as ``push_branch``: the PAT is attached via
-        ``-c http.extraHeader=...`` for this single invocation only; the
-        cached repo's ``.git/config`` still has the bare URL (no creds
-        on disk, no creds visible to any sandbox that later copies the
-        directory).
+        Unlike :meth:`push_branch`, this keeps targeting the named
+        ``origin`` remote rather than an explicit URL: ``git fetch`` needs
+        ``origin``'s configured refspec (``+refs/heads/*:refs/remotes/
+        origin/*``) to populate the ``origin/<branch>`` remote-tracking
+        refs that :func:`clone_cache._reset_hard_to_default` resets
+        against — an anonymous URL fetch would only populate ``FETCH_HEAD``.
+        This is safe here in a way it would not be for push: the cache
+        directory this runs against is host-managed only (never a live
+        agent sandbox), so the "agent rewrote `.git/config`" threat that
+        motivates ``push_branch``'s explicit-URL design does not apply.
+
+        As defence in depth we still verify the *existing* `origin` URL's
+        host matches our configured host before attaching any credential —
+        so a cache directory that somehow ended up pointed at the wrong
+        host never gets the PAT.
 
         Parameters
         ----------
@@ -357,6 +472,9 @@ class GitLabClient(RepoProvider):
             ``self._token`` is empty — fetch needs authentication for
             private GitLab repos, and our cache use case is always
             private.
+        ProviderError:
+            The existing `origin` remote's host doesn't match the
+            configured GitLab host.
         RuntimeError:
             Underlying ``git fetch`` failed; error message is
             token-redacted before being raised.
@@ -364,12 +482,20 @@ class GitLabClient(RepoProvider):
         if not self._token:
             raise ValueError("GitLab fetch requires a token in the ProviderConfig.")
 
+        origin_url = await self._origin_url(workspace)
+        origin_host = host_of(origin_url)
+        if origin_host != self._configured_host:
+            raise ProviderError(
+                f"origin remote host {origin_host!r} (from {workspace}) does "
+                f"not match the configured GitLab host "
+                f"{self._configured_host!r}; refusing to attach credentials"
+            )
+
         argv = [
             "git",
             "-C",
             str(workspace),
-            "-c",
-            f"http.extraHeader=PRIVATE-TOKEN: {self._token}",
+            *_GIT_HARDENING_ARGS,
             "fetch",
         ]
         if prune:
@@ -377,15 +503,46 @@ class GitLabClient(RepoProvider):
         argv.append("origin")
         if refspec:
             argv.append(refspec)
-        await self._run_git(argv, label="git fetch")
+        await self._run_git(argv, label="git fetch", extra_env=self._credential_env())
 
-    async def _run_git(self, argv: list[str], *, label: str) -> None:
-        """Run a git subprocess with the minimal env + token-redacted errors."""
+    async def _origin_url(self, workspace: Path) -> str:
+        """Read the existing `origin` remote URL from `<workspace>/.git/config`
+        (no credentials expected — `clone` always leaves it bare). Used by
+        `fetch_origin` to verify the host before attaching a credential.
+        """
+        proc = await asyncio.create_subprocess_exec(
+            "git", "-C", str(workspace), "remote", "get-url", "origin",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=_minimal_git_env(),
+        )
+        stdout, stderr = await proc.communicate()
+        if proc.returncode != 0:
+            msg = stderr.decode("utf-8", errors="replace")
+            raise RuntimeError(f"git remote get-url origin failed: {msg.strip()}")
+        return stdout.decode("utf-8", errors="replace").strip()
+
+    async def _run_git(
+        self,
+        argv: list[str],
+        *,
+        label: str,
+        extra_env: dict[str, str] | None = None,
+    ) -> None:
+        """Run a git subprocess with the minimal env + token-redacted errors.
+
+        `extra_env` carries the per-invocation credential (H2: env, never
+        argv) — merged over `_minimal_git_env()` so `GIT_CONFIG_NOSYSTEM`/
+        `GIT_CONFIG_GLOBAL` stay in effect for credentialed calls too.
+        """
+        env = _minimal_git_env()
+        if extra_env:
+            env.update(extra_env)
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=_minimal_git_env(),
+            env=env,
         )
         _, stderr = await proc.communicate()
         if proc.returncode != 0:
@@ -422,6 +579,7 @@ class GitLabClient(RepoProvider):
             label (`d3bs`, `needs-human`) is pre-provisioned on each
             project and a missing one is non-fatal.
         """
+        self._check_host(repo)
         client = self._get_client()
         path = f"/api/v4/projects/{_project_path(repo)}/merge_requests"
         title_full = f"Draft: {title}" if draft else title
@@ -458,8 +616,13 @@ class GitLabClient(RepoProvider):
         title: str | None = None,
         body: str | None = None,
     ) -> MR:
+        self._check_host(repo)
+        mr_id = validate_mr_id(mr_id)
         client = self._get_client()
-        path = f"/api/v4/projects/{_project_path(repo)}/merge_requests/{mr_id}"
+        path = (
+            f"/api/v4/projects/{_project_path(repo)}/merge_requests/"
+            f"{quote(mr_id, safe='')}"
+        )
         payload: dict[str, Any] = {}
         if title is not None:
             payload["title"] = title
@@ -481,8 +644,13 @@ class GitLabClient(RepoProvider):
         *,
         only_unresolved: bool = True,
     ) -> list[ReviewComment]:
+        self._check_host(repo)
+        mr_id = validate_mr_id(mr_id)
         client = self._get_client()
-        path = f"/api/v4/projects/{_project_path(repo)}/merge_requests/{mr_id}/discussions"
+        path = (
+            f"/api/v4/projects/{_project_path(repo)}/merge_requests/"
+            f"{quote(mr_id, safe='')}/discussions"
+        )
         all_discussions: list[dict[str, Any]] = []
         next_path: str | None = path + "?per_page=100"
         while next_path:
@@ -536,6 +704,8 @@ class GitLabClient(RepoProvider):
         comment: ReviewComment,
         body: str,
     ) -> None:
+        self._check_host(repo)
+        mr_id = validate_mr_id(mr_id)
         if not comment.discussion_id:
             raise ValueError(
                 "Cannot reply to comment without discussion_id (likely a general "
@@ -543,8 +713,9 @@ class GitLabClient(RepoProvider):
             )
         client = self._get_client()
         path = (
-            f"/api/v4/projects/{_project_path(repo)}/merge_requests/{mr_id}"
-            f"/discussions/{comment.discussion_id}/notes"
+            f"/api/v4/projects/{_project_path(repo)}/merge_requests/"
+            f"{quote(mr_id, safe='')}/discussions/"
+            f"{quote(str(comment.discussion_id), safe='')}/notes"
         )
         resp = await request_with_retry(
             lambda: client.post(path, json={"body": body}),
@@ -558,8 +729,13 @@ class GitLabClient(RepoProvider):
         mr_id: str,
         body: str,
     ) -> None:
+        self._check_host(repo)
+        mr_id = validate_mr_id(mr_id)
         client = self._get_client()
-        path = f"/api/v4/projects/{_project_path(repo)}/merge_requests/{mr_id}/notes"
+        path = (
+            f"/api/v4/projects/{_project_path(repo)}/merge_requests/"
+            f"{quote(mr_id, safe='')}/notes"
+        )
         resp = await request_with_retry(
             lambda: client.post(path, json={"body": body}),
             label=f"gitlab mr_comment {mr_id}",
@@ -590,10 +766,12 @@ class GitLabClient(RepoProvider):
         Returns ``None`` when the MR has no pipeline yet (common right
         after MR creation, before push triggers the first build).
         """
+        self._check_host(repo)
+        mr_id = validate_mr_id(mr_id)
         client = self._get_client()
         path = (
             f"/api/v4/projects/{_project_path(repo)}/merge_requests/"
-            f"{mr_id}/pipelines"
+            f"{quote(mr_id, safe='')}/pipelines"
         )
 
         def _get() -> Any:
@@ -620,10 +798,13 @@ class GitLabClient(RepoProvider):
         ``source_branch...target_branch`` and counting the returned commits
         (these are commits in target NOT in source).
         """
+        self._check_host(repo)
+        mr_id = validate_mr_id(mr_id)
         client = self._get_client()
         # Fetch the MR to learn source/target branch names.
         mr_path = (
-            f"/api/v4/projects/{_project_path(repo)}/merge_requests/{mr_id}"
+            f"/api/v4/projects/{_project_path(repo)}/merge_requests/"
+            f"{quote(mr_id, safe='')}"
         )
 
         def _get_mr() -> Any:
@@ -671,9 +852,12 @@ class GitLabClient(RepoProvider):
         The followup MergeReadiness task uses this to decide between
         terminate / noop / auto-merge.
         """
+        self._check_host(repo)
+        mr_id = validate_mr_id(mr_id)
         client = self._get_client()
         path = (
-            f"/api/v4/projects/{_project_path(repo)}/merge_requests/{mr_id}"
+            f"/api/v4/projects/{_project_path(repo)}/merge_requests/"
+            f"{quote(mr_id, safe='')}"
         )
 
         def _get() -> Any:

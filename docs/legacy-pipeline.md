@@ -383,12 +383,21 @@ The invariant:
    to the bare HTTPS form with `git remote set-url`.
 2. **Inside the sandbox:** the working tree + `.git/config` contain no
    credentials. The LLM can `cat .git/config` or `Read` any file and
-   will see no token.
-3. **Push** (host): Re-attaches the token on a single git invocation via
-   `-c http.extraHeader=PRIVATE-TOKEN: <TOKEN>` — this flag is process-
-   local, not written to config. Runs on the host, not in the container.
+   will see no token — and both file-tool guards deny `.git/` outright
+   regardless (phase-0.4 hardening, below).
+3. **Push** (host): targets an explicit `https://<configured-host>/<path>.git`
+   URL + an explicit `refs/heads/<b>:refs/heads/<b>` refspec (never the
+   `origin` remote name, whose URL lives in a file the agent could in
+   principle have rewritten), with the token attached via a per-host
+   `GIT_CONFIG_KEY_0=http.https://<host>/.extraHeader` **environment**
+   variable — never on argv, never a bare/global `http.extraHeader`. Runs
+   with `-c core.hooksPath=/dev/null -c credential.helper= -c
+   core.sshCommand= -c http.proxy= -c core.fsmonitor=false` so a
+   model-written `.git/hooks/pre-push` cannot run with the PAT visible.
+   Runs on the host, not in the container.
 
-See [`src/d3bs/core/providers/gitlab.py:144-211`](../src/d3bs/core/providers/gitlab.py).
+See [`src/d3bs/core/providers/gitlab.py`](../src/d3bs/core/providers/gitlab.py)
+(`GitLabClient.push_branch`, `_credential_env`, `_GIT_HARDENING_ARGS`).
 
 ### 4.5 `known_secrets` scrubber
 
@@ -430,6 +439,14 @@ S1 is a defence against that specific cross-host credential leak.
 
 Identical check in `handle_comments`, see
 [`src/d3bs/orchestrator.py:596-602`](../src/d3bs/orchestrator.py).
+
+Phase 0.4 pushed the same check down into `GitLabClient`/`GitHubClient`
+themselves (`_check_host`, called at the top of every method that takes a
+`RepoRef`) — the orchestrator's S1 check and the workflow path's
+`ProviderRouter` are still the first line of defence, but a client that
+enforces its own configured host means every caller (engine actions, the
+export sidecar, any future entry point) gets the guarantee even if it
+forgets to check first.
 
 ### 4.7 Correlation-id logger (daemon-readiness)
 
@@ -995,8 +1012,9 @@ Module: [`src/d3bs/core/cache/clone_cache.py`](../src/d3bs/core/cache/clone_cach
    (via `GitLabClient.clone()` — same path as before, same credential
    scrub). Status: `miss`.
 2. If the cache is present and valid → `git fetch` (via the new
-   `GitLabClient.fetch_origin()`, which uses `http.extraHeader` — no
-   credentials ever land in `.git/config`) + `git reset --hard
+   `GitLabClient.fetch_origin()`, which attaches the PAT via a per-host
+   `GIT_CONFIG_*` environment triple — no credentials ever land in
+   `.git/config`, and none appear on argv) + `git reset --hard
    origin/<default_branch>`. Status: `hit`. With `refresh=True`,
    status is `refresh` for observability.
 3. If the cache looks valid but the fetch/reset fails mid-sync →
@@ -1021,8 +1039,10 @@ the rebuild path.
 
 - The cache's `.git/config` has the bare URL only (no PAT) — scrubbed
   by `GitLabClient.clone()`'s post-clone step.
-- `fetch_origin()` injects the PAT via `-c http.extraHeader=...` on
-  the single invocation only.
+- `fetch_origin()` injects the PAT via a per-host `GIT_CONFIG_KEY_0=
+  http.https://<host>/.extraHeader` environment variable, only after
+  verifying the cache dir's existing `origin` URL host matches the
+  configured GitLab host.
 - `copy_into()` runs on the host with a minimised env (`PATH`, `HOME`,
   `LANG`, `LC_ALL`) via explicit `asyncio.create_subprocess_exec` —
   no shell, no attacker-controllable env vars, no `LD_PRELOAD`.
