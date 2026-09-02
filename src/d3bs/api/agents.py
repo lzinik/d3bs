@@ -39,13 +39,21 @@ AGENT_NAME_RE = r"^[a-z][a-z0-9_]{0,63}$"
 
 #: Short blurbs for the native (file/shell) tools; recorders and
 #: run_tests take theirs from toolcore's TOOL_DESCRIPTIONS.
+#: Every one of these requires a workspace sandbox — the driver refuses to
+#: start the run otherwise — and is guard-hooked to the workspace
+#: automatically whenever it's whitelisted; that guarding is structural
+#: (computed from the tool list itself), not something the agent's own
+#: `hooks:` block has to declare.
 _NATIVE_TOOL_BLURBS: dict[str, str] = {
-    "Read": "Read files in the workspace.",
-    "Write": "Create/overwrite files in the workspace.",
-    "Edit": "Targeted string edits in workspace files.",
-    "Glob": "Find files by pattern.",
-    "Grep": "Search file contents.",
-    "Bash": "Run shell commands (hook-routed into the sandbox).",
+    "Read": "Read files in the workspace (requires a sandbox).",
+    "Write": "Create/overwrite files in the workspace (requires a sandbox).",
+    "Edit": "Targeted string edits in workspace files (requires a sandbox).",
+    "Glob": "Find files by pattern (requires a sandbox).",
+    "Grep": "Search file contents (requires a sandbox).",
+    "Bash": (
+        "Run shell commands — automatically routed into the sandbox "
+        "container (requires a sandbox)."
+    ),
 }
 
 

@@ -23,6 +23,7 @@ from claude_agent_sdk import ResultMessage
 
 from d3bs.core.agent_loader import AgentSpec
 from d3bs.core.pipeline import StageSpec
+from d3bs.core.sandbox import ExecResult, Sandbox
 from d3bs.core.stage_runner import (
     DefaultStageRunner,
     _make_precompact_hook,
@@ -69,6 +70,28 @@ def _agent_spec() -> AgentSpec:
         tools=["Read"],
         hooks={},  # type: ignore[arg-type]
     )
+
+
+class _StubSandbox(Sandbox):
+    """`Read` in the agent's whitelist now requires a bound sandbox (C2:
+    the driver refuses to start otherwise) — a minimal double suffices
+    since `sdk_query` is faked in every test here."""
+
+    async def start(self) -> str:
+        return "cid"
+
+    async def exec(self, command: str, timeout: float = 60.0, env=None) -> ExecResult:  # noqa: ARG002
+        return ExecResult(0, "", "")
+
+    def workspace_path(self) -> str:
+        return "/tmp/ws"
+
+    @property
+    def container_id(self) -> str | None:
+        return "cid"
+
+    async def destroy(self) -> None:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -125,7 +148,9 @@ async def test_token_usage_propagated_in_stage_result() -> None:
         yield _result_msg(usage=usage)
 
     runner = DefaultStageRunner(sdk_query=fake_query)
-    stage_result = await runner(_stage_spec(), _agent_spec(), inputs={}, sandbox=None)
+    stage_result = await runner(
+        _stage_spec(), _agent_spec(), inputs={}, sandbox=_StubSandbox()
+    )
 
     assert stage_result.status == "ok"
     assert stage_result.token_usage == usage

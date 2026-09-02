@@ -27,7 +27,7 @@ if TYPE_CHECKING:  # SDK types for annotations only — never imported at runtim
     from claude_agent_sdk import Message, ResultMessage
 
 from .agent_loader import AgentSpec
-from .handler_registry import RuntimeContext, build_hooks
+from .handler_registry import RuntimeContext, build_hooks, build_structural_hooks
 from .log import log_event
 from .pipeline import StageResult, StageSpec
 from .sandbox import Sandbox
@@ -39,6 +39,63 @@ _log = logging.getLogger(__name__)
 # Type alias for the injectable SDK query function. Quoted subscript so
 # the alias evaluates without the optional SDK installed.
 SdkQueryFn = Callable[..., AsyncIterator["Message"]]
+
+
+# ----------------------------------------------------------------------------
+#  C2: the deny-by-default tool surface
+# ----------------------------------------------------------------------------
+
+# Denylist snapshot of Claude Code / Claude Agent SDK built-in tool names.
+# `claude_agent_sdk` is a thin Python wrapper over the Claude Code CLI
+# subprocess and does not publish an authoritative enumeration of the
+# CLI's built-in tools anywhere importable — this list is maintained by
+# hand. If the CLI ships a new built-in tool, it is reachable by any
+# agent until this constant is extended (fail-open on unknown tools is
+# an accepted gap; `can_use_tool` below is the backstop for it).
+SDK_BUILTIN_TOOLS: frozenset[str] = frozenset(
+    {
+        "Bash",
+        "BashOutput",
+        "KillShell",
+        "Read",
+        "Write",
+        "Edit",
+        "MultiEdit",
+        "NotebookEdit",
+        "Glob",
+        "Grep",
+        "LS",
+        "WebFetch",
+        "WebSearch",
+        "Task",
+        "TodoWrite",
+        "ExitPlanMode",
+    }
+)
+
+# Tools that require a live sandbox to run safely. Bash-family tools
+# execute host-capable commands; Write/Edit-family tools mutate the
+# filesystem. Read-only file tools (Read/Glob/Grep/LS) are included too —
+# recommendation from the C2 review: without a sandbox, `cwd` falls back
+# to the d3bs process's own working directory on the host, so there is
+# nowhere safe to contain them. An agent that genuinely needs read-only
+# file access with no workspace is a config error, not a silently
+# host-scoped run.
+_SANDBOX_REQUIRED_TOOLS: frozenset[str] = frozenset(
+    {
+        "Bash",
+        "BashOutput",
+        "KillShell",
+        "Read",
+        "Write",
+        "Edit",
+        "MultiEdit",
+        "NotebookEdit",
+        "Glob",
+        "Grep",
+        "LS",
+    }
+)
 
 
 # ----------------------------------------------------------------------------
@@ -104,9 +161,41 @@ class DefaultStageRunner:
         Applied when `AgentSpec.model is None`. Usually sourced from
         `DevflowConfig.default_model`.
     permission_mode:
-        Passed through to `ClaudeAgentOptions`. Defaults to `"bypassPermissions"`
-        because the sandbox + hooks + whitelist ARE the permission model —
-        adding interactive approvals on top would break daemon operation.
+        Passed through to `ClaudeAgentOptions`. Defaults to `"default"`.
+        The enforced permission model (C2 fix) has three independent
+        layers, all computed by this driver from the agent's tool
+        whitelist — never opt-in per agent:
+
+          1. `disallowed_tools` = every known SDK built-in tool
+             (`SDK_BUILTIN_TOOLS`) minus the agent's whitelist. A
+             disallowed tool is removed from the model's context
+             entirely — it cannot be called regardless of permission
+             mode. This is the primary enforcement point and it holds
+             even if `permission_mode="bypassPermissions"` is passed
+             explicitly (disallowed_tools is independent of permission
+             mode).
+          2. `can_use_tool` denies anything not in the whitelist (or
+             one of d3bs's own `mcp__d3bs__*` tools) for the callback
+             cases `disallowed_tools` doesn't cover — chiefly a tool
+             name that isn't in `SDK_BUILTIN_TOOLS` yet. Per the SDK's
+             own docs this callback is *not* invoked for tool calls
+             already pre-approved via `allowed_tools` or via
+             `permission_mode="bypassPermissions"` — with `tools`
+             listed bare (no `(...)` specifier) in `allowed_tools`, as
+             this driver does, every whitelisted call is pre-approved
+             and skips the callback. So under `permission_mode="default"`
+             the callback fires only for the residual case above, and
+             under `permission_mode="bypassPermissions"` it never fires
+             at all (the SDK emits `CanUseToolShadowedWarning`).
+          3. Structural guard hooks (`route_bash_to_sandbox`,
+             `guard_file_tools_to_workspace`, `scrub_secrets`) are
+             injected whenever the corresponding tool family is
+             whitelisted, regardless of what the agent's own `hooks:`
+             declares — see `handler_registry.build_structural_hooks`.
+
+        `permission_mode="bypassPermissions"` remains reachable only by
+        passing it explicitly to this constructor (never the default);
+        doing so does NOT bypass layers 1 or 3, only layer 2.
     sdk_query:
         Injected async iterator factory. Defaults to the real SDK entry point;
         tests pass a fake.
@@ -124,7 +213,7 @@ class DefaultStageRunner:
         self,
         *,
         default_model: str = "claude-sonnet-5",
-        permission_mode: str = "bypassPermissions",
+        permission_mode: str = "default",
         sdk_query: SdkQueryFn | None = None,
         include_assistant_text: bool = False,
         known_secrets: list[str] | None = None,
@@ -182,6 +271,26 @@ class DefaultStageRunner:
                 error=f"stage {stage.id!r} prompt re-render failed: {e}",
             )
 
+        # C2 fix, item 4: refuse to start the SDK at all when the agent
+        # whitelists a sandbox-requiring tool but no sandbox is bound.
+        # This is the backstop for callers that don't go through the
+        # legacy pipeline's own `StageSpec.needs_sandbox` precondition
+        # (`core/pipeline.py`) — notably the AI builder (`core/builder.py`)
+        # and the canvas copilot (`core/builder_chat.py`), which both call
+        # this driver directly with `sandbox=None`. Both currently only
+        # whitelist `mcp__d3bs__*` recorder/session tools, so this never
+        # fires for them today; it exists so a future change to either
+        # can't silently reach Bash/Write/Edit on the host.
+        needed_tools = sorted(_SANDBOX_REQUIRED_TOOLS & set(rendered_spec.tools))
+        if sandbox is None and needed_tools:
+            return StageResult(
+                status="failed",
+                error=(
+                    f"agent {rendered_spec.name!r} requires a workspace sandbox "
+                    f"for tools {needed_tools}"
+                ),
+            )
+
         runtime_ctx = RuntimeContext(
             sandbox=sandbox,
             known_secrets=list(self._known_secrets),
@@ -190,6 +299,27 @@ class DefaultStageRunner:
             hooks = build_hooks(rendered_spec, runtime_ctx)
         except Exception as e:  # noqa: BLE001 — bubble up as stage failure
             return StageResult(status="failed", error=f"hook binding failed: {e}")
+
+        # C2 fix, item 3: structural guard hooks, computed from the tool
+        # list itself and additive to whatever `hooks:` already declared
+        # (de-duplicated by handler name so a declared
+        # `route_bash_to_sandbox` isn't wrapped a second time). Safe to
+        # call now — the refusal above guarantees `sandbox is not None`
+        # whenever `rendered_spec.tools` contains a Bash/file tool, which
+        # is the only case `build_structural_hooks` needs a sandbox for.
+        declared_handlers = {
+            ref.handler for refs in rendered_spec.hooks.values() for ref in refs
+        }
+        try:
+            structural_hooks = build_structural_hooks(
+                list(rendered_spec.tools),
+                runtime_ctx,
+                declared_handlers=declared_handlers,
+            )
+        except Exception as e:  # noqa: BLE001 — bubble up as stage failure
+            return StageResult(status="failed", error=f"hook binding failed: {e}")
+        for event, matchers in structural_hooks.items():
+            hooks[event] = [*hooks.get(event, []), *matchers]
 
         capture = ToolCallCapture()
         # S1/T1: only register the tools this agent actually whitelists. Keeps
@@ -233,12 +363,42 @@ class DefaultStageRunner:
             Literal["default", "acceptEdits", "plan", "bypassPermissions"],
             self._permission_mode,
         )
+
+        # C2 fix, item 1: everything the SDK knows how to call natively,
+        # minus what this agent actually whitelists, is removed from the
+        # model's context entirely (`disallowed_tools` — not merely
+        # unapproved). `mcp__d3bs__*` tool names are never in
+        # `SDK_BUILTIN_TOOLS`, so recorder/session tools are unaffected.
+        disallowed_tools = sorted(SDK_BUILTIN_TOOLS - set(rendered_spec.tools))
+
+        # C2 fix, item 2: the allow-set for `can_use_tool` mirrors exactly
+        # what's passed as `allowed_tools` below (whitelist + this
+        # session's own MCP tools).
+        allowed_tool_names = list(rendered_spec.tools) + [
+            f"mcp__d3bs__{t.name}" for t in self._extra_tools
+        ]
+        allowed_tool_set = set(allowed_tool_names)
+
+        async def _can_use_tool(
+            tool_name: str, tool_input: dict[str, Any], ctx: Any
+        ) -> Any:  # noqa: ARG001 — tool_input/ctx required by SDK signature
+            if tool_name in allowed_tool_set:
+                return sdk.PermissionResultAllow()
+            return sdk.PermissionResultDeny(
+                message=(
+                    f"d3bs: {tool_name!r} is not in this agent's tool "
+                    "whitelist; denied by the driver's default-deny "
+                    "permission policy."
+                ),
+            )
+
         options = ClaudeAgentOptions(
             system_prompt=rendered_spec.prompt,
             # Session tools ride the permission whitelist under their
             # full MCP names — the second enforcement point.
-            allowed_tools=list(rendered_spec.tools)
-            + [f"mcp__d3bs__{t.name}" for t in self._extra_tools],
+            allowed_tools=allowed_tool_names,
+            disallowed_tools=disallowed_tools,
+            can_use_tool=cast(Any, _can_use_tool),
             mcp_servers=mcp_servers,
             model=rendered_spec.model or self._default_model,
             permission_mode=permission_mode,
@@ -341,7 +501,7 @@ class DefaultStageRunner:
         )
 
 
-__all__ = ["DefaultStageRunner"]
+__all__ = ["DefaultStageRunner", "SDK_BUILTIN_TOOLS"]
 
 
 # Vendor-explicit alias: the Claude-Agent-SDK driver behind the neutral
