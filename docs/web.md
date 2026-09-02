@@ -11,8 +11,10 @@ d3bs web                       # FastAPI backend + engine + scheduler (:8787)
 pnpm dev                       # the d3bs-web Next.js app (:3000)
 ```
 
-Open http://localhost:3000/app, paste the API token that `d3bs web`
-printed (also in `~/.local/state/d3bs/web_token`), and you have:
+Open http://localhost:3000/app, paste the API token — `d3bs web` prints
+it the first time it generates one; after that it only prints the token
+*file* path (`~/.local/state/d3bs/web_token`, 0600), and you re-run with
+`--show-token` if you need the value echoed again — and you have:
 dashboard + runs list, a live run monitor, workflow CRUD with a YAML
 editor and a React Flow visual editor (typed per-node inspectors,
 budget/trigger editors, validation errors anchored on the canvas), an

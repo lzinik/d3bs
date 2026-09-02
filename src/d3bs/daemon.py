@@ -4,7 +4,11 @@ Boots the FastAPI webhook server + asyncio worker pool, wires them together,
 and handles SIGTERM/SIGINT for graceful shutdown.
 
 Usage (from CLI or directly):
-    await run_daemon(config, host="0.0.0.0", port=8080, workers=3)
+    await run_daemon(config, host="127.0.0.1", port=8080, workers=3)
+
+`host` defaults to loopback-only. Accepting external webhooks needs either
+a reverse proxy in front (see docs/deployment.md) or an explicit
+`host="0.0.0.0"` from the caller.
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ _log = logging.getLogger(__name__)
 async def run_daemon(
     config: DevflowConfig,
     *,
-    host: str = "0.0.0.0",
+    host: str = "127.0.0.1",
     port: int = 8080,
     workers: int = 3,
     db_dir: Path | None = None,
@@ -42,7 +46,9 @@ async def run_daemon(
     config:
         Loaded DevflowConfig.
     host:
-        Bind address for the HTTP server.
+        Bind address for the HTTP server. Defaults to loopback-only; pass
+        "0.0.0.0" (or front it with a reverse proxy) to accept external
+        webhooks.
     port:
         TCP port for the HTTP server.
     workers:

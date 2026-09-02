@@ -30,8 +30,8 @@ pytest tests/unit -q
 pytest tests/ -q
 
 # A single file or test:
-pytest tests/unit/core/test_config.py -q
-pytest tests/unit/core/test_config.py::test_config_from_env -q
+pytest tests/unit/test_config.py -q
+pytest tests/unit/test_config.py::test_config_from_env -q
 ```
 
 `pytest-asyncio` is configured in `auto` mode — async tests don't need
@@ -94,7 +94,7 @@ CI (lint + unit tests + security scan) must pass before merge.
   `{{ optional_var | default(false) }}` — see `tasks/lessons.md` L8.
 - **No untrimmed secrets in logs.** The `scrub_secrets` PostToolUse
   hook handles known token shapes; if you add a new provider, add
-  detectors in `core/security/scrub.py`.
+  detectors in `src/d3bs/core/secret_scrubber.py`.
 
 ## Where to ask
 

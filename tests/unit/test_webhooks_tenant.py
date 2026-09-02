@@ -166,7 +166,7 @@ async def test_bad_token_and_suspended_404(app: FastAPI) -> None:
 
 
 async def test_wrong_signature_401(app: FastAPI) -> None:
-    raw, headers = _signed(BODY, secret="the-wrong-secret-0123456789")
+    raw, headers = _signed(BODY, secret="the-wrong-secret-0123456789")  # gitleaks:allow
     async with _client(app) as client:
         resp = await client.post(
             "/webhooks/github/wt-acme", content=raw, headers=headers
