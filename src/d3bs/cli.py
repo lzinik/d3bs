@@ -1358,6 +1358,29 @@ def tenant_webhook_url(
 # ---------------------------------------------------------------------------
 
 
+def _web_token_lines(
+    *, token: str, token_file: Path, show_token: bool, token_existed: bool
+) -> list[str]:
+    """Startup lines describing the bearer token.
+
+    The token value itself is never echoed to stdout/logs except:
+      - the very first time it's generated (first-run UX — there's no
+        other way for the operator to learn it yet), or
+      - when the operator explicitly passes ``--show-token``.
+    Otherwise only the token file path is printed; the file is 0600 and
+    the operator can read it directly, or re-run with ``--show-token``.
+    """
+    if show_token or not token_existed:
+        return [
+            f"API token (Authorization: Bearer ...): {token}",
+            f"token file: {token_file}",
+        ]
+    return [
+        f"token file: {token_file}",
+        "hint: pass --show-token to print the token value here.",
+    ]
+
+
 @app.command()
 def web(
     host: str = typer.Option("127.0.0.1", "--host", help="Bind address."),
@@ -1367,6 +1390,13 @@ def web(
     overrides_dir: Path | None = typer.Option(None, "--overrides", help="Agent overrides directory."),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
     log_format: str = typer.Option("text", "--log-format", help="Log output format: text (default) or json.", envvar="D3BS_LOG_FORMAT"),
+    show_token: bool = typer.Option(
+        False,
+        "--show-token",
+        help="Print the bearer token value to stdout. Otherwise only the "
+        "token file path is printed (the value still prints automatically "
+        "the first time the token is generated).",
+    ),
 ) -> None:
     """Serve the d3bs web API (engine + scheduler in-process).
 
@@ -1396,13 +1426,16 @@ def web(
         )
         raise typer.Exit(code=2) from None
 
+    token_existed = token_path().is_file()
     token = load_or_create_token()
     api_app = create_app(
         config_path=config_path, db_path=db, overrides_dir=overrides_dir, token=token
     )
     typer.secho(f"d3bs web API on http://{host}:{port}", fg=typer.colors.GREEN)
-    typer.echo(f"API token (Authorization: Bearer ...): {token}")
-    typer.echo(f"token file: {token_path()}")
+    for line in _web_token_lines(
+        token=token, token_file=token_path(), show_token=show_token, token_existed=token_existed
+    ):
+        typer.echo(line)
     typer.echo("note: this process runs the wake scheduler — don't run `d3bs workflow watch` alongside it.")
 
     uv_config = uvicorn.Config(api_app, host=host, port=port, log_config=None)
@@ -1423,7 +1456,12 @@ app.add_typer(daemon_app, name="daemon")
 
 @daemon_app.command()
 def start(
-    host: str = typer.Option("0.0.0.0", "--host", help="Bind address."),
+    host: str = typer.Option(
+        "127.0.0.1",
+        "--host",
+        help="Bind address. Defaults to loopback-only; pass --host 0.0.0.0 "
+        "(or put a reverse proxy in front) to accept external webhooks.",
+    ),
     port: int = typer.Option(
         8080, "--port", envvar="D3BS_DAEMON_PORT", help="TCP port."
     ),

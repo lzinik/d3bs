@@ -181,8 +181,11 @@ Whatever proxy you use, three rules are non-negotiable:
 
 1. **Don't strip request bodies** — Jira's HMAC is over the raw bytes.
 2. **Don't rewrite URLs** — webhook paths are exact.
-3. **TLS is on the proxy, not the daemon** — the daemon binds on
-   `127.0.0.1`. Never bind it on `0.0.0.0` and expose it directly.
+3. **TLS is on the proxy, not the daemon** — `d3bs daemon start` binds
+   `127.0.0.1` by default for exactly this reason. Put a reverse proxy in
+   front (as above); only pass `--host 0.0.0.0` explicitly if you
+   understand you're exposing the daemon directly, unproxied and without
+   TLS.
 
 ---
 

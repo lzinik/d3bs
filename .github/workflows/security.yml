@@ -44,9 +44,13 @@ jobs:
           pip install pip-audit
 
       - name: Audit installed deps
-        # Build the wheel + dev deps into a venv so we audit the EXACT
-        # closure d3bs runs with, not whatever ambient env happens to be
-        # on the runner.
+        # Build the wheel + every optional extra into a venv so we audit
+        # the EXACT closure d3bs can run with, not whatever ambient env
+        # happens to be on the runner. `[dev,claude,postgres]` is the real
+        # union of everything d3bs ships: the claude-agent-sdk driver and
+        # the hosted/postgres extra (asyncpg, cryptography) each pull in
+        # their own transitive deps that a `[dev]`-only install never
+        # installed, so they were previously never audited at all.
         #
         # We run pip-audit in two passes:
         #   1. Against pyproject.toml directly (`-r pyproject.toml`-style
@@ -58,8 +62,7 @@ jobs:
         #      deps mode) which doesn't re-resolve.
         run: |
           python -m venv .audit-venv
-          .audit-venv/bin/pip install -e ".[dev]"
-          .audit-venv/bin/pip install fastapi httpx
+          .audit-venv/bin/pip install -e ".[dev,claude,postgres]"
           # Drop the editable d3bs line — pip-audit shouldn't re-resolve
           # the project from a private git URL.
           .audit-venv/bin/pip freeze \

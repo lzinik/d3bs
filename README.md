@@ -69,7 +69,8 @@ d3bs init
 
 # 3. Start the control plane and open the editor
 d3bs web
-# → http://127.0.0.1:8787  (prints the API token to log in with)
+# → http://127.0.0.1:8787  (prints the API token on first run only;
+#   after that, use --show-token or read ~/.local/state/d3bs/web_token)
 ```
 
 From the web app: create a workflow from the template gallery, **describe

@@ -330,7 +330,7 @@ jobs:
     # to the matrix. This single aggregate check stays stable across matrix
     # changes. Mark it required in repo settings instead of the matrix jobs.
     name: ci-success
-    needs: [lint, hadolint, test, test-postgres, test-no-sdk, cli-smoke, build-sandbox]
+    needs: [lint, hadolint, typecheck, test, test-postgres, test-no-sdk, cli-smoke, build-sandbox]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -338,6 +338,7 @@ jobs:
         run: |
           echo "lint=${{ needs.lint.result }}"
           echo "hadolint=${{ needs.hadolint.result }}"
+          echo "typecheck=${{ needs.typecheck.result }}"
           echo "test=${{ needs.test.result }}"
           echo "test-postgres=${{ needs.test-postgres.result }}"
           echo "test-no-sdk=${{ needs.test-no-sdk.result }}"
@@ -345,6 +346,7 @@ jobs:
           echo "build-sandbox=${{ needs.build-sandbox.result }}"
           if [[ "${{ needs.lint.result }}" != "success" ]] \
              || [[ "${{ needs.hadolint.result }}" != "success" ]] \
+             || [[ "${{ needs.typecheck.result }}" != "success" ]] \
              || [[ "${{ needs.test.result }}" != "success" ]] \
              || [[ "${{ needs.test-postgres.result }}" != "success" ]] \
              || [[ "${{ needs.test-no-sdk.result }}" != "success" ]] \
