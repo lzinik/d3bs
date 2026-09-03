@@ -52,8 +52,10 @@ current_tenant_id: ContextVar[str | None] = ContextVar("d3bs_api_tenant_id", def
 
 #: A run row's terminal statuses — duplicated (not imported) from
 #: ``api/runs.py`` to avoid an import cycle; keep in sync with
-#: ``runs.TERMINAL_STATUSES``.
-TERMINAL_RUN_STATUSES: tuple[str, ...] = ("done", "failed", "escalated")
+#: ``runs.TERMINAL_STATUSES``. PR 2.3: 'cancelled' is terminal too — the
+#: SSE stream must treat it as a `done` frame, not keep the connection
+#: open waiting for a run that will never produce another event.
+TERMINAL_RUN_STATUSES: tuple[str, ...] = ("done", "failed", "escalated", "cancelled")
 
 #: Sentinel ``event`` value for a synthetic snapshot frame pushed
 #: through the bus outside the normal engine-event flow — currently
