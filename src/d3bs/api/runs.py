@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -33,6 +34,40 @@ def store_for(request: Request) -> WorkflowStore:
 
 
 _store = store_for
+
+#: M8 belt-and-braces: how long a tenant's read-path redactor stays
+#: cached before `_redactor_for` re-resolves it from the credential
+#: store — mirrors the principal cache TTL in api/auth.py.
+_REDACTOR_CACHE_TTL_SECONDS = 30.0
+
+
+async def _redactor_for(request: Request) -> Any:
+    """The redactor to apply on the read path.
+
+    Web mode: the process-global redactor (provider tokens + the LLM
+    key + the web token — see api/app.py). Serve mode: a short-lived,
+    tenant-scoped redactor built from the credential store. Write-time
+    scrubbing in the worker (hosted/worker.py) is the primary defense
+    for serve mode — this is the second line: it also catches rows
+    written before that fix shipped, or by any path that bypassed the
+    worker's scrub hook.
+    """
+    if request.app.state.mode != "serve":
+        return request.app.state.redactor
+    principal = request.state.principal
+    cache: dict[str, tuple[Any, float]] = request.app.state.tenant_redactor_cache
+    now = time.monotonic()
+    hit = cache.get(principal.tenant_id)
+    if hit is not None and hit[1] > now:
+        return hit[0]
+    from ..core.secret_scrubber import SecretRedactor
+
+    literals = await request.app.state.cred_store.known_literals(
+        principal.tenant_id, accessor="serve:read"
+    )
+    redactor = SecretRedactor(literals)
+    cache[principal.tenant_id] = (redactor, now + _REDACTOR_CACHE_TTL_SECONDS)
+    return redactor
 
 
 def _is_live(request: Request, run_id: str) -> bool:
@@ -97,7 +132,7 @@ async def get_run(request: Request, run_id: str) -> RunDetail:
 async def list_executions(request: Request, run_id: str) -> dict[str, list[Execution]]:
     await _get_run_or_404(request, run_id)
     rows = await _store(request).list_executions(run_id)
-    redactor = request.app.state.redactor
+    redactor = await _redactor_for(request)
     return {"executions": [Execution.from_row(r, redactor=redactor) for r in rows]}
 
 
@@ -105,7 +140,7 @@ async def list_executions(request: Request, run_id: str) -> dict[str, list[Execu
 async def get_channels(request: Request, run_id: str) -> dict[str, dict[str, Execution]]:
     await _get_run_or_404(request, run_id)
     channels = await _store(request).channels(run_id)
-    redactor = request.app.state.redactor
+    redactor = await _redactor_for(request)
     return {
         "channels": {
             node: Execution.from_row(r, redactor=redactor)
@@ -184,13 +219,14 @@ async def stream_events(request: Request, run_id: str) -> StreamingResponse:
             run = await store.get_run(run_id)
             executions = await store.list_executions(run_id)
             assert run is not None  # checked above; runs are never deleted
+            redactor = await _redactor_for(request)
             snapshot = {
                 "run": RunSummary.from_row(
                     run, live=_is_live(request, run_id)
                 ).model_dump(mode="json"),
                 "executions": [
                     Execution.from_row(
-                        r, redactor=request.app.state.redactor
+                        r, redactor=redactor
                     ).model_dump(mode="json")
                     for r in executions
                 ],

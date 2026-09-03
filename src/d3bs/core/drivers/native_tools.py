@@ -20,7 +20,10 @@ ported from the SDK-driver's hooks (`core/hooks.py`):
 Denials and failures are returned as tool-result *text* (the model sees
 them and adapts), mirroring how hook denials surface in the SDK driver.
 Secret scrubbing happens in the driver, one level up, so recorder
-results pass through the same single scrub point.
+results pass through the same single scrub point — ``NativeToolbox``
+accepts an optional ``redactor`` (unused unless a caller passes one)
+purely so ``Bash``/``run_tests`` output can be scrubbed BEFORE the
+``tail()`` cap (M8), rather than only after, at that single point.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from ..sandbox import Sandbox
+from ..secret_scrubber import SecretRedactor
 from ..toolcore import execute_run_tests, payload_text, tail
 
 _READ_CHAR_CAP = 50_000
@@ -157,10 +161,15 @@ class NativeToolbox:
         sandbox: Sandbox | None,
         exec_timeout: float = 120.0,
         preferred_test_command: str = "",
+        redactor: SecretRedactor | None = None,
     ) -> None:
         self._workspace = workspace
         self._sandbox = sandbox
         self._exec_timeout = exec_timeout
+        # M8: optional — when the caller (the driver) has a redactor,
+        # Bash/run_tests output is scrubbed BEFORE the tail() cap instead
+        # of relying solely on the driver's post-truncation scrub pass.
+        self._redactor = redactor
         # run_tests detection cache, seeded like the SDK tool's factory.
         from ..toolcore import make_run_tests_cache
 
@@ -306,11 +315,17 @@ class NativeToolbox:
         return json.dumps(
             {
                 "exit_code": result.exit_code,
-                "stdout_tail": tail(result.stdout, _BASH_STDOUT_CAP),
-                "stderr_tail": tail(result.stderr, _BASH_STDERR_CAP),
+                "stdout_tail": tail(
+                    result.stdout, _BASH_STDOUT_CAP, redactor=self._redactor
+                ),
+                "stderr_tail": tail(
+                    result.stderr, _BASH_STDERR_CAP, redactor=self._redactor
+                ),
             }
         )
 
     async def execute_run_tests(self, args: dict[str, Any]) -> str:
-        payload = await execute_run_tests(args, self._sandbox, self._run_tests_cache)
+        payload = await execute_run_tests(
+            args, self._sandbox, self._run_tests_cache, redactor=self._redactor
+        )
         return payload_text(payload)
