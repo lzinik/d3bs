@@ -111,6 +111,50 @@ class StoreContractMixin:
         )
         assert await store.edge_fire_counts("r1") == {"a->b[0]": 1, "a->c[1]": 1}
 
+    async def test_stranded_fire_targets_finds_only_targets_with_no_later_row(
+        self, store: WorkflowStore
+    ) -> None:
+        """fix/phase2-engine-replay-settle-regressions: H8's residual
+        crash window — a fire row can be durable while the target's own
+        execution row never lands. ``stranded_fire_targets`` must find
+        exactly that: a target with zero execution rows at all (never
+        started), NOT a target whose row merely predates the fire (a
+        stale/earlier lap in a cycle), NOT one with a later row (already
+        recovered, whether by this same fire or a different one), and
+        NEVER a terminal sentinel (no execution rows by definition, but
+        not "stranded" — the run's own terminal write resolves those)."""
+        await _mk_run(store)
+        s1 = await store.begin_execution(
+            run_id="r1", node_id="a", node_kind="action", epoch=0
+        )
+        await store.complete_execution(
+            "r1", s1, status="ok", outputs={},
+            fires=[
+                EdgeFire(edge_index=0, to_node_id="b"),  # never started: stranded
+                EdgeFire(edge_index=1, to_node_id="c"),  # started already: not stranded
+                EdgeFire(edge_index=2, to_node_id="done"),  # terminal: excluded
+            ],
+            epoch=0,
+        )
+        await store.begin_execution(run_id="r1", node_id="c", node_kind="action", epoch=0)
+        assert await store.stranded_fire_targets("r1") == {"b"}
+
+        # 'b' now gets its own (later-seq) row: recovered, no longer stranded.
+        await store.begin_execution(run_id="r1", node_id="b", node_kind="action", epoch=0)
+        assert await store.stranded_fire_targets("r1") == set()
+
+        # A cycle: 'a' fires to 'c' again on a SECOND lap (fresh seq) —
+        # 'c's existing row predates this NEW fire's own seq, so from
+        # THIS fire's perspective 'c' has no later row yet.
+        s2 = await store.begin_execution(
+            run_id="r1", node_id="a", node_kind="action", epoch=0
+        )
+        await store.complete_execution(
+            "r1", s2, status="ok", outputs={},
+            fires=[EdgeFire(edge_index=0, to_node_id="c")], epoch=0,
+        )
+        assert await store.stranded_fire_targets("r1") == {"c"}
+
     async def test_max_fires_count_matches_inserted_rows(
         self, store: WorkflowStore
     ) -> None:

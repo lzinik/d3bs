@@ -224,12 +224,26 @@ checkpoints:
   `NEVER_RERUN` end the node `escalated` (`timeout:unknown_side_effect_state`)
   instead of silently re-running an action whose outcome is unknown.
   Replays after a crash consult the journal instead of blindly
-  re-invoking a completed action. The same discipline applies when a
-  fan-out sibling wins the race to a terminal sentinel first:
-  `_finalize` cancels only siblings that have not yet issued anything,
-  giving an issued one a bounded wait (its own `timeout_seconds`, else
-  the config default) for its own durable write to land before treating
-  it like a post-issue timeout.
+  re-invoking a completed action. A crash can also land between a
+  node's own completion (its outgoing edges' fire rows durably
+  recorded) and a fired successor's own `begin_execution` — the fire
+  genuinely happened, but its scheduling consequence was lost, distinct
+  from an edge that never fired at all. `resume()` recovers both
+  windows structurally, from stored rows rather than a heuristic: edges
+  with no fire row are (re-)evaluated as usual, and separately, any
+  fire row whose target has no execution row of its own at a later seq
+  is simply (re-)scheduled — never re-fired, the row already exists.
+  The same discipline applies when a fan-out sibling wins the race to a
+  terminal sentinel first: `_finalize` cancels only siblings that have
+  not yet issued anything, giving an issued one a bounded wait (its own
+  `timeout_seconds`, else the config default) for its own durable write
+  to land before treating it like a post-issue timeout. "Issued" here
+  means the action's side effect was invoked THROUGH this execution's
+  OWN durable completion — the marker survives its journal going
+  `done`, not just `pending`, until `node_executions` itself is written
+  ("issued" ≠ "journal decided"); a sibling cut off in that narrower gap
+  (journal done, execution row not yet persisted) is exactly as
+  protected as one still mid-action.
 - **Workspace never survives park or crash** — the live Docker `Sandbox`
   handle exists only in run-local memory; the engine's `finally` destroys
   any live workspace at park or terminal. `needs_workspace` nodes escalate
@@ -312,10 +326,16 @@ source execution was already completed in a previous process. A cyclic
 edge's `max_fires` cap is `COUNT(*)` over its rows
 (`edge_fire_counts`); "did this completed execution's edges already
 fire" (crash-resume replay) is `fired_edge_indices(run_id, seq)` — an
-exact row lookup, not a heuristic over sibling execution timing. Only
-`wake_at` is denormalized (MIN over open timer rows). The legacy
-`edge_fires_json` column on the run row is kept for one release (a
-migration in a later PR drops it) but is no longer written.
+exact row lookup, not a heuristic over sibling execution timing.
+`stranded_fire_targets(run_id)` answers the complementary question —
+which fire rows' targets never got an execution row of their own at a
+later seq (terminal sentinels excluded, they have none by definition)
+— the structural check `resume()` uses to recover a successor whose
+fire committed but whose own `begin_execution` was lost to a crash
+between the two writes. Only `wake_at` is denormalized (MIN over open
+timer rows). The legacy `edge_fires_json` column on the run row is kept
+for one release (a migration in a later PR drops it) but is no longer
+written.
 
 ---
 

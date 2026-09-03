@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -2035,6 +2036,134 @@ async def test_issued_sibling_escalates_when_bounded_wait_expires() -> None:
     journal = await store.journal_get(run_id, f"slow:{slow_row.seq}")
     assert journal is not None
     assert journal.status == "failed"
+
+    run = await store.get_run(run_id)
+    assert run is not None and run.status == "escalated"
+
+
+async def test_settle_siblings_protects_issued_sibling_live_drive(tmp_path: Path) -> None:
+    """'Live drive' variant of the race PR #68's ``test_park_kill_handoff``
+    caught (``tests/integration/test_worker_two_process.py``) and this fix
+    (fix/phase2-engine-replay-settle-regressions) closes. PR #68's own
+    deterministic repro drove the window through a RESUMED timer's
+    in-line successor scheduling; the underlying bug was never specific
+    to resume at all — the two tests above (``test_issued_sibling_
+    completes_naturally_when_run_goes_terminal`` /
+    ``..._escalates_when_bounded_wait_expires``) keep the sibling's
+    ACTION itself sleeping the whole time (journal stays `pending`,
+    PR #67's original window). This test targets the narrower window
+    ONE STEP LATER instead: ``slow``'s action has already RETURNED and
+    its journal already reads `done` — under the pre-fix code,
+    ``rs.issued_actions`` was popped at that exact instant, inside
+    ``_execute_action``, before ``_run_node`` ever reached its OWN
+    ``complete_execution`` write — so a sibling in exactly that gap was
+    misclassified 'not issued' and cancelled outright, abandoning its
+    ``node_executions`` row at `started` forever while the run finalized
+    `done` from the other branch. This forces the gap deterministically,
+    entirely within one LIVE ``execute()`` call (no crash, no resume, no
+    real race to win): ``slow``'s own ``complete_execution`` write is
+    gated open-endedly (never released) via a ``WorkflowStore`` subclass,
+    and ``slow`` gets a short ``timeout_seconds`` so ``_settle_siblings``'s
+    bounded wait resolves quickly either way. ``slow`` routes to a
+    dead-end ``sink`` (never ``done``) so only ``fast`` can ever set the
+    run's terminal outcome — eliminating any race for WHICH sibling
+    reaches terminal first, isolating the one race this test cares about.
+
+      - pre-fix: ``slow`` cancelled outright the instant `fast` reaches
+        `done` — no bounded wait attempted at all, run finalizes `done`
+        almost immediately, ``slow``'s execution row never durably
+        completes (`started` forever).
+      - fixed: ``slow`` is classified 'issued' (the marker survives
+        until ITS OWN `complete_execution` lands) and is bounded-waited;
+        since the gate never opens, the wait expires and
+        ``_escalate_cancelled_sibling`` closes ``slow``'s row out
+        `escalated` explicitly, overriding the run's own terminal status
+        to `escalated` too — never a silent `done` with a node abandoned
+        mid-flight.
+    """
+    slow_seq: dict[str, int] = {}
+    gate = asyncio.Event()
+    gate_used = {"once": False}
+
+    class GatedStore(WorkflowStore):  # type: ignore[misc]
+        async def begin_execution(  # type: ignore[override]
+            self, *, run_id: str, node_id: str, node_kind: Any,
+            attempt: int = 1, wake_at: Any = None, epoch: int,
+        ) -> int:
+            seq = await super().begin_execution(
+                run_id=run_id, node_id=node_id, node_kind=node_kind,
+                attempt=attempt, wake_at=wake_at, epoch=epoch,
+            )
+            if node_id == "slow":
+                slow_seq["seq"] = seq
+            return seq
+
+        async def complete_execution(  # type: ignore[override]
+            self, run_id: str, seq: int, **kwargs: Any
+        ) -> None:
+            if seq == slow_seq.get("seq") and not gate_used["once"]:
+                gate_used["once"] = True
+                await gate.wait()  # never set — forces the bound to expire
+            return await super().complete_execution(run_id, seq, **kwargs)
+
+    store = GatedStore(tmp_path / "wf.db")
+    registry = ActionRegistry()
+
+    async def noop(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    registry.register("act.a", noop, idempotency=Idempotency.RETRY_SAFE)
+    registry.register("act.fast", noop, idempotency=Idempotency.RETRY_SAFE)
+    registry.register("act.slow", noop, idempotency=Idempotency.RETRY_SAFE)
+    registry.register("act.sink", noop, idempotency=Idempotency.RETRY_SAFE)
+    doc = load_workflow_doc(
+        {
+            "workflow": "live-settle-siblings",
+            "nodes": [
+                {"id": "a", "type": "action", "action": "act.a"},
+                {"id": "fast", "type": "action", "action": "act.fast"},
+                {"id": "slow", "type": "action", "action": "act.slow",
+                 "timeout_seconds": 0.2},
+                {"id": "sink", "type": "action", "action": "act.sink"},
+            ],
+            "edges": [
+                {"from": "a", "to": "fast"},
+                {"from": "a", "to": "slow"},
+                {"from": "fast", "to": "done"},
+                # deliberately NOT "-> done": only `fast` may ever set
+                # the run's terminal outcome in this test.
+                {"from": "slow", "to": "sink"},
+            ],
+            "limits": _limits(),
+        }
+    )
+    engine = WorkflowEngine(
+        store=store,
+        registry=registry,
+        stage_runner=None,  # type: ignore[arg-type]
+        agent_resolver=lambda n, p: None,
+        sandbox_factory=lambda: None,  # type: ignore[arg-type, return-value]
+    )
+    run_id = await engine.start_run(doc, {})
+    handle = await engine.execute(run_id)
+
+    assert handle.status == "escalated", (handle.status, handle.reason)
+    assert handle.reason is not None
+    assert "cancelled_after_issue:unknown_side_effect_state" in handle.reason
+    assert "slow" in handle.reason
+
+    rows = {r.node_id: r for r in await store.list_executions(run_id)}
+    # never permanently 'started' — closed out explicitly, one way or
+    # the other, even though the gate never opened.
+    assert rows["slow"].status == "escalated"
+    assert rows["fast"].status == "ok"
+    # M13-style timeout-after-issue (`_escalate_cancelled_sibling`):
+    # the action's own side effect genuinely ran (`noop` always
+    # succeeds), but since its outcome was never durably confirmed
+    # within the bound, the journal is conservatively overwritten
+    # `failed` — "unknown", not silently "done".
+    journal = await store.journal_get(run_id, f"slow:{rows['slow'].seq}")
+    assert journal is not None and journal.status == "failed"
 
     run = await store.get_run(run_id)
     assert run is not None and run.status == "escalated"

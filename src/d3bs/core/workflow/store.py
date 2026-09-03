@@ -51,6 +51,12 @@ _log = logging.getLogger(__name__)
 # defines/catches it. No cycle: engine.py never imports this module.
 from .engine import StaleOwnerError  # noqa: E402
 
+# `stranded_fire_targets` excludes terminal sentinels (never real
+# execution rows) from its NOT-EXISTS check — see that method's
+# docstring. No cycle: schema.py imports neither this module nor
+# store_protocol.
+from .schema import TERMINAL_SENTINELS  # noqa: E402
+
 # Row types + status Literals live in store_protocol (shared with the
 # Postgres backend); re-exported here for compatibility.
 from .store_protocol import (  # noqa: E402
@@ -930,6 +936,24 @@ class SqliteWorkflowStore:
             )
 
         await self._run_locked(_do)
+
+    async def stranded_fire_targets(self, run_id: str) -> set[str]:
+        def _do() -> set[str]:
+            placeholders = ",".join("?" * len(TERMINAL_SENTINELS))
+            rows = self._ensure_conn().execute(
+                "SELECT DISTINCT ef.to_node_id FROM edge_fires ef"
+                " WHERE ef.run_id = ?"
+                f" AND ef.to_node_id NOT IN ({placeholders})"
+                " AND NOT EXISTS ("
+                "   SELECT 1 FROM node_executions ne"
+                "   WHERE ne.run_id = ef.run_id AND ne.node_id = ef.to_node_id"
+                "     AND ne.seq > ef.from_execution_seq"
+                " )",
+                (run_id, *TERMINAL_SENTINELS),
+            ).fetchall()
+            return {r["to_node_id"] for r in rows}
+
+        return await self._run_locked(_do)
 
     async def list_executions(self, run_id: str, *, limit: int | None = None) -> list[ExecRow]:
         def _do() -> list[ExecRow]:
