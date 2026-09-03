@@ -48,6 +48,11 @@ class RunSummary(BaseModel):
 class RunDetail(RunSummary):
     trigger: dict[str, Any] = Field(default_factory=dict)
     doc: dict[str, Any] = Field(default_factory=dict)
+    #: DEPRECATED: always `{}`. Mirrored the legacy `edge_fires_json`
+    #: column, dropped by migration 0007/v7 (Phase 2 follow-up) — fires
+    #: are rows now (`WorkflowStore.edge_fire_counts`); kept on the wire
+    #: model for one more release so an old client reading this field
+    #: doesn't KeyError, rather than removing it outright.
     edge_fires: dict[str, int] = Field(default_factory=dict)
     counts: dict[str, int] = Field(default_factory=dict)
 
@@ -73,7 +78,6 @@ class RunDetail(RunSummary):
             **summary,
             trigger=row.trigger,
             doc=doc,
-            edge_fires=row.edge_fires,
             counts=counts,
         )
 

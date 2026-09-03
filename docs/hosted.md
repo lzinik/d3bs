@@ -387,16 +387,25 @@ lexical path. Web mode has no context store (the endpoints answer
 ## Schema migrations
 
 The Postgres schema is versioned: numbered modules under
-`hosted/migrations/` (`_0001_baseline`, `_0002_key_rotation`, ...),
-each applying one migration inside its own transaction, tracked in
-`schema_migrations (version, name, applied_at)`. `0001_baseline`
-creates the full schema for a fresh database; an existing database
-from before this framework (no `schema_migrations` rows, but its
-tables already exist) is bootstrapped straight to version 1 without
-re-running that DDL — `hosted/pg.py`'s module docstring has the full
-detection rule. New schema changes always ship as a NEW numbered
-module; nothing already applied to a real database is ever edited in
-place.
+`hosted/migrations/` (`_0001_baseline`, `_0002_key_rotation`,
+`_0003_run_cancel`, `_0004_owner_epoch_edge_fires`,
+`_0005_tenant_limits`, `_0006_claim_cap_index`,
+`_0007_drop_edge_fires_json`, ...), each applying one migration inside
+its own transaction, tracked in `schema_migrations (version, name,
+applied_at)`. `0001_baseline` creates the full schema for a fresh
+database; an existing database from before this framework (no
+`schema_migrations` rows, but its tables already exist) is
+bootstrapped straight to version 1 without re-running that DDL —
+`hosted/pg.py`'s module docstring has the full detection rule. New
+schema changes always ship as a NEW numbered module; nothing already
+applied to a real database is ever edited in place. `0007` is a
+worked example of that rule in the other direction — dropping a
+column: `0004` replaced `workflow_runs.edge_fires_json` (a
+denormalized JSON map) with the `edge_fires` table (one row per fired
+edge) but kept the column, unwritten, for a few releases; `0007` drops
+it (numbered past `0005`/`0006` — two other concurrent worktree
+agents' migrations landed first). `DROP COLUMN` is metadata-only in
+Postgres — cheap even on a large table.
 
 `d3bs serve` and `d3bs worker` auto-apply pending migrations at boot
 (`D3BS_AUTO_MIGRATE=1` by default). Set `D3BS_AUTO_MIGRATE=0` to
@@ -418,6 +427,18 @@ and can be swept into a deadlock alongside the DDL locks the winning
 session holds — see `hosted/pg.py`'s module docstring for the full
 analysis; `tests/integration/test_pg_migrations.py` asserts this with
 concurrent `init_pg` calls as a permanent regression guard.
+
+`init_pg` also fast-paths the far more common boot: a `d3bs worker` or
+`serve` process joining a database another process already brought up
+to date. A plain, lock-free read of `schema_migrations` that finds
+every migration already applied skips the advisory lock (and the
+pgvector ALTER, which is itself now a no-op read once its columns
+exist) entirely, so a worker starting into an already-migrated,
+already-busy database never asks Postgres for a table-level exclusive
+lock — see `hosted/pg.py`'s module docstring ("Worker-joins-a-busy-
+database contention") and
+`tests/integration/test_init_pg_contention.py` for the regression
+test and the contention this closes.
 
 The `pgvector` extension stays outside the versioned migrations
 (applied, best-effort, on every boot) — it's genuinely

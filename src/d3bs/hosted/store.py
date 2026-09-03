@@ -81,7 +81,6 @@ def _run_from_record(r: asyncpg.Record) -> RunRow:
         trigger=json.loads(r["trigger_json"]),
         status=r["status"],
         status_reason=r["status_reason"],
-        edge_fires=json.loads(r["edge_fires_json"]),
         wake_at=r["wake_at"],
         created_at=r["created_at"],
         updated_at=r["updated_at"],
