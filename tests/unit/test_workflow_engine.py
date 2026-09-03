@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from d3bs.core.config import _ENV_PATTERN
+from d3bs.core.config import _ENV_PATTERN, DevflowConfig, LLMConfig
 from d3bs.core.pipeline import StageResult
 from d3bs.core.workflow.actions import ActionContext, ActionError, ActionRegistry, Idempotency
 from d3bs.core.workflow.engine import (
@@ -1899,3 +1899,201 @@ def test_bind_ref_regex_mirrors_secret_ref_and_env_pattern() -> None:
         elif env_m:
             assert bind_m.group("ename") == env_m.group("name")
             assert bind_m.group("edefault") == env_m.group("default")
+
+
+# ---------------------------------------------------------------------------
+#  fix/phase2-fanout-sibling-exactly-once: a fan-out sibling that already
+#  ISSUED its action's side effect when another sibling routes to a
+#  terminal sentinel must not be cancelled mid-flight (H7/M13 gap found
+#  writing test_workflow_kill9.py's mid_fan_out scenario, PR #65).
+# ---------------------------------------------------------------------------
+
+
+async def test_issued_sibling_completes_naturally_when_run_goes_terminal() -> None:
+    """A -> {fast, slow}: fast reaches `done` almost immediately; slow's
+    NEVER_RERUN action has already issued (journal `pending` written)
+    and is mid-flight (sleeping) when fast's routing sets the run's
+    terminal outcome. The old code's `_finalize` cancelled `slow`
+    unconditionally right there, abandoning its action between issue
+    and durable write. Now `slow` is left to finish on its own: its
+    action runs to completion exactly once, its journal reads `done`,
+    and its execution row reads `ok` — no re-invocation, no dangling
+    `pending` row."""
+    engine, store, registry, _, _ = _engine()
+    call_log: list[str] = []
+
+    async def slow_action(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        call_log.append("start")
+        await asyncio.sleep(0.3)
+        call_log.append("end")
+        return {"posted": True}
+
+    registry.register("act.slow", slow_action, idempotency=Idempotency.NEVER_RERUN)
+    fast_calls = _register_recorder(registry, "act.fast")
+    doc = load_workflow_doc(
+        {
+            "workflow": "sibling-issued-completes",
+            "nodes": [
+                {"id": "a", "type": "action", "action": "act.a"},
+                {"id": "fast", "type": "action", "action": "act.fast"},
+                {"id": "slow", "type": "action", "action": "act.slow"},
+            ],
+            "edges": [
+                {"from": "a", "to": "fast"},
+                {"from": "a", "to": "slow"},
+                {"from": "fast", "to": "done"},
+            ],
+            "limits": _limits(),
+        }
+    )
+    _register_recorder(registry, "act.a")
+    run_id, handle = await _run(engine, doc)
+
+    assert handle.status == "done"
+    assert fast_calls == [{}]
+    assert call_log == ["start", "end"]  # ran to completion exactly once
+
+    executions = await store.list_executions(run_id)
+    slow_row = next(r for r in executions if r.node_id == "slow")
+    assert slow_row.status == "ok"
+
+    journal = await store.journal_get(run_id, f"slow:{slow_row.seq}")
+    assert journal is not None
+    assert journal.status == "done"
+    assert journal.result == {"posted": True}
+
+    run = await store.get_run(run_id)
+    assert run is not None and run.status == "done"
+
+    # The run is terminal, so `resume()` correctly refuses outright —
+    # there is nothing to replay, and in particular no re-invocation of
+    # `slow`'s already-`done` action could ever happen through it.
+    with pytest.raises(WorkflowEngineError):
+        await engine.resume(run_id)
+    assert call_log == ["start", "end"]  # unchanged — proves no re-run
+
+
+async def test_issued_sibling_escalates_when_bounded_wait_expires() -> None:
+    """Same shape, but `slow` never returns within the bound (its node
+    has no `timeout_seconds` of its own, so the bound comes from
+    `LLMConfig.default_timeout_seconds`, set very low here). Past the
+    bound the engine gives up: `slow`'s task is cancelled, its journal
+    row reads `failed` (M13's timeout-after-issue convention — outcome
+    unknown, never silently re-run), its execution row reads
+    `escalated`, and the RUN's own terminal status is overridden to
+    `escalated` too — `fast`'s `done` routing must not stand once a
+    sibling's side effect outcome is genuinely unknown."""
+    store = WorkflowStore(":memory:")
+    registry = ActionRegistry()
+    runner = ScriptedRunner()
+    clock = FakeClock()
+    engine = WorkflowEngine(
+        store=store,
+        registry=registry,
+        stage_runner=runner,  # type: ignore[arg-type]
+        agent_resolver=lambda name, params: {"agent": name},
+        sandbox_factory=lambda: MagicMock(),
+        clock=clock,
+        config=DevflowConfig(llm=LLMConfig(default_timeout_seconds=0.2)),
+    )
+    call_log: list[str] = []
+
+    async def slow_action(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        call_log.append("start")
+        await asyncio.sleep(5.0)
+        call_log.append("end")  # never reached — cancelled well before this
+        return {}
+
+    registry.register("act.slow", slow_action, idempotency=Idempotency.NEVER_RERUN)
+    fast_calls = _register_recorder(registry, "act.fast")
+    _register_recorder(registry, "act.a")
+    doc = load_workflow_doc(
+        {
+            "workflow": "sibling-issued-expires",
+            "nodes": [
+                {"id": "a", "type": "action", "action": "act.a"},
+                {"id": "fast", "type": "action", "action": "act.fast"},
+                {"id": "slow", "type": "action", "action": "act.slow"},
+            ],
+            "edges": [
+                {"from": "a", "to": "fast"},
+                {"from": "a", "to": "slow"},
+                {"from": "fast", "to": "done"},
+            ],
+            "limits": _limits(),
+        }
+    )
+    run_id, handle = await _run(engine, doc)
+
+    assert handle.status == "escalated"
+    assert handle.reason is not None
+    assert "cancelled_after_issue:unknown_side_effect_state" in handle.reason
+    assert "slow" in handle.reason
+    assert fast_calls == [{}]
+    assert call_log == ["start"]  # issued, then cut off — never completed
+
+    executions = await store.list_executions(run_id)
+    slow_row = next(r for r in executions if r.node_id == "slow")
+    assert slow_row.status == "escalated"
+
+    journal = await store.journal_get(run_id, f"slow:{slow_row.seq}")
+    assert journal is not None
+    assert journal.status == "failed"
+
+    run = await store.get_run(run_id)
+    assert run is not None and run.status == "escalated"
+
+
+async def test_not_yet_issued_sibling_cancelled_cleanly() -> None:
+    """A -> {fast, blocked}: `blocked`'s action node references
+    `${secret:GATE}` in `with:`, resolved by a resolver that never
+    returns (the test never sets the gate) — so `blocked` is guaranteed
+    to be cut off strictly BEFORE `journal_begin` ever runs, no matter
+    how the two sibling tasks happen to interleave. This is the safe
+    case the fix must not regress: nothing was ever issued, so an
+    outright cancel is correct — no journal row, no execution left
+    dangling in a way that could be mistaken for an issued side effect,
+    and the run's `done` outcome (from `fast`) stands unmodified."""
+    gate = asyncio.Event()  # deliberately never set
+
+    async def secret_resolver(kind: str, key: str) -> str:
+        assert (kind, key) == ("secret", "GATE")
+        await gate.wait()
+        return "unused"  # pragma: no cover - unreachable in this test
+
+    engine, store, registry, _, _ = _engine(secret_resolver=secret_resolver)
+    fast_calls = _register_recorder(registry, "act.fast")
+    blocked_calls = _register_recorder(registry, "act.blocked")
+    _register_recorder(registry, "act.a")
+    doc = load_workflow_doc(
+        {
+            "workflow": "sibling-not-issued",
+            "nodes": [
+                {"id": "a", "type": "action", "action": "act.a"},
+                {"id": "fast", "type": "action", "action": "act.fast"},
+                {
+                    "id": "blocked", "type": "action", "action": "act.blocked",
+                    "with": {"x": "${secret:GATE}"},
+                },
+            ],
+            "edges": [
+                {"from": "a", "to": "fast"},
+                {"from": "a", "to": "blocked"},
+                {"from": "fast", "to": "done"},
+            ],
+            "limits": _limits(),
+        }
+    )
+    run_id, handle = await _run(engine, doc)
+
+    assert handle.status == "done"
+    assert fast_calls == [{}]
+    assert blocked_calls == []  # never invoked — cut off before journal_begin
+
+    executions = await store.list_executions(run_id)
+    blocked_row = next(r for r in executions if r.node_id == "blocked")
+    journal = await store.journal_get(run_id, f"blocked:{blocked_row.seq}")
+    assert journal is None  # no journal row was ever written
+
+    run = await store.get_run(run_id)
+    assert run is not None and run.status == "done"

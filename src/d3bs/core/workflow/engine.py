@@ -306,6 +306,22 @@ class _RunState:
     shared_state: dict[str, Any] = field(default_factory=dict)
     active: set[str] = field(default_factory=set)  # queued-or-running node ids
     tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    # fix/phase2-fanout-sibling-exactly-once: task -> node id for every
+    # task currently in `tasks`, so `_finalize` can tell which sibling a
+    # still-in-flight task belongs to without threading node ids through
+    # every caller. Populated in `_schedule` at task creation, popped in
+    # `_run_node`'s `finally` the instant that task is done — so a stale
+    # entry can never survive to be misread by a LATER execution of the
+    # same node id (e.g. a cycle re-entering it).
+    node_by_task: dict[asyncio.Task[None], str] = field(default_factory=dict)
+    # node id -> exec seq, present for exactly as long as that node's
+    # CURRENT action attempt has an outstanding journal `pending` row —
+    # set the instant `journal_begin` succeeds in `_execute_action`,
+    # cleared the instant that same call reaches its own
+    # `journal_complete` (any status). `_finalize`/`_settle_siblings`
+    # reads this to tell an issued sibling (must not be cancelled
+    # outright — see M13/H7) from one that has not yet done anything.
+    issued_actions: dict[str, int] = field(default_factory=dict)
     open_timers: int = 0
     terminal: tuple[str, str | None] | None = None  # (status, reason)
     # last unrouted failed/escalated node: (node_id, status, error)
@@ -722,15 +738,24 @@ class WorkflowEngine:
         finally:
             await self._teardown_workspace(rs)
 
-    async def _cancel_tasks(self, rs: _RunState) -> None:
-        """Cancel every in-flight node task and wait for them to unwind.
-        Shared by ``_finalize`` (normal terminal transitions) and
-        ``_drive``'s external-cancellation path (H7)."""
-        for t in rs.tasks:
+    async def _cancel_tasks(
+        self, rs: _RunState, tasks: set[asyncio.Task[None]] | None = None
+    ) -> None:
+        """Cancel the given in-flight node tasks (default: every task
+        still in ``rs.tasks``) and wait for them to unwind. Shared by
+        ``_drive``'s external-cancellation path (H7, always the full
+        set — the driver itself is going away, nothing to wait for),
+        ``_finalize``'s explicit-cancel-request path (PR 2.3, also the
+        full set — a human/API asked to stop now), and
+        ``_settle_siblings``'s not-yet-issued bucket (fix/phase2-fanout-
+        sibling-exactly-once, always an explicit subset — the issued
+        siblings are handled separately, never cancelled outright)."""
+        victims = set(rs.tasks if tasks is None else tasks)
+        for t in victims:
             t.cancel()
-        if rs.tasks:
-            await asyncio.gather(*rs.tasks, return_exceptions=True)
-            rs.tasks.clear()
+        if victims:
+            await asyncio.gather(*victims, return_exceptions=True)
+            rs.tasks -= victims
 
     async def _refresh_cancel_flag(self, rs: _RunState) -> bool:
         """PR 2.3: re-read the durable ``cancel_requested`` flag and
@@ -767,9 +792,23 @@ class WorkflowEngine:
                 )
 
     async def _finalize(self, rs: _RunState, status: str, reason: str | None) -> RunHandle:
-        await self._cancel_tasks(rs)
         if status == "cancelled":
+            # PR 2.3's explicit-cancel-request contract: a human/API
+            # asked to stop NOW. Cancel every in-flight task
+            # unconditionally (including one mid-issue — the accepted
+            # tradeoff there is documented on `request_cancel`/H7) and
+            # fail any journal row a cancelled action left `pending`.
+            # Unchanged by this fix — it only touches the OTHER branch
+            # below, where nobody asked for a cancel at all.
+            await self._cancel_tasks(rs)
             await self._fail_pending_journal_on_cancel(rs)
+        else:
+            # fix/phase2-fanout-sibling-exactly-once: the run reached a
+            # natural terminal (a sentinel edge fired, a limit breached,
+            # an unrouted failure/stall) while fan-out siblings may
+            # still be in flight. Settle them instead of blindly
+            # cancelling — see `_settle_siblings`.
+            status, reason = await self._settle_siblings(rs, status, reason)
         await self._teardown_workspace(rs)
         # Phase 2.1: no `set_edge_fires` call — fires are rows, already
         # durable as of each node's own `complete_execution`/
@@ -785,6 +824,134 @@ class WorkflowEngine:
             run_id=rs.run.run_id, status=status, reason=reason or "",
         )
         return RunHandle(run_id=rs.run.run_id, status=status, reason=reason)
+
+    async def _settle_siblings(
+        self, rs: _RunState, status: str, reason: str | None
+    ) -> tuple[str, str | None]:
+        """fix/phase2-fanout-sibling-exactly-once: called only from the
+        NON-cancel-request branch of ``_finalize`` — the caller already
+        decided the run's terminal outcome (a sentinel edge fired, a
+        limit breach, a condition error...) while sibling node tasks
+        from the same fan-out (``edge_mode: "all"``) may still be
+        in-flight, because ``_drive``'s wait loop exits the instant
+        ``rs.terminal`` is set, not once every task has finished.
+
+        A sibling that has not yet ISSUED its action's side effect (no
+        journal ``pending`` row written — ``rs.issued_actions`` has
+        nothing for it) is safe to cancel outright: nothing happened
+        yet. One that HAS issued must not be cut off between the side
+        effect and its durable write — that is exactly the gap between
+        a ``kill9`` and a resumable ``pending`` row, except this run is
+        about to go terminal and will never be resumed to notice it
+        (``resume()`` refuses any non-running/parked run). So it is
+        given the chance to finish on its own — its own ``_run_node``
+        path then writes the journal/execution rows exactly as it
+        would have outside this whole situation, and ``_complete_node``
+        already no-ops its edge routing once ``rs.terminal`` is set.
+        Only past a bound (that node's own ``timeout_seconds``, else
+        the config default) do we give up and treat it like M13's
+        timeout-after-issue: journal ``failed``, execution
+        ``escalated`` — and the RUN's own terminal status is
+        overridden to ``escalated`` too, since a real side effect's
+        outcome is now genuinely unknown.
+        """
+        if not rs.tasks:
+            return status, reason
+        not_issued = {
+            t for t in rs.tasks if rs.node_by_task.get(t) not in rs.issued_actions
+        }
+        issued = rs.tasks - not_issued
+        await self._cancel_tasks(rs, not_issued)
+        if not issued:
+            return status, reason
+        expired = await asyncio.gather(
+            *(self._await_issued_sibling(rs, t) for t in issued)
+        )
+        rs.tasks -= issued  # every issued task is now resolved, one way or another
+        escalated_nodes = sorted(node_id for node_id in expired if node_id is not None)
+        if not escalated_nodes:
+            return status, reason
+        for node_id in escalated_nodes:
+            await self._escalate_cancelled_sibling(rs, node_id)
+        return (
+            "escalated",
+            "cancelled_after_issue:unknown_side_effect_state "
+            f"({','.join(escalated_nodes)})",
+        )
+
+    async def _await_issued_sibling(
+        self, rs: _RunState, task: asyncio.Task[None]
+    ) -> str | None:
+        """Wait for one already-ISSUED sibling task to reach its own
+        durable write, bounded by ``_node_wait_bound``. Returns the
+        node id if the bound expired — ``asyncio.wait_for`` cancels the
+        task itself in that case and waits for it to actually unwind,
+        so by the time this returns the task is fully done either way
+        and the caller only has to decide what to persist. Returns
+        ``None`` if the task resolved naturally within the bound (its
+        own code path already wrote everything there is to write)."""
+        node_id = rs.node_by_task.get(task)
+        bound = self._node_wait_bound(rs, node_id)
+        try:
+            await asyncio.wait_for(task, timeout=bound)
+        except TimeoutError:
+            return node_id
+        except asyncio.CancelledError:
+            # Not expected on this path (nothing else cancels `task`
+            # here), but if it happens anyway there is exactly as much
+            # uncertainty about the issued side effect as a timeout —
+            # handle it the same way rather than letting it propagate
+            # and skip the escalation bookkeeping below.
+            return node_id
+        except Exception:
+            # `_run_node`/`_execute_with_retry` catch everything they
+            # expect; a genuine engine bug here would already have
+            # surfaced through `_drive`'s own `task.exception()` check
+            # before a natural terminal was ever set. Nothing further
+            # to do with it in this bounded-wait helper.
+            pass
+        return None
+
+    def _node_wait_bound(self, rs: _RunState, node_id: str | None) -> float:
+        """Spec: 'bounded by each node's timeout_seconds, default from
+        config'. Falls back to ``LLMConfig.default_timeout_seconds`` —
+        the only process-wide timeout default that exists today, and
+        already the documented fallback (ARCHITECTURE.md §4) whenever a
+        node omits its own ``timeout_seconds``."""
+        if node_id is not None:
+            node = rs.doc.node(node_id)
+            if node.timeout_seconds is not None:
+                return node.timeout_seconds
+        return self._config.llm.default_timeout_seconds
+
+    async def _escalate_cancelled_sibling(self, rs: _RunState, node_id: str) -> None:
+        """M13-style timeout-after-issue, applied to a sibling whose
+        bounded wait (``_await_issued_sibling``) expired: the journal
+        row it left `pending` is marked `failed` (outcome unknown, not
+        silently re-runnable later), and its execution row — still
+        `started`, since its own `_run_node` never reached
+        `complete_execution` — is closed out `escalated` so it does not
+        sit `started` forever."""
+        seq = rs.issued_actions.pop(node_id, None)
+        error = (
+            "cancelled_after_issue:unknown_side_effect_state "
+            f"(node {node_id!r}'s action was issued but the run reached "
+            "a terminal outcome from a sibling before its durable write "
+            "landed within the bounded wait)"
+        )
+        rs.channels[node_id] = {"status": "escalated", "outputs": {}, "error": error}
+        if seq is None:
+            return
+        idem_key = f"{node_id}:{seq}"
+        with contextlib.suppress(Exception):
+            await self._store.journal_complete(
+                run_id=rs.run.run_id, idem_key=idem_key, status="failed",
+                result={"error": "cancelled_after_issue:unknown_side_effect_state"},
+            )
+        with contextlib.suppress(Exception):
+            await self._store.complete_execution(
+                rs.run.run_id, seq, status="escalated", outputs={}, error=error,
+            )
 
     async def _park(self, rs: _RunState) -> RunHandle:
         await self._teardown_workspace(rs)
@@ -858,6 +1025,7 @@ class WorkflowEngine:
             name=f"wf-{rs.run.run_id[:8]}-{node_id}",
         )
         rs.tasks.add(task)
+        rs.node_by_task[task] = node_id
         return True
 
     def _limit_breach(
@@ -931,6 +1099,9 @@ class WorkflowEngine:
             raise
         finally:
             rs.active.discard(node.id)
+            current = asyncio.current_task()
+            if current is not None:
+                rs.node_by_task.pop(current, None)
 
     def _action_class(self, action: str | None) -> Idempotency:
         """M13: the action's declared class, defaulting to the strictest
@@ -1165,6 +1336,13 @@ class WorkflowEngine:
         # CancelledError aborts this coroutine without ever reaching a
         # `return` that could carry the flag back to the caller.
         issued.value = True
+        # fix/phase2-fanout-sibling-exactly-once: mirror the same fact on
+        # `rs`, keyed by node id, so `_finalize` can see it for a task it
+        # never runs code inside of — the `_IssueTracker` out-parameter
+        # only reaches the caller of THIS coroutine (`_execute_once`),
+        # which a cancellation never returns to. Cleared on every path
+        # below the instant the journal row stops being `pending`.
+        rs.issued_actions[node.id] = seq
         try:
             # H7: a CancelledError here is deliberately NOT caught —
             # it's a BaseException, so none of the clauses below touch
@@ -1192,21 +1370,25 @@ class WorkflowEngine:
             await self._store.journal_complete(
                 run_id=rs.run.run_id, idem_key=idem_key, status="failed", epoch=rs.epoch
             )
+            rs.issued_actions.pop(node.id, None)
             return "escalated", {}, str(e), None
         except ActionError as e:
             await self._store.journal_complete(
                 run_id=rs.run.run_id, idem_key=idem_key, status="failed", epoch=rs.epoch
             )
+            rs.issued_actions.pop(node.id, None)
             return "failed", {}, str(e), None
         except Exception as e:
             await self._store.journal_complete(
                 run_id=rs.run.run_id, idem_key=idem_key, status="failed", epoch=rs.epoch
             )
+            rs.issued_actions.pop(node.id, None)
             return "failed", {}, f"action raised: {e}", None
         await self._store.journal_complete(
             run_id=rs.run.run_id, idem_key=idem_key, status="done", result=result,
             epoch=rs.epoch,
         )
+        rs.issued_actions.pop(node.id, None)
         return "ok", result, None, None
 
     # ------------------------------------------------------------------
