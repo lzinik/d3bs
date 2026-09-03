@@ -344,6 +344,47 @@ async def test_health_is_unauthenticated() -> None:
 
 
 # ---------------------------------------------------------------------------
+#  Phase 4 (plan §5, §3.10): 429 after N requests — the rate limiter
+#  wraps every /api/* route, applied ahead of auth (it keys buckets by
+#  the raw Authorization header, not a verified Principal — see
+#  api/ratelimit.py's module docstring), so /api/health (auth-exempt)
+#  is enough to exercise it without any fake-auth plumbing.
+# ---------------------------------------------------------------------------
+
+
+async def test_429_after_n_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("D3BS_RATE_LIMIT_ENABLED", "1")
+    monkeypatch.setenv("D3BS_RATE_LIMIT_RPM", "60")
+    monkeypatch.setenv("D3BS_RATE_LIMIT_BURST", "3")
+    app = create_app(mode="serve", db_url="postgresql://unused/unused")
+    state = make_serve_state()
+    state.pop("_backing")
+    for key, value in state.items():
+        setattr(app.state, key, value)
+    async with _client(app) as client:
+        statuses = [
+            (await client.get("/api/health")).status_code for _ in range(4)
+        ]
+    assert statuses == [200, 200, 200, 429]
+
+
+async def test_429_carries_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("D3BS_RATE_LIMIT_ENABLED", "1")
+    monkeypatch.setenv("D3BS_RATE_LIMIT_RPM", "60")
+    monkeypatch.setenv("D3BS_RATE_LIMIT_BURST", "1")
+    app = create_app(mode="serve", db_url="postgresql://unused/unused")
+    state = make_serve_state()
+    state.pop("_backing")
+    for key, value in state.items():
+        setattr(app.state, key, value)
+    async with _client(app) as client:
+        await client.get("/api/health")
+        resp = await client.get("/api/health")
+    assert resp.status_code == 429
+    assert int(resp.headers["retry-after"]) >= 1
+
+
+# ---------------------------------------------------------------------------
 #  (b) suspended tenant -> 401 on every route
 # ---------------------------------------------------------------------------
 

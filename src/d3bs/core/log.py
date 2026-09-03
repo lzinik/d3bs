@@ -46,6 +46,7 @@ import logging
 import time
 from typing import Any
 
+from . import telemetry
 from .secret_scrubber import SecretRedactor
 
 # ---------------------------------------------------------------------------
@@ -258,7 +259,16 @@ def log_event(
         log_event(_log, logging.INFO, "stage.complete",
                   stage="implementer", duration_ms=1200,
                   token_input=4200, token_output=180, status="ok")
+
+    Phase 4 (plan §5, §3.9): when a ``telemetry.span(...)`` is currently
+    active, ``trace_id``/``span_id`` are threaded into the record's
+    ``extra`` too — a genuine no-op call (``current_trace_context``
+    returns ``None`` immediately) unless OTel is actually enabled, so
+    this costs nothing on the hot path otherwise.
     """
+    trace_ctx = telemetry.current_trace_context()
+    if trace_ctx:
+        fields = {**trace_ctx, **fields}
     logger.log(level, event, extra={"event": event, **fields})
 
 

@@ -502,6 +502,88 @@ mode.
   claimable normally.
 - Global agent concurrency = workers × per-worker `--concurrency`.
 
+## Observability: tracing, metrics, rate limiting, tenant caps
+
+**Tracing (OpenTelemetry).** `core/telemetry.py` is a facade — `span()`,
+`counter()`, `histogram()` — that is a genuine no-op unless BOTH
+`D3BS_OTEL_ENABLED=1` AND the `d3bs[otel]` extra
+(`opentelemetry-sdk` + `opentelemetry-exporter-otlp`, on top of the
+always-present `opentelemetry-api`) is installed; the exporter target
+is the standard `OTEL_EXPORTER_OTLP_ENDPOINT` env var, and the resource
+`service.name` is `d3bs-<mode>` from `D3BS_OTEL_SERVICE_MODE` (set this
+per process — e.g. `serve`, `worker` — there is no automatic detection).
+Spans: `d3bs.run` (one per `execute()`/`resume()` drive: `run_id`,
+`workflow`, `tenant_id`, `mode`, and the resulting `status` set once the
+drive returns), `d3bs.node` (one per node execution task: `node_id`,
+`kind`, `attempt`, `status`), `d3bs.llm.request` (one per LLM call:
+`provider`, `model`). When a span is active, `core/log.py`'s
+`log_event` threads `trace_id`/`span_id` into the structured log record
+automatically. Neither `opentelemetry` nor `prometheus_client` (below)
+is ever imported at module level outside `core/telemetry.py` itself —
+the rest of the codebase only calls the facade.
+
+**Metrics (`GET /metrics`).** Prometheus text exposition format via
+`prometheus_client` (the `d3bs[metrics]` extra) — 501 with a clear body
+if that extra isn't installed. Counters `d3bs_runs_total{mode,status}`,
+`d3bs_node_executions_total{kind,status}`, `d3bs_llm_requests_total
+{provider}`, `d3bs_rate_limited_total{scope}`,
+`d3bs_tenant_cap_deferrals_total`; gauges `d3bs_active_runs` (this
+process's own in-flight drives — always 0 on a `serve` API pod, which
+never drives runs itself), `d3bs_worker_active_drives` (set by `d3bs
+worker` on every tick, but NOT scrapable today — the worker process
+runs no HTTP server, and gauges are Prometheus-only in
+`core/telemetry.py`'s facade, never mirrored to OTel; recorded anyway
+so a future worker-side `/metrics` has nothing left to wire up);
+histograms `d3bs_node_duration_seconds`,
+`d3bs_llm_request_seconds`. `d3bs_webhook_deliveries_total{provider,
+outcome}` is in the catalog but not yet wired into the webhook route.
+Bearer-protected by the SAME auth as `/api/*` (a tenant API key in
+`serve` mode, the file token in `d3bs web`) unless
+`D3BS_METRICS_PUBLIC=1`, for a scraper on a private network with no
+credential to hand it.
+
+**Rate limiting.** `api/ratelimit.py`'s `RateLimitMiddleware` wraps
+every `/api/*` route with an in-process token bucket, keyed by a hash
+of the caller's `Authorization` header (NOT a verified `Principal` —
+re-verifying in ASGI middleware, ahead of FastAPI's dependency
+injection, would double-authenticate every request against Postgres;
+see that module's docstring for the tradeoff this accepts). Default
+600 requests/min sustained, burst 120; `/api/builder/*` and
+`/api/workflows/*/trigger` (LLM-backed / side-effecting) get a
+separate, tighter bucket at 60/min, burst 20. A rejected request gets
+`429` with a `Retry-After` header and increments
+`d3bs_rate_limited_total{scope}`. **Per-process** — a fleet of `serve`
+pods each enforce their own ceiling independently, so the effective
+ceiling scales with pod count; closing that needs a shared counter
+(Postgres/Redis), out of scope here. Knobs: `D3BS_RATE_LIMIT_ENABLED`
+(default `1`), `D3BS_RATE_LIMIT_RPM` (600), `D3BS_RATE_LIMIT_BURST`
+(120), `D3BS_RATE_LIMIT_BUILDER_RPM` (60), `D3BS_RATE_LIMIT_BUILDER_BURST`
+(20). In `d3bs web` there is exactly one credential (the file token),
+so the whole mechanism is effectively off.
+
+**Per-tenant worker concurrency cap.** `tenants.max_concurrent_runs`
+(migration `_0005_tenant_limits` — see that file's docstring for a
+numbering caveat around PR "4.6"'s own migration) caps how many runs a
+tenant may have `running` at once, across the whole worker fleet.
+`NULL` (the default for every tenant) falls back to the process-wide
+`D3BS_TENANT_MAX_CONCURRENT_RUNS` (default 4) — this is deliberately
+NOT the same convention as `managed_token_quota`'s NULL-is-unlimited;
+an uncapped brand-new tenant on a shared worker pool is the wrong
+default. Set per tenant with
+`d3bs tenant quota-set <id> <tokens> --max-concurrent-runs N` (or
+`--max-concurrent-runs none` to clear back to the default). Enforced in
+`hosted/lease.py`'s `claim_due_runs`: a tenant already at its cap has
+its OTHER due runs simply skipped that tick — they stay `parked` and
+claimable, picked up as soon as one of the tenant's runs stops being
+`running`. The check is a correlated subquery read moments before the
+claim's own `FOR UPDATE SKIP LOCKED`, not one atomic statement, so a
+**small overshoot under contention is possible and accepted** (documented
+in `lease.py`'s `_TENANT_AT_CAP_SQL`) — the worker's own global
+`--concurrency` bound is unaffected and still the hard ceiling on any
+one worker process. `d3bs_tenant_cap_deferrals_total` counts due rows
+skipped this way (best-effort, sampled once per worker tick, not a
+transactionally-consistent count).
+
 ## Cancelling a run
 
 `POST /api/runs/{id}/cancel` (tenant-scoped, same 404-across-tenants

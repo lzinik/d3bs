@@ -189,6 +189,14 @@ Three config tiers, evaluated in this order:
 | `D3BS_SANDBOX_MAX_OUTPUT_BYTES` | `1048576` | Per-stream (stdout/stderr) cap on captured `exec()` output; excess is streamed and discarded, not buffered. |
 | `D3BS_SANDBOX_ORPHAN_MAX_AGE` | `6` | Hours a labelled sandbox container must age before the orphan-GC sweep removes it (containers younger than this are never touched). |
 | `D3BS_CACHE_ROOT` | `~/.cache/d3bs` | Override cache directory. |
+| `D3BS_OTEL_ENABLED` | `0` | `1` turns on OpenTelemetry span/metric export (needs the `d3bs[otel]` extra); a true no-op otherwise. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Standard OTel var: where spans/metrics export to. |
+| `D3BS_OTEL_SERVICE_MODE` | `unknown` | Resource `service.name=d3bs-<mode>` — set per process (`web`/`serve`/`worker`). |
+| `D3BS_METRICS_PUBLIC` | `0` | `1` exposes `GET /metrics` unauthenticated (for a scraper with no credential). |
+| `D3BS_RATE_LIMIT_ENABLED` | `1` | `0` disables the `/api/*` rate limiter outright. |
+| `D3BS_RATE_LIMIT_RPM` / `D3BS_RATE_LIMIT_BURST` | `600` / `120` | Default `/api/*` token-bucket sustained rate / burst. |
+| `D3BS_RATE_LIMIT_BUILDER_RPM` / `D3BS_RATE_LIMIT_BUILDER_BURST` | `60` / `20` | Tighter bucket for `/api/builder/*` and `/api/workflows/*/trigger`. |
+| `D3BS_TENANT_MAX_CONCURRENT_RUNS` | `4` | Hosted: default per-tenant worker concurrency cap (`tenants.max_concurrent_runs` overrides per tenant). |
 
 Stored workflow documents support `${VAR}` env expansion, and — in hosted
 mode — `${secret:KEY}` references resolved from the tenant credential store

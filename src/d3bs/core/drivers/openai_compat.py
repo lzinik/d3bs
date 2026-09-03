@@ -67,10 +67,11 @@ import logging
 import time
 import uuid
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from .. import telemetry
 from ..agent_loader import AgentSpec
 from ..config import (
     DEFAULT_MAX_ITERATIONS,
@@ -188,6 +189,10 @@ class OpenAICompatDriver:
         extra_tools: list[SessionTool] | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        # Telemetry-only label (plan §5/§3.9): the host this driver talks
+        # to, used as `d3bs.llm.request`'s/`d3bs_llm_requests_total`'s
+        # `provider` attribute — never used for routing/validation.
+        self._provider_label = urlparse(self._base_url).hostname or "unknown"
         self._api_key = api_key
         self._default_model = default_model
         self._redactor = SecretRedactor(known_secrets=list(known_secrets or []))
@@ -346,15 +351,23 @@ class OpenAICompatDriver:
             if tool_defs:
                 body["tools"] = tool_defs
                 body["tool_choice"] = "auto"
-            resp = await request_with_retry(
-                lambda: client.post(
-                    _join_api_url(self._base_url, "chat/completions"),
-                    json=body,
-                    headers=headers,
-                ),
-                label=f"llm chat {stage.id}",
-                on_attempt=_count_attempt,
+            _req_t0 = time.monotonic()
+            with telemetry.span(
+                "d3bs.llm.request", provider=self._provider_label, model=model,
+            ):
+                resp = await request_with_retry(
+                    lambda: client.post(
+                        _join_api_url(self._base_url, "chat/completions"),
+                        json=body,
+                        headers=headers,
+                    ),
+                    label=f"llm chat {stage.id}",
+                    on_attempt=_count_attempt,
+                )
+            telemetry.histogram("d3bs_llm_request_seconds").record(
+                time.monotonic() - _req_t0
             )
+            telemetry.counter("d3bs_llm_requests_total").add(1, provider=self._provider_label)
             resp.raise_for_status()
             data: dict[str, Any] = resp.json()
             return data

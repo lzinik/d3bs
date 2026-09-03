@@ -47,6 +47,7 @@ import inspect
 import json
 import logging
 import re
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -54,6 +55,7 @@ from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import Any
 
+from .. import telemetry
 from ..config import DevflowConfig
 from ..log import log_event
 from ..pipeline import StageResult, StageRunner, StageSpec
@@ -423,6 +425,7 @@ class WorkflowEngine:
         clock: Clock | None = None,
         max_concurrency: int = 4,
         secret_resolver: SecretResolver | None = None,
+        mode: str = "unknown",
     ) -> None:
         self._store = store
         self._registry = registry
@@ -434,6 +437,14 @@ class WorkflowEngine:
         self._clock = clock or Clock()
         self._router = ProviderRouter(self._providers, self._config)
         self._semaphore = asyncio.Semaphore(max_concurrency)
+        #: Phase 4 telemetry (plan §5/§3.9): the `mode` attribute on the
+        #: `d3bs.run` span/`d3bs_runs_total` metric — "web" | "serve" |
+        #: whatever the caller names its delivery mode. Purely a label;
+        #: never read by engine logic. Defaults to "unknown" so existing
+        #: callers (workflow_runtime.py, tenant_runtime.py) need no
+        #: changes to keep working — wiring the real value through is a
+        #: follow-up in whichever PR owns those call sites.
+        self._mode = mode
         # H5: injectable (kind, key) -> value resolver for ${secret:KEY}/
         # ${VAR} references inside a node's `with:` — called per action
         # leaf in `_execute_action`, never at doc load/parse time. None
@@ -470,7 +481,16 @@ class WorkflowEngine:
         )
         assert rs.doc.start is not None
         self._schedule(rs, rs.doc.start)
-        return await self._drive(rs)
+        with telemetry.span(
+            "d3bs.run", run_id=run_id, workflow=rs.doc.workflow,
+            tenant_id=rs.run.tenant_id, mode=self._mode,
+        ) as run_span:
+            handle = await self._drive(rs)
+            run_span.set_attribute("status", handle.status)
+            telemetry.counter("d3bs_runs_total").add(
+                1, mode=self._mode, status=handle.status
+            )
+            return handle
 
     async def resume(
         self,
@@ -593,7 +613,16 @@ class WorkflowEngine:
         # once nothing more is unfired.
         if rs.terminal is None:
             await self._replay_unfired_edges(rs, skip_nodes=fired_live)
-        return await self._drive(rs)
+        with telemetry.span(
+            "d3bs.run", run_id=run_id, workflow=rs.doc.workflow,
+            tenant_id=rs.run.tenant_id, mode=self._mode,
+        ) as run_span:
+            handle = await self._drive(rs)
+            run_span.set_attribute("status", handle.status)
+            telemetry.counter("d3bs_runs_total").add(
+                1, mode=self._mode, status=handle.status
+            )
+            return handle
 
     async def _acquire(
         self, rs: _RunState, *, allowed_statuses: tuple[RunStatus, ...]
@@ -1083,7 +1112,7 @@ class WorkflowEngine:
                 rs.llm_calls += 1
         rs.active.add(node_id)
         task = asyncio.create_task(
-            self._run_node(rs, node, seq=seq, start_attempt=start_attempt),
+            self._run_node_traced(rs, node, seq=seq, start_attempt=start_attempt),
             name=f"wf-{rs.run.run_id[:8]}-{node_id}",
         )
         rs.tasks.add(task)
@@ -1107,6 +1136,39 @@ class WorkflowEngine:
     # ------------------------------------------------------------------
     #  Node execution
     # ------------------------------------------------------------------
+
+    async def _run_node_traced(
+        self, rs: _RunState, node: NodeSpec, *, seq: int | None, start_attempt: int
+    ) -> None:
+        """Telemetry-only wrapper around `_run_node` (plan §5/§3.9):
+        opens the `d3bs.node` span for the task's whole lifetime — the
+        task-creation boundary in `_schedule`, not `_run_node` itself,
+        so `_run_node`'s own carefully-ordered cancellation/epoch-
+        fencing logic stays completely untouched. `rs.channels[node.id]`
+        is populated by `_complete_node` (called from inside
+        `_run_node`, before it returns) on every non-timer path, so it
+        reliably reflects this execution's own outcome by the time this
+        wrapper's `finally` reads it — an exception/cancellation instead
+        propagates through the `with` block unmodified, and a real OTel
+        span records that automatically."""
+        kind = _node_kind(node)
+        t0 = time.monotonic()
+        with telemetry.span(
+            "d3bs.node", run_id=rs.run.run_id, node=node.id,
+            kind=kind, attempt=start_attempt,
+        ) as node_span:
+            try:
+                await self._run_node(rs, node, seq=seq, start_attempt=start_attempt)
+            finally:
+                status = rs.channels.get(node.id, {}).get("status")
+                if status is not None:
+                    node_span.set_attribute("status", status)
+                    telemetry.counter("d3bs_node_executions_total").add(
+                        1, kind=kind, status=status
+                    )
+                telemetry.histogram("d3bs_node_duration_seconds").record(
+                    time.monotonic() - t0
+                )
 
     async def _run_node(
         self, rs: _RunState, node: NodeSpec, *, seq: int | None, start_attempt: int

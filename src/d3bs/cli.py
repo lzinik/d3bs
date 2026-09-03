@@ -1262,12 +1262,25 @@ def tenant_quota_set(
     tokens: str = typer.Argument(
         ..., help="Monthly managed-token quota, or 'none' for unlimited."
     ),
+    max_concurrent_runs: str | None = typer.Option(
+        None,
+        "--max-concurrent-runs",
+        help=(
+            "Concurrent-run cap for this tenant (plan §5 Phase 4, §3 item "
+            "10), or 'none' to fall back to the process-wide "
+            "D3BS_TENANT_MAX_CONCURRENT_RUNS default. Omit to leave the "
+            "tenant's current cap unchanged."
+        ),
+    ),
     db_url: str | None = typer.Option(None, "--db-url"),
 ) -> None:
-    """Set (or clear) the tenant's monthly managed-inference quota.
+    """Set (or clear) the tenant's monthly managed-inference quota, and
+    optionally its worker concurrency cap.
 
-    Gates ONLY the platform-credential path — BYO tenants are never
-    blocked. Applies from the next admission check; no restart.
+    The token quota gates ONLY the platform-credential path — BYO
+    tenants are never blocked; applies from the next admission check.
+    The concurrency cap gates ALL runs (BYO included) at claim time in
+    the worker — see ``hosted/lease.py``'s ``claim_due_runs``.
     """
     if tokens.lower() == "none":
         quota: int | None = None
@@ -1279,6 +1292,24 @@ def tenant_quota_set(
             raise typer.Exit(2) from None
         if quota < 0:
             typer.secho("tokens must be >= 0", fg="red", err=True)
+            raise typer.Exit(2)
+
+    set_cap = max_concurrent_runs is not None
+    cap: int | None = None
+    if set_cap and max_concurrent_runs.lower() != "none":  # type: ignore[union-attr]
+        try:
+            cap = int(max_concurrent_runs)  # type: ignore[arg-type]
+        except ValueError:
+            typer.secho(
+                "--max-concurrent-runs must be an integer or 'none'",
+                fg="red", err=True,
+            )
+            raise typer.Exit(2) from None
+        if cap < 1:
+            # A tenant that can never claim a run is never a useful
+            # setting, only a confusing footgun — see core/config.py's
+            # DEFAULT_TENANT_MAX_CONCURRENT_RUNS docstring.
+            typer.secho("--max-concurrent-runs must be >= 1", fg="red", err=True)
             raise typer.Exit(2)
 
     async def _run() -> None:
@@ -1294,6 +1325,16 @@ def tenant_quota_set(
                 raise typer.Exit(1)
             label = "unlimited" if quota is None else f"{quota} tokens/month"
             typer.secho(f"{tenant_id}: managed quota -> {label}", fg="green")
+            if set_cap:
+                await pool.execute(
+                    "UPDATE tenants SET max_concurrent_runs = $2 WHERE tenant_id = $1",
+                    tenant_id,
+                    cap,
+                )
+                cap_label = "process default" if cap is None else str(cap)
+                typer.secho(
+                    f"{tenant_id}: max concurrent runs -> {cap_label}", fg="green"
+                )
         finally:
             await pool.close()
 

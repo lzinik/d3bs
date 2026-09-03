@@ -38,6 +38,14 @@ export packs.
   UI keeps it in localStorage and sends `Authorization: Bearer`.
   Delete the token file to rotate. Phase 5 replaces this wholesale
   with multi-tenant auth.
+- **Metrics + rate limiting.** `GET /metrics` (Prometheus text format,
+  needs the `d3bs[metrics]` extra) is bearer-protected by the same
+  token, unless `D3BS_METRICS_PUBLIC=1`. `/api/*` carries a per-process
+  token-bucket rate limit (600/min sustained, burst 120 — see
+  `docs/hosted.md`'s Observability section for the full knob list and
+  `d3bs_*` metric catalog, which applies identically in web mode); with
+  a single credential in play, this is generous enough to be
+  effectively invisible to normal use.
 - **Same-origin proxy.** The Next app rewrites `/api/*` to
   `D3BS_API_ORIGIN` (default `http://127.0.0.1:8787`) — no CORS, and
   the SSE stream works with a plain header. The backend also accepts a

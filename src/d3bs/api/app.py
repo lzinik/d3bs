@@ -17,10 +17,12 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 
 from ..agents import BUILTIN_AGENTS
+from ..core import telemetry
 from ..core.log import log_event
 from ..core.workflow.engine import RunHandle
 from ..core.workflow.scheduler import WakeScheduler
@@ -28,6 +30,7 @@ from ..workflow_runtime import WorkflowRuntime, build_runtime, resolve_config_le
 from . import agents, billing, builder, connectors, context, runs, webhooks_tenant, workflows
 from .auth import Principal, load_or_create_token, require_token
 from .events import EventBus, install_handler, remove_handler
+from .ratelimit import RateLimitMiddleware
 
 _log = logging.getLogger(__name__)
 
@@ -319,6 +322,13 @@ def create_app(
         default_limit=_DEFAULT_MAX_BODY_BYTES,
         path_limits=(("/webhooks/", _WEBHOOK_MAX_BODY_BYTES),),
     )
+    # Phase 4 (plan §5, §3 item 10): token-bucket rate limiting on
+    # /api/*, added LAST so it wraps everything else including the
+    # body-limit middleware above — a rate-limited request is rejected
+    # before this process spends any effort on it, body included. Both
+    # modes get it; in `d3bs web` there is exactly one credential (the
+    # file token) so it is effectively off — see ratelimit.py's docstring.
+    app.add_middleware(RateLimitMiddleware)
 
     @app.get("/api/health")
     async def health(request: Request) -> dict[str, str]:
@@ -394,6 +404,44 @@ def create_app(
             "until": until_dt.isoformat(),
             **summary,
         }
+
+    _metrics_bearer = HTTPBearer(auto_error=False)
+
+    @app.get("/metrics")
+    async def metrics(
+        request: Request,
+        credentials: HTTPAuthorizationCredentials | None = Depends(_metrics_bearer),
+    ) -> Response:
+        """Phase 4 (plan §5, §3 item 9): Prometheus text exposition
+        format via `prometheus_client` when installed, else 501 with a
+        clear body. Bearer-protected by the SAME auth as `/api/*`
+        (simplest option per the plan — an operator token/separate port
+        would need more machinery) unless `D3BS_METRICS_PUBLIC=1`, for
+        scraping from a private network with no credential to hand a
+        scraper.
+        """
+        if os.environ.get("D3BS_METRICS_PUBLIC") != "1":
+            await require_token(request, credentials)
+        # Computed at scrape time from the SAME registry every route
+        # already spawns/reaps run tasks in (`run_tasks` — see the
+        # lifespan above and api/runs.py's `spawn_run_task`), so this
+        # never needs its own increment/decrement bookkeeping to drift
+        # out of sync. Always 0 in `serve` mode: that API process never
+        # drives runs itself (workers do) — see `d3bs_worker_active_drives`.
+        run_tasks = getattr(request.app.state, "run_tasks", None) or {}
+        telemetry.gauge("d3bs_active_runs").set(len(run_tasks))
+        rendered = telemetry.render_prometheus_metrics()
+        if rendered is None:
+            return Response(
+                content=(
+                    "prometheus_client is not installed on this process; "
+                    "install the d3bs[metrics] extra to expose /metrics"
+                ),
+                status_code=501,
+                media_type="text/plain",
+            )
+        body, content_type = rendered
+        return Response(content=body, media_type=content_type)
 
     app.include_router(runs.router, prefix="/api")
     app.include_router(agents.router, prefix="/api")

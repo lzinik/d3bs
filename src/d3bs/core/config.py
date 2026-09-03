@@ -17,6 +17,7 @@ import os
 import re
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -893,3 +894,75 @@ def resolve_master_keys(env: Mapping[str, str] | None = None) -> list[str]:
             return keys
     single = e.get("D3BS_MASTER_KEY")
     return [single] if single else []
+
+
+# ----------------------------------------------------------------------------
+#  Phase 4 operational knobs: API rate limiting + per-tenant concurrency cap
+# ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RateLimitConfig:
+    """``api/ratelimit.py``'s token-bucket knobs (plan §5 Phase 4, §5
+    "rate limiting ... on serve"). Per-process, in-memory — see that
+    module's docstring for what that does and doesn't cover.
+
+    ``rpm``/``burst`` govern the default ``/api/*`` bucket; ``builder_rpm``/
+    ``builder_burst`` govern the tighter bucket for LLM-backed /
+    side-effecting routes (``/api/builder/*``, ``/api/workflows/*/trigger``).
+    ``enabled=False`` (``D3BS_RATE_LIMIT_ENABLED=0``) disables the
+    middleware outright — an emergency escape hatch, not a supported
+    steady state.
+    """
+
+    enabled: bool = True
+    rpm: float = 600.0
+    burst: float = 120.0
+    builder_rpm: float = 60.0
+    builder_burst: float = 20.0
+
+
+def resolve_rate_limit_config(env: Mapping[str, str] | None = None) -> RateLimitConfig:
+    """``D3BS_RATE_LIMIT_ENABLED`` (default ``1``), ``D3BS_RATE_LIMIT_RPM``
+    (600), ``D3BS_RATE_LIMIT_BURST`` (120), ``D3BS_RATE_LIMIT_BUILDER_RPM``
+    (60), ``D3BS_RATE_LIMIT_BUILDER_BURST`` (20)."""
+    e = os.environ if env is None else env
+    return RateLimitConfig(
+        enabled=_env_bool(e, "D3BS_RATE_LIMIT_ENABLED", True),
+        rpm=float(e.get("D3BS_RATE_LIMIT_RPM", RateLimitConfig.rpm)),
+        burst=float(e.get("D3BS_RATE_LIMIT_BURST", RateLimitConfig.burst)),
+        builder_rpm=float(
+            e.get("D3BS_RATE_LIMIT_BUILDER_RPM", RateLimitConfig.builder_rpm)
+        ),
+        builder_burst=float(
+            e.get("D3BS_RATE_LIMIT_BUILDER_BURST", RateLimitConfig.builder_burst)
+        ),
+    )
+
+
+#: Default per-tenant cap on concurrently-driven runs (plan §5 Phase 4,
+#: §3 item 10 "per-tenant concurrency caps on serve") — the worker's
+#: claim predicate skips a tenant already at this many running/leased
+#: runs. ``NULL`` in ``tenants.max_concurrent_runs`` (the default for
+#: every row — see ``hosted/migrations/_0005_tenant_limits.py``, whose
+#: own docstring flags a numbering caveat around PR "4.6") means
+#: "use this default", NOT
+#: "unlimited": unlike ``managed_token_quota``'s NULL-is-unlimited
+#: convention, a brand-new tenant silently getting uncapped concurrency
+#: on a shared worker pool is the wrong failure mode. An operator who
+#: wants a tenant genuinely uncapped sets an explicit large number via
+#: ``d3bs tenant quota-set --max-concurrent-runs``; ``0`` or negative
+#: is rejected there (a tenant that can never run anything is never a
+#: useful setting, only a confusing footgun).
+DEFAULT_TENANT_MAX_CONCURRENT_RUNS = int(
+    os.environ.get("D3BS_TENANT_MAX_CONCURRENT_RUNS", "4")
+)
+
+
+def resolve_tenant_max_concurrent_runs(env: Mapping[str, str] | None = None) -> int:
+    """``D3BS_TENANT_MAX_CONCURRENT_RUNS`` (default 4) — the fallback
+    applied to a tenant whose own ``max_concurrent_runs`` column is
+    NULL. Read fresh (not module-level) so tests can override it via
+    ``env`` without reimporting this module."""
+    e = os.environ if env is None else env
+    return int(e.get("D3BS_TENANT_MAX_CONCURRENT_RUNS", "4"))
