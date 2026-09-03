@@ -345,11 +345,18 @@ async def test_v1_ddl_db_migrates_forward(tmp_path: Path) -> None:
 
     conn = sqlite3.connect(db)
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
-    # v4 migration (PR 2.3, run cancel) actually ran too — the column
-    # didn't exist in the v1 DDL above, so this proves _MIGRATION_V4
-    # applied rather than being silently skipped.
+    # v4 migration (PR 2.3 run cancel + Phase 2.1/2.2 owner-epoch
+    # fencing/fires-as-rows) actually ran too — none of these existed
+    # in the v1 DDL above, so this proves _MIGRATION_V4 applied rather
+    # than being silently skipped.
     cols = {row[1] for row in conn.execute("PRAGMA table_info(workflow_runs)").fetchall()}
     assert "cancel_requested" in cols
+    assert "owner_epoch" in cols
+    tables = {
+        r[0]
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    assert "edge_fires" in tables
     conn.close()
 
 

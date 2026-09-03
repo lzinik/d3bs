@@ -238,6 +238,14 @@ async def test_fresh_db_gets_baseline_and_latest_version(pg_dsn: str) -> None:
             " WHERE table_name = 'tenant_credentials' AND column_name = 'key_version'"
         )
         assert col == "key_version"
+        # 0004's column + table (owner-epoch fencing / fires-as-rows,
+        # PR 2.1+2.2) actually got added.
+        col = await pool.fetchval(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_name = 'workflow_runs' AND column_name = 'owner_epoch'"
+        )
+        assert col == "owner_epoch"
+        assert await pool.fetchval("SELECT to_regclass('public.edge_fires')") == "edge_fires"
     finally:
         await pool.close()
 
@@ -272,6 +280,156 @@ async def test_pre_framework_db_bootstraps_to_v1_then_migrates_forward(pg_dsn: s
         ) == "Acme"
         # 0002 (a genuinely new migration relative to the snapshot)
         # DID apply — the column exists on the pre-existing table.
+        col = await pool.fetchval(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_name = 'tenant_credentials' AND column_name = 'key_version'"
+        )
+        assert col == "key_version"
+    finally:
+        await pool.close()
+
+
+#: The OLD idempotent-apply model's `schema.py` `SCHEMA`, as it stood
+#: right before this migrations framework replaced it (commit
+#: `170f0c8`) — i.e. AFTER PRs 2.3 (cancel_requested) and 2.1+2.2
+#: (owner_epoch, edge_fires) had each appended their
+#: `ADD COLUMN IF NOT EXISTS` lines, the actual shape any real
+#: pre-framework database could have been in right up until this PR
+#: merged. Bootstrapping THIS (as opposed to `_PRE_FRAMEWORK_DDL`
+#: above, which predates all of that) is the other half of "the
+#: bootstrap rule must be correct regardless of which point-in-time
+#: schema.py a pre-framework database actually last ran" — migrations
+#: 0002-0004 must all be safe no-ops here since every column/table they
+#: add already exists.
+_PRE_FRAMEWORK_DDL_FULLY_CURRENT = """
+CREATE TABLE schema_version (version INT NOT NULL);
+
+CREATE TABLE tenants (
+    tenant_id     TEXT PRIMARY KEY,
+    display_name  TEXT NOT NULL,
+    webhook_token TEXT NOT NULL UNIQUE,
+    status        TEXT NOT NULL DEFAULT 'active',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    managed_token_quota BIGINT
+);
+
+CREATE TABLE tenant_api_keys (
+    key_id     TEXT PRIMARY KEY,
+    tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
+    key_hash   TEXT NOT NULL,
+    name       TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    revoked_at TIMESTAMPTZ
+);
+
+CREATE SEQUENCE node_exec_seq_2;
+
+CREATE TABLE workflow_runs (
+    run_id           TEXT PRIMARY KEY,
+    tenant_id        TEXT NOT NULL REFERENCES tenants(tenant_id),
+    workflow_name    TEXT NOT NULL,
+    doc_json         TEXT NOT NULL,
+    trigger_json     TEXT NOT NULL DEFAULT '{}',
+    status           TEXT NOT NULL DEFAULT 'running',
+    status_reason    TEXT,
+    edge_fires_json  TEXT NOT NULL DEFAULT '{}',
+    wake_at          TIMESTAMPTZ,
+    owner_id         TEXT,
+    lease_expires_at TIMESTAMPTZ,
+    claimed_at       TIMESTAMPTZ,
+    resume_requested_at TIMESTAMPTZ,
+    resume_force     BOOLEAN NOT NULL DEFAULT false,
+    llm_managed      BOOLEAN NOT NULL DEFAULT false,
+    cancel_requested BOOLEAN NOT NULL DEFAULT false,
+    owner_epoch      BIGINT NOT NULL DEFAULT 0,
+    created_at       TIMESTAMPTZ NOT NULL,
+    updated_at       TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE node_executions (
+    run_id           TEXT NOT NULL,
+    seq              BIGINT NOT NULL,
+    tenant_id        TEXT NOT NULL,
+    node_id          TEXT NOT NULL,
+    node_kind        TEXT NOT NULL,
+    attempt          INT NOT NULL DEFAULT 1,
+    status           TEXT NOT NULL,
+    wake_at          TIMESTAMPTZ,
+    started_at       TIMESTAMPTZ NOT NULL,
+    finished_at      TIMESTAMPTZ,
+    outputs_json     TEXT,
+    error            TEXT,
+    token_usage_json TEXT,
+    PRIMARY KEY (run_id, seq)
+);
+
+CREATE TABLE action_journal (
+    run_id      TEXT NOT NULL,
+    idem_key    TEXT NOT NULL,
+    exec_seq    BIGINT NOT NULL,
+    action      TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    result_json TEXT,
+    created_at  TIMESTAMPTZ NOT NULL,
+    finished_at TIMESTAMPTZ,
+    PRIMARY KEY (run_id, idem_key)
+);
+
+CREATE TABLE tenant_credentials (
+    tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
+    key        TEXT NOT NULL,
+    ciphertext BYTEA NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, key)
+);
+
+CREATE TABLE credential_access_audit (
+    audit_id  BIGSERIAL PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    key       TEXT NOT NULL,
+    accessor  TEXT NOT NULL,
+    run_id    TEXT,
+    event     TEXT NOT NULL,
+    found     BOOLEAN NOT NULL DEFAULT true,
+    at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE edge_fires (
+    run_id             TEXT NOT NULL,
+    from_execution_seq BIGINT NOT NULL,
+    edge_index         INT NOT NULL,
+    to_node_id         TEXT NOT NULL,
+    fired_at           TIMESTAMPTZ NOT NULL,
+    epoch              BIGINT NOT NULL,
+    PRIMARY KEY (run_id, from_execution_seq, edge_index)
+);
+"""
+
+
+async def test_pre_framework_db_with_all_additive_columns_bootstraps_cleanly(
+    pg_dsn: str,
+) -> None:
+    """The other half of the bootstrap rule: a pre-framework database
+    that already ran PR 2.3's and PR 2.1+2.2's `ADD COLUMN IF NOT
+    EXISTS` appends (the actual shape of any real database between
+    those merging and this migrations framework replacing them) must
+    ALSO bootstrap cleanly — migrations 0002 (key_version), 0003
+    (cancel_requested — already present) and 0004 (owner_epoch,
+    edge_fires — already present) must all be safe no-ops."""
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(_PRE_FRAMEWORK_DDL_FULLY_CURRENT)
+    finally:
+        await conn.close()
+
+    pool = await create_pool(pg_dsn)
+    try:
+        await init_pg(pool)  # must not raise (every ALTER/CREATE is IF NOT EXISTS)
+        rows = await pool.fetch("SELECT version, name FROM schema_migrations ORDER BY version")
+        assert [(r["version"], r["name"]) for r in rows] == [
+            (m.version, m.name) for m in MIGRATIONS
+        ]
         col = await pool.fetchval(
             "SELECT column_name FROM information_schema.columns"
             " WHERE table_name = 'tenant_credentials' AND column_name = 'key_version'"
