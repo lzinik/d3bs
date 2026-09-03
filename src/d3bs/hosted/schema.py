@@ -203,6 +203,12 @@ CREATE TABLE IF NOT EXISTS webhook_bindings (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, provider, workflow_name)
 );
+
+-- Dispatch/lease hardening (idempotent append; no version bump — see
+-- the llm_managed note above). ``run_id`` lets a redelivered event
+-- adopt the run it already created instead of creating a duplicate
+-- (C3); it is stamped in the SAME statement that acks the event.
+ALTER TABLE queue_events ADD COLUMN IF NOT EXISTS run_id TEXT;
 """
 
 DEFAULT_TENANT_SEED = """

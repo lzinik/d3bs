@@ -29,6 +29,12 @@ class QueueEvent(BaseModel):
     kind: EventKind = "webhook.trigger"
     payload: dict[str, Any] = Field(default_factory=dict)
     attempts: int = 0
+    #: Set by ``ack`` the moment the run it dispatched exists and is
+    #: durable — BEFORE that run is driven (C3). A non-None value on a
+    #: claimed/redelivered row means "a run was already created for
+    #: this delivery; adopt it, do not create another" (see
+    #: ``hosted.dispatch.dispatch_event``).
+    run_id: str | None = None
 
 
 @runtime_checkable
@@ -43,10 +49,16 @@ class WorkQueue(Protocol):
         """Claim up to ``limit`` ready events (redelivers expired claims)."""
         ...
 
-    async def ack(self, event_seq: int) -> None: ...
+    async def ack(self, event_seq: int, *, run_id: str | None = None) -> None:
+        """Mark done; ``run_id`` (if given) is recorded in the SAME
+        statement so redelivery (of an already-acked row that somehow
+        comes back) can adopt the run instead of duplicating it."""
+        ...
 
     async def nack(
         self, event_seq: int, *, retry_in: timedelta, error: str | None = None
     ) -> None:
-        """Return an event for redelivery; dead-letters at max attempts."""
+        """Return an event for redelivery; dead-letters at max attempts.
+        A no-op if the event is no longer ``claimed`` (e.g. already
+        acked) — never reopens a done/dead row."""
         ...

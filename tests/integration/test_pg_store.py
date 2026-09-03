@@ -132,3 +132,49 @@ async def test_newer_schema_version_refused(pg_dsn) -> None:  # type: ignore[no-
     second = PostgresWorkflowStore(pg_dsn)
     with pytest.raises(RuntimeError, match="newer than supported"):
         await second.init()
+
+
+async def test_create_run_start_parked_and_leased_in_one_insert(pg_store) -> None:  # type: ignore[no-untyped-def]
+    """H11/C3: the additive create_run kwargs stamp the row's final
+    pre-drive state (parked and/or leased) in the SAME insert — no
+    follow-up statement a crash could land inside."""
+    from datetime import UTC, datetime, timedelta
+
+    # default behavior unchanged: 'running', no lease (existing callers).
+    await pg_store.create_run(
+        run_id="plain", workflow_name="wf", doc_json="{}", trigger={}
+    )
+    plain = await pg_store.get_run("plain")
+    assert plain is not None and plain.status == "running" and plain.wake_at is None
+
+    # start_parked alone: immediately claimable, no owner.
+    await pg_store.create_run(
+        run_id="parked-only", workflow_name="wf", doc_json="{}", trigger={},
+        start_parked=True,
+    )
+    parked = await pg_store.get_run("parked-only")
+    assert parked is not None and parked.status == "parked" and parked.wake_at is not None
+
+    # parked AND leased: claim_due_runs must NOT pick it up until the
+    # lease lapses (a dispatching worker owns it and is about to drive
+    # it directly via engine.resume, bypassing the claim loop).
+    lease_until = datetime.now(UTC) + timedelta(seconds=30)
+    await pg_store.create_run(
+        run_id="parked-leased", workflow_name="wf", doc_json="{}", trigger={},
+        start_parked=True, lease_owner="w1", lease_expires_at=lease_until,
+    )
+    pool = await pg_store._pool()
+    row = await pool.fetchrow(
+        "SELECT status, owner_id, lease_expires_at, claimed_at FROM workflow_runs"
+        " WHERE run_id = 'parked-leased'"
+    )
+    assert row is not None
+    assert row["status"] == "parked"
+    assert row["owner_id"] == "w1"
+    assert row["lease_expires_at"] is not None
+    assert row["claimed_at"] is not None
+
+    from d3bs.hosted.lease import claim_due_runs
+
+    claimed = await claim_due_runs(pool, owner="someone-else", limit=5)
+    assert "parked-leased" not in {c.run_id for c in claimed}

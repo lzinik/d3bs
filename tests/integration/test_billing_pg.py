@@ -248,7 +248,7 @@ async def test_dispatch_parks_managed_run_over_quota(
     )
     [event] = await queue.claim(owner="w1", limit=1, lease=timedelta(seconds=60))
     result = await dispatch_event(
-        event, base_store=pg_store, cred_store=cred_store, owner="w1"
+        event, base_store=pg_store, cred_store=cred_store, queue=queue, owner="w1"
     )
     assert result.status == "parked"
     run = await scoped.get_run(result.run_id)

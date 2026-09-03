@@ -144,6 +144,18 @@ class WorkflowStore(Protocol):
         doc_json: str,
         trigger: dict[str, Any],
         created_at: datetime | None = None,
+        #: Hosted-only (H11): create the row already 'parked',
+        #: wake_at=now() instead of 'running' — for a caller that will
+        #: never drive it locally (a worker's claim-due loop will).
+        #: The SQLite backend accepts and honors it too, for Protocol
+        #: parity; single-tenant `d3bs web` has no caller that needs it.
+        start_parked: bool = False,
+        #: Hosted-only (H11/C3): stamp a lease in the SAME insert, for
+        #: a caller (the dispatching worker) that already owns it and
+        #: is about to drive it via `engine.resume`. No-op on SQLite,
+        #: which has no distributed lease columns.
+        lease_owner: str | None = None,
+        lease_expires_at: datetime | None = None,
     ) -> None: ...
     async def get_run(self, run_id: str) -> RunRow | None: ...
     async def set_run_status(

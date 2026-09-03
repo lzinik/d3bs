@@ -125,3 +125,83 @@ async def test_reaper_respects_grace(pg_store, pool) -> None:  # type: ignore[no
     # reclaimable immediately
     claimed = await claim_due_runs(pool, owner="w-new", limit=5)
     assert "stalled" in {c.run_id for c in claimed}
+
+
+async def test_reaper_sweeps_orphaned_running_with_no_lease(pg_store, pool) -> None:  # type: ignore[no-untyped-def]
+    """H11: a run 'running' with NO lease at all (not merely expired —
+    e.g. a dispatch/drive crashed inside the process, alive long enough
+    for its own ``finally`` to clear the lease via ``release_run`` but
+    not to re-park or finalize the row). There is no lease timestamp to
+    compare against, so the reaper ages it out via ``updated_at``
+    instead, on the same grace window."""
+    await _mk_run(pg_store, "orphan")
+    await pool.execute(
+        "UPDATE workflow_runs SET status = 'running', owner_id = NULL,"
+        " lease_expires_at = NULL, updated_at = now() - interval '60s'"
+        " WHERE run_id = 'orphan'"
+    )
+    reaped = await reap_expired(pool, grace=timedelta(seconds=15))
+    assert reaped == ["orphan"]
+    row = await pool.fetchrow(
+        "SELECT status, status_reason, wake_at, owner_id FROM workflow_runs"
+        " WHERE run_id = 'orphan'"
+    )
+    assert row is not None
+    assert row["status"] == "parked" and row["wake_at"] is not None
+    assert row["owner_id"] is None
+    assert "orphan" in (row["status_reason"] or "").lower()
+    # reclaimable immediately, exactly like an ordinary expired lease
+    claimed = await claim_due_runs(pool, owner="w-new", limit=5)
+    assert "orphan" in {c.run_id for c in claimed}
+
+
+async def test_reaper_leaves_fresh_orphan_inside_grace(pg_store, pool) -> None:  # type: ignore[no-untyped-def]
+    """A running-with-no-lease row that was JUST created (updated_at
+    recent) is not yet an orphan — the dispatching worker may simply be
+    a moment away from registering its heartbeat."""
+    await _mk_run(pg_store, "fresh")
+    await pool.execute(
+        "UPDATE workflow_runs SET status = 'running', owner_id = NULL,"
+        " lease_expires_at = NULL WHERE run_id = 'fresh'"
+    )
+    reaped = await reap_expired(pool, grace=timedelta(seconds=15))
+    assert "fresh" not in reaped
+    row = await pool.fetchrow("SELECT status FROM workflow_runs WHERE run_id = 'fresh'")
+    assert row is not None and row["status"] == "running"
+
+
+async def test_request_resume_recovers_orphan_truthfully(pg_store, pool) -> None:  # type: ignore[no-untyped-def]
+    """H11: ``request_resume`` used to match only 'parked' rows, so a
+    run orphaned as 'running' with no lease made the resume API return
+    202 while updating zero rows. It must now match that case too, move
+    the row to 'parked' + resume-requested (claim_due_runs's only entry
+    point), and report truthfully whether it actually did anything."""
+    await _mk_run(pg_store, "stuck")
+    await pool.execute(
+        "UPDATE workflow_runs SET status = 'running', owner_id = NULL,"
+        " lease_expires_at = NULL WHERE run_id = 'stuck'"
+    )
+    assert await pg_store.is_orphaned_running("stuck") is True
+
+    matched = await pg_store.request_resume("stuck", force=False)
+    assert matched is True
+
+    row = await pool.fetchrow(
+        "SELECT status, resume_requested_at FROM workflow_runs WHERE run_id = 'stuck'"
+    )
+    assert row is not None
+    assert row["status"] == "parked" and row["resume_requested_at"] is not None
+    claimed = await claim_due_runs(pool, owner="w", limit=5)
+    assert "stuck" in {c.run_id for c in claimed}
+
+    # a run that is actively leased (valid lease, still running) is
+    # correctly left alone — not "recoverable this way".
+    await _mk_run(pg_store, "actively-driving")
+    await pool.execute(
+        "UPDATE workflow_runs SET status = 'running', owner_id = 'w-live',"
+        " lease_expires_at = now() + interval '30s' WHERE run_id = 'actively-driving'"
+    )
+    assert await pg_store.request_resume("actively-driving", force=False) is False
+
+    # an unknown run_id is truthfully a no-op too.
+    assert await pg_store.request_resume("does-not-exist", force=False) is False
