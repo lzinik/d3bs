@@ -233,12 +233,27 @@ async def test_condition_timeout_fails_run_not_silently_false(
 
     import d3bs.core.workflow.engine as engine_mod
 
+    # Kept deliberately short: `asyncio.wait_for` only detaches the
+    # AWAIT from the underlying `asyncio.to_thread` job on timeout — it
+    # cannot stop the real OS thread mid-`time.sleep` (Python threads
+    # aren't forcibly cancellable). That thread keeps running in the
+    # background past this test's `await`, so it must finish (and this
+    # test must wait for it) before the test function returns; otherwise
+    # it can still be running when a LATER test's pytest capture closes,
+    # and any attempt to touch stdout/stderr from it then raises
+    # "ValueError: I/O operation on closed file" — seen once in CI from
+    # an earlier version of this test that used a much longer sleep and
+    # never waited it out.
+    _SLEEP = 0.05
+    _TIMEOUT = 0.01
+    assert _TIMEOUT < _SLEEP  # the test is meaningless otherwise
+
     def _slow_eval(expr: str, *, trigger: Any, nodes: Any, run: Any) -> bool:
-        time_mod.sleep(0.2)
+        time_mod.sleep(_SLEEP)
         return True
 
     monkeypatch.setattr(engine_mod, "evaluate_condition", _slow_eval)
-    monkeypatch.setattr(engine_mod, "_CONDITION_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(engine_mod, "_CONDITION_TIMEOUT_SECONDS", _TIMEOUT)
 
     engine, _, registry, _, _ = _engine()
     _register_recorder(registry, "probe")
@@ -253,6 +268,67 @@ async def test_condition_timeout_fails_run_not_silently_false(
     assert handle.reason is not None
     assert handle.reason.startswith("condition_error:probe->done[0]")
     assert "exceeded" in handle.reason
+    # Drain the orphaned worker thread (see comment above) before this
+    # test — and its monkeypatches — go out of scope.
+    await asyncio.sleep(_SLEEP * 3)
+
+
+# ---------------------------------------------------------------------------
+#  M1 regression: a node's own condition evaluation must not create a
+#  window where a cycle's next lap silently coalesces away instead of
+#  running. See _fire_edges' docstring (two-pass: resolve every
+#  condition before scheduling any successor) for the mechanism.
+# ---------------------------------------------------------------------------
+
+
+async def test_condition_await_does_not_let_a_cycle_coalesce_away(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pins the ordering directly: an edge evaluator seam that yields
+    control mid-evaluation (a real ``asyncio.sleep`` inside the worker
+    thread's synchronous call, forcing a genuine thread hop) used to let
+    the OTHER branch of this two-node cycle (``a -> b -> a``) race ahead,
+    complete, and fire ``b -> a`` while ``a``'s own `_fire_edges` call —
+    evaluating its unrelated ``a -> done`` condition — had not returned
+    yet. That found ``a`` still `active` and coalesced the re-entry away,
+    silently stalling the cycle after 2 executions instead of escalating
+    at the configured cap of 7 (`failed: stalled: nothing to run` instead
+    of `escalated: limit_breached:max_node_executions`) — this is the
+    exact CI flake on `test_cycle_hits_max_node_executions_cap`,
+    reproduced deterministically here via the seam instead of relying on
+    real system load."""
+    import time as time_mod
+
+    import d3bs.core.workflow.engine as engine_mod
+
+    _SLEEP = 0.02
+
+    def _yielding_eval(expr: str, *, trigger: Any, nodes: Any, run: Any) -> bool:
+        time_mod.sleep(_SLEEP)  # force a real thread hop, every call
+        return False  # a -> done never fires; only a -> b / b -> a cycle
+
+    monkeypatch.setattr(engine_mod, "evaluate_condition", _yielding_eval)
+
+    engine, store, registry, _, _ = _engine()
+    _register_recorder(registry, "spin")
+    _register_recorder(registry, "spin2")
+    doc = {
+        "workflow": "loop-seam",
+        "nodes": [
+            {"id": "a", "type": "action", "action": "spin"},
+            {"id": "b", "type": "action", "action": "spin2"},
+        ],
+        "edges": [
+            {"from": "a", "to": "b"},
+            {"from": "b", "to": "a"},
+            {"from": "a", "to": "done", "if": "false"},
+        ],
+        "limits": _limits(max_node_executions=7),
+    }
+    run_id, handle = await _run(engine, doc)
+    assert handle.status == "escalated"
+    assert handle.reason == "limit_breached:max_node_executions"
+    assert (await store.counts(run_id))["node_executions"] == 7
 
 
 async def test_fan_out_runs_both_branches_and_or_join_coalesces() -> None:

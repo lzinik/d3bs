@@ -910,8 +910,36 @@ class WorkflowEngine:
     async def _fire_edges(
         self, rs: _RunState, node: NodeSpec, *, skip_targets: set[str] | None = None
     ) -> bool:
-        """Evaluate outgoing edges in doc order; returns True if any fired."""
-        fired_any = False
+        """Evaluate outgoing edges in doc order; returns True if any fired.
+
+        Two passes, deliberately: pass 1 walks edges in doc order exactly
+        as before this had a worker-thread hop (same max_fires/condition
+        checks, same early stop on a terminal-sentinel winner or
+        ``edge_mode="first"``) but does not call ``_schedule`` yet — it
+        only records which edges won. Pass 2 applies every in-memory
+        effect (edge_fires bookkeeping, the terminal set+return,
+        ``_schedule``) back-to-back with NO ``await`` in between.
+
+        Why the split: ``_schedule`` calls ``asyncio.create_task``, and
+        once a successor task exists it can start running the moment
+        this coroutine next yields. Before this split, that yield could
+        happen mid-pass, at a LATER sibling edge's condition await (M1's
+        worker-thread hop) — so a fast successor could race ahead,
+        complete, and fire back into THIS node while THIS node's own
+        ``_fire_edges`` call (and therefore its task) had not returned
+        yet. That finds the node still ``active`` (its task genuinely
+        hasn't finished) and the coalescing guard drops the fire as if
+        it were a concurrent duplicate — silently ending a cycle early
+        instead of escalating on its execution cap (caught as a rare CI
+        flake on ``test_cycle_hits_max_node_executions_cap``: ``escalated``
+        expected, ``failed: stalled: nothing to run`` observed). Deferring
+        every ``_schedule`` call until every condition for this
+        completion is already resolved closes that window: no successor
+        task can exist, let alone run, until this node's edge-firing
+        decision for THIS completion is fully settled — restoring the
+        atomicity ``_fire_edges`` had before any edge could await.
+        """
+        winners: list[tuple[str, str]] = []  # (edge_fires key, target)
         for idx, edge in rs.doc.edges_from(node.id):
             if skip_targets and edge.to in skip_targets:
                 continue
@@ -928,14 +956,18 @@ class WorkflowEngine:
                     # anywhere, it terminates the run loudly instead.
                     rs.set_terminal("failed", f"condition_error:{key}: {e}")
                     return True
+            winners.append((key, edge.to))
+            if edge.to in TERMINAL_SENTINELS or node.edge_mode == "first":
+                break
+
+        fired_any = False
+        for key, target in winners:
             rs.edge_fires[key] = rs.edge_fires.get(key, 0) + 1
             fired_any = True
-            if edge.to in TERMINAL_SENTINELS:
-                rs.set_terminal(edge.to, None)
+            if target in TERMINAL_SENTINELS:
+                rs.set_terminal(target, None)
                 return True
-            self._schedule(rs, edge.to)
-            if node.edge_mode == "first":
-                break
+            self._schedule(rs, target)
         return fired_any
 
     # ------------------------------------------------------------------
