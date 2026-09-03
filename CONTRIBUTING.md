@@ -153,6 +153,15 @@ the convention consistent so the bot's output blends in.
 
 CI (lint + unit tests + security scan) must pass before merge.
 
+## Releases
+
+Versions come from git tags (`v0.1.0`, `v0.2.0`, ...) via `hatch-vcs` —
+there is no version number to bump by hand in `pyproject.toml`, and
+nothing in this repo tags a release automatically. Cutting one (updating
+`CHANGELOG.md`, tagging, and what `.github/workflows/release.yml` builds
+and attaches) is documented in [`docs/releasing.md`](docs/releasing.md);
+only the maintainer tags releases.
+
 ## Project conventions
 
 - **Every non-trivial edit gets a rationale comment.** The codebase is

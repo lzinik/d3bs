@@ -61,8 +61,9 @@ generalizes.
 ## Quick start
 
 ```bash
-# 1. Install (private repo — needs SSH access to lzinik/d3bs)
-pipx install "d3bs[claude] @ git+ssh://git@github.com/lzinik/d3bs"
+# 1. Install (private repo — needs SSH access to lzinik/d3bs), pinned to
+#    the latest tagged release rather than a moving HEAD:
+pipx install "d3bs[claude] @ git+ssh://git@github.com/lzinik/d3bs@v0.1.0"
 
 # 2. One-shot bootstrap: prereq checks + auth + optional sandbox build
 d3bs init
@@ -72,6 +73,19 @@ d3bs web
 # → http://127.0.0.1:8787  (prints the API token on first run only;
 #   after that, use --show-token or read ~/.local/state/d3bs/web_token)
 ```
+
+> `v0.1.0` predates the platform pivot (see `CHANGELOG.md`'s
+> `[0.1.0-pre]` section) — pin to the latest tag once one exists.
+> Once a `v0.2.0`-or-later release is cut, its GitHub Release page
+> carries a prebuilt wheel + SBOM + provenance attestation, and
+> `pipx install` can point at that instead — no SSH key needed, just
+> `gh` and repo read access:
+> ```bash
+> gh release download v0.2.0 -R lzinik/d3bs -p '*.whl'
+> pipx install "./d3bs-0.2.0-py3-none-any.whl[claude]"
+> ```
+> See [`docs/releasing.md`](docs/releasing.md) for how releases are cut
+> and verified.
 
 From the web app: create a workflow from the template gallery, **describe
 it and let the builder generate it**, or start from scratch; edit the

@@ -322,6 +322,47 @@ the keyring here — has no re-run-a-command recovery path if lost).
 
 ---
 
+## Release / upgrade
+
+d3bs releases are cut from `vX.Y.Z` git tags — see
+[`releasing.md`](releasing.md) for how a release is built (wheel + sdist
++ SBOM + provenance attestation, no PyPI publish) and what's attached to
+it. To upgrade a running deployment:
+
+1. **Check what you're running.** `d3bs --version` (or `GET
+   /api/health`'s `version` field for `web`/`serve`) reports the
+   installed package's version, resolved from its build metadata —
+   `X.Y.Z` for an install from a tagged release, `X.Y.Z.devN+g<sha>` for
+   anything built off an untagged commit.
+2. **Pin the next install to a tag, don't float `HEAD`:**
+   ```bash
+   # From a GitHub Release (once v0.2.0 or later exists — no SSH needed):
+   gh release download v0.2.0 -R lzinik/d3bs -p '*.whl'
+   pipx install --force "./d3bs-0.2.0-py3-none-any.whl[claude]"
+   # or, with SSH access, pinned the same way the Quick start line is:
+   pipx install --force "d3bs[claude] @ git+ssh://git@github.com/lzinik/d3bs@v0.2.0"
+   ```
+3. **Read the CHANGELOG section for the version you're moving to**
+   (`CHANGELOG.md`) for anything that needs an operator action — a new
+   required env var, a config default change, etc.
+4. **Hosted (`serve`/`worker` on Postgres) deployments:** run `d3bs db
+   status` then `d3bs db migrate` BEFORE restarting workers on the new
+   version, or leave `D3BS_AUTO_MIGRATE=1` (the default) to apply at
+   boot — `serve`/`worker` refuse to start with pending migrations when
+   it's set to `0`. See `hosted.md`'s migrations section. `d3bs web`
+   (SQLite) migrates in-process on start; no separate step.
+5. **Restart the service** (`systemctl restart d3bs` for the unit
+   above, or however `d3bs web` is supervised) and confirm the new
+   version on `/api/health` (the legacy daemon's `/health` above does
+   not report a version).
+
+**Rollback** is the same procedure with the previous tag. A Postgres
+schema migration is not automatically reversible — see `hosted.md`'s
+"Backups, restore, and key loss" section before rolling back a
+deployment that already migrated forward.
+
+---
+
 ## Health & monitoring
 
 | Endpoint | Purpose | Auth |

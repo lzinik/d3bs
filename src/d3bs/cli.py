@@ -17,6 +17,7 @@ from typing import Any
 
 import typer
 
+from . import __version__
 from .core.config import ConfigError, resolve_config
 from .core.log import setup_logging
 from .core.providers import RepoRef
@@ -27,6 +28,25 @@ app = typer.Typer(
     add_completion=False,
     pretty_exceptions_enable=False,
 )
+
+
+def _version_callback(show_version: bool) -> None:
+    if show_version:
+        typer.echo(__version__)
+        raise typer.Exit()
+
+
+@app.callback()
+def _main(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show the d3bs version and exit.",
+    ),
+) -> None:
+    """d3bs — stateful graph workflows for AI dev automation."""
 
 
 def _setup_logging(verbose: bool, log_format: str = "text") -> None:
