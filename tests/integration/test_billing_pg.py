@@ -144,10 +144,14 @@ async def test_resume_402_when_exhausted_and_force_does_not_bypass(
     serve_app, two_tenants, monkeypatch  # type: ignore[no-untyped-def]
 ) -> None:
     """M5: POST /runs/{id}/resume gates on the same admission check as
-    trigger — a run that already drove on the platform credential
-    (llm_managed) and is now parked for ANY reason must not be nudged
-    straight back onto it once quota is spent, and `force` does not
-    bypass this (unlike the "already being driven" 409)."""
+    trigger, called UNCONDITIONALLY (not gated on the run row's own
+    `llm_managed` flag — a run that hasn't driven yet, or is parked for
+    any unrelated reason, is exactly the gap a flag check would miss).
+    `managed_admission_error` itself decides "would this tenant's call
+    run managed right now" from live credential state, so a run must
+    not be nudged back onto the platform credential once the tenant's
+    quota is spent, and `force` does not bypass this (unlike the
+    "already being driven" 409)."""
     monkeypatch.setenv("D3BS_PLATFORM_LLM_BASE_URL", "http://127.0.0.1:9/v1")
     pool = await serve_app.state.base_store._pool()
     acme = _auth(two_tenants["acme"])
@@ -172,12 +176,13 @@ async def test_resume_402_when_exhausted_and_force_does_not_bypass(
         assert resp.status_code == 202
         run_id = resp.json()["run_id"]
 
-        # Simulate what a real worker's first drive would have stamped
-        # (mark_llm_managed) and a park for some UNRELATED reason (a
-        # timer, a plain resume request) — not the quota one, so the
-        # OLD worker-side check (status_reason prefix only) would have
-        # missed this; the endpoint gate is independent of that anyway.
-        await serve_app.state.base_store.mark_llm_managed(run_id)
+        # This run's row still has llm_managed=False (no worker has ever
+        # driven it) — deliberately: the fix must not depend on that
+        # flag having been stamped already.
+        row = await pool.fetchrow(
+            "SELECT llm_managed FROM workflow_runs WHERE run_id = $1", run_id
+        )
+        assert row is not None and row["llm_managed"] is False
         await pool.execute(
             "UPDATE tenants SET managed_token_quota = 0 WHERE tenant_id = 'acme'"
         )
@@ -192,9 +197,11 @@ async def test_resume_402_when_exhausted_and_force_does_not_bypass(
         )
         assert row is not None and row["status"] == "parked"  # untouched
 
-        # A non-managed run is unaffected by the gate.
-        await pool.execute(
-            "UPDATE workflow_runs SET llm_managed = false WHERE run_id = $1", run_id
+        # A genuinely BYO tenant (managed_admission_error's own
+        # short-circuit) is unaffected by the gate even with quota
+        # still exhausted.
+        await serve_app.state.cred_store.set(
+            "acme", "llm.base_url", "http://byo.example/v1", accessor="test"
         )
         resp = await client.post(f"/api/runs/{run_id}/resume", headers=acme, json={})
         assert resp.status_code == 202

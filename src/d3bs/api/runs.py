@@ -130,24 +130,29 @@ async def resume_run(
                 status_code=409, detail="a worker is driving this run"
             )
         # M5: the trigger endpoint's admission gate applied only at
-        # creation — a quota-parked (or otherwise stalled) managed run
+        # creation — a parked run (quota-parked or otherwise stalled)
         # could be nudged straight back onto the platform credential via
-        # this endpoint with no re-check. Same gate trigger uses, same
-        # 402 body; `force` bypasses the "already being driven" 409
-        # above but never this — a spent quota isn't a race condition
-        # to force past. The worker re-checks again independently on
-        # every drive of an llm_managed run (hosted/worker.py), so a
-        # run admitted here but exhausted by the time a worker actually
-        # claims it still parks instead of driving.
-        if run.llm_managed:
-            billing = getattr(request.app.state, "billing", None)
-            if billing is not None:
-                detail = await billing.managed_admission_error(
-                    request.app.state.cred_store,
-                    str(request.state.principal.tenant_id),
-                )
-                if detail is not None:
-                    raise HTTPException(status_code=402, detail=detail)
+        # this endpoint with no re-check at all. Run the SAME gate
+        # trigger uses, unconditionally, same as trigger does — NOT
+        # gated on `run.llm_managed`: a run that hasn't driven yet (still
+        # `llm_managed=False` on the row) but WOULD run managed this
+        # time is exactly the gap a row-flag check would miss.
+        # `managed_admission_error` already short-circuits BYO tenants
+        # internally, so this is a no-op for them. Same 402 body as
+        # trigger; `force` bypasses the "already being driven" 409 above
+        # but never this — a spent quota isn't a race condition to force
+        # past. The worker re-checks again independently on every drive
+        # of an llm_managed run (hosted/worker.py), so a run admitted
+        # here but exhausted by the time a worker actually claims it
+        # still parks instead of driving.
+        billing = getattr(request.app.state, "billing", None)
+        if billing is not None:
+            detail = await billing.managed_admission_error(
+                request.app.state.cred_store,
+                str(request.state.principal.tenant_id),
+            )
+            if detail is not None:
+                raise HTTPException(status_code=402, detail=detail)
         await request.app.state.base_store.request_resume(run_id, force=force)
         return {"run_id": run_id, "status": "resume_requested"}
     if _is_live(request, run_id):
