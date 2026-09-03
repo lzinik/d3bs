@@ -18,8 +18,23 @@ recording provider fakes + a scripted fake LLM endpoint + the local
 audit table stand in for real Jira/GitLab/LLM traffic and AWS Secrets
 Manager access auditing.
 
+A third tenant, ``kappa``, and a second, tuned pair of workers then pin
+the Phase 0 (C3/H8/H9) fixes at the real-process level (Phase 2 exit
+criteria):
+
+  C3-lease  a webhook-triggered run whose agent node runs far longer
+            than the queue lease still dispatches exactly once (the
+            queue event is acked, with its run_id, before the run
+            finishes — never re-claimed and re-driven as a duplicate)
+  H8-kill   A->{B,C}, B fast, C slow; SIGKILL the worker driving C
+            mid-flight — a replacement worker completes the run with D
+            and E each executed exactly once
+  H9-hb     pg_terminate_backend against one worker's connections for
+            over 3 heartbeat intervals fail-stops it (non-zero exit);
+            the run it held is reaped and finished by the other worker
+
 Usage: D3BS_TEST_POSTGRES_DSN=postgresql://localhost/postgres \
-       python scripts/phase5_exit.py
+       python scripts/phase5_exit.py [--skip-phase2]
 """
 
 from __future__ import annotations
@@ -27,21 +42,28 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import signal
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import fake_llm  # sibling module (scripts/ is on sys.path for both entrypoints)
 import httpx
 
-PORT = 8899
+#: Derived from this process's pid (not a fixed literal) so two
+#: concurrent invocations of this harness — e.g. sibling worktree
+#: agents, both cloned from the same script — don't race for the same
+#: `d3bs serve` port and turn a real port conflict into a confusing
+#: "serve never came up" timeout.
+PORT = 20000 + (os.getpid() % 20000)
 BASE = f"http://127.0.0.1:{PORT}"
 
 # The harness's fake LLM/embeddings endpoints are plain-HTTP loopback servers.
@@ -51,10 +73,25 @@ BASE = f"http://127.0.0.1:{PORT}"
 os.environ.setdefault("D3BS_EGRESS_ALLOW_HTTP", "1")
 os.environ.setdefault("D3BS_EGRESS_ALLOW_HOSTS", "127.0.0.1,localhost")
 
-SECRETS = {"acme": "hook-acme-secret-0123456789", "globex": "hook-globex-secret-01234"}
-SENTINELS = {"acme": "tok-acme-sentinel-0123456789", "globex": "tok-globex-sentinel-0123"}
+#: ``kappa`` is a third tenant used only by the Phase 2 durability
+#: section below (C3/H8/H9) — kept off acme/globex so its extra
+#: workflows/webhook bindings never touch the C1-C6 assertions above.
+SECRETS = {
+    "acme": "hook-acme-secret-0123456789",
+    "globex": "hook-globex-secret-01234",
+    "kappa": "hook-kappa-secret-0123456789",
+}
+SENTINELS = {
+    "acme": "tok-acme-sentinel-0123456789",
+    "globex": "tok-globex-sentinel-0123",
+    "kappa": "tok-kappa-sentinel-0123456",
+}
 #: Per-tenant llm.api_key sentinels the fake LLM must see (and no other).
-LLM_KEYS = {"acme": "fake-acme-0123456789", "globex": "fake-globex-0123456789"}
+LLM_KEYS = {
+    "acme": "fake-acme-0123456789",
+    "globex": "fake-globex-0123456789",
+    "kappa": "fake-kappa-0123456789",
+}
 
 #: The IR the fake LLM records via `record_workflow_graph` — valid against the
 #: serve process's REAL builtin catalogs (ci_failure_analyst / repo.check_mr).
@@ -175,6 +212,204 @@ limits:
   max_llm_calls: 5
 """
 
+#: Phase 2 (C3/H8/H9): a second, dedicated pair of workers. Tuned with
+#: real margin, not just "shorter than the original pair's 10s/2s/2s":
+#: on a heavily loaded shared box (many concurrent worktree-agent
+#: sessions, load average into double digits observed while developing
+#: this section) the OS can decline to schedule a whole worker PROCESS
+#: for 10+ CONSECUTIVE seconds — not a slow query, an absence of any
+#: CPU time at all, so `_heartbeat_forever`'s `asyncio.sleep`-paced
+#: renewals simply never get a turn to run. A lease/grace pairing at or
+#: near that observed worst case (confirmed by reproducing it: a
+#: lease=10s/grace=2s pair let the SAME run legitimately get reaped and
+#: re-driven by a second worker while the first was still mid-node,
+#: with no SIGKILL involved — both workers logged a clean, independent
+#: `workflow.complete` for it) just turns "the environment stalled this
+#: process" into a false H8/H9 positive. This is sized with real
+#: headroom over that observed worst case rather than exactly matching
+#: it. The original 2 workers are stopped before these start (see the
+#: Phase 2 section in `main`) so only these tracked processes can ever
+#: own a `kappa` run — required for the owner_id -> pid -> Popen
+#: mapping the H8/H9 checks rely on to target the SIGKILL / connection-
+#: starvation.
+PHASE2_LEASE_SECONDS = 20.0
+PHASE2_HEARTBEAT_SECONDS = 3.0
+PHASE2_GRACE_SECONDS = 3.0
+#: The "in flight" window for all three checks below — long enough
+#: that a webhook run driving through this node is provably still
+#: running well past the queue lease (C3), and long enough that H8's
+#: SIGKILL-decision (now a single DB round trip between "C started"
+#: and `Popen.kill()`) reliably lands while C, not whatever runs after
+#: it, is still executing. Deliberately NOT much longer than that: the
+#: owning worker must keep renewing its OWN run lease throughout this
+#: whole window (heartbeat_seconds apart) for H8/H9 to be testing the
+#: property they mean to (a clean kill/outage, not an incidental lease
+#: loss) — a needlessly long single await here just adds exposure to
+#: the documented "residual double-driver window" (hosted/lease.py)
+#: without making any check more meaningful.
+PHASE2_DELAY_SECONDS = 25.0
+#: Substring the fake LLM looks for (see fake_llm.FakeOpenAIServer) to
+#: decide whether to sleep before answering — present in every phase2
+#: node's `repo_path`, which the ci_failure_analyst prompt template
+#: renders verbatim into the request body ("Repository: {{ repo_path
+#: }}"). No product code involved: this is purely a fake_llm.py hook.
+PHASE2_DELAY_MARKER = "phase2-slow-marker"
+#: The short (wire) name of the `ci_failure_analyst` agent's one
+#: recorder tool — see `core.tools.CI_DIAGNOSIS_TOOL_NAME` /
+#: `core.toolcore.short_tool_name`; the openai-compatible driver
+#: advertises/calls tools by this short form, not the MCP-prefixed one.
+CI_DIAGNOSIS_TOOL = "record_ci_diagnosis"
+CI_DIAGNOSIS_ARGS: dict[str, Any] = {
+    "summary": (
+        "Phase 2 exit-harness synthetic diagnosis: this CI signal is "
+        "manufactured by scripts/phase5_exit.py's durability checks, "
+        "not a real pipeline failure. No human action is needed."
+    ),
+    "likely_cause": "synthetic delay injected by the exit harness",
+    "suggested_commands": [],
+    "confidence": "low",
+}
+
+#: C3: webhook-triggered, one fast action then one deliberately slow
+#: agent turn (via the marker above) — the delivery must be acked (and
+#: the run's own lease must take over) long before this node returns.
+WF_PHASE2_C3 = """\
+workflow: phase2_c3_lease
+trigger:
+  type: webhook
+  provider: github
+  events: ["pull_request.opened"]
+  map:
+    repo_path: $payload.repository.full_name
+    mr_id: $payload.pull_request.number
+  inputs:
+    repo_path: "!required"
+    mr_id: "!required"
+nodes:
+  - id: check
+    type: action
+    action: repo.check_mr
+    with:
+      repo_host: github.com
+      repo_path: $trigger.repo_path
+      mr_id: $trigger.mr_id
+  - id: diagnose
+    type: agent
+    agent: ci_failure_analyst
+    inputs:
+      repo_path: $trigger.repo_path
+      mr_id: $trigger.mr_id
+      check: $nodes.check.outputs
+edges:
+  - from: check
+    to: diagnose
+  - from: diagnose
+    to: done
+limits:
+  max_node_executions: 10
+  max_duration: 5m
+  max_llm_calls: 5
+"""
+
+#: H8: A fans out to {B, C}; B is fast, C is the slow agent turn.
+#: B->D and C->E let a mid-fan-out crash of the worker driving C be
+#: told apart from an ordinary sequential crash. D is deliberately a
+#: dead end (no outgoing edge): the engine is OR-join with a race-to-
+#: terminal-sentinel semantics (ARCHITECTURE #4 — reaching `done` from
+#: ANY branch cancels every other in-flight task, see engine.py
+#: `_fire_edges`/`_drive`), so if D (fast) also routed to `done` it
+#: would ALWAYS win the race and cancel C/E before C — the node this
+#: check means to interrupt with a SIGKILL — ever got a chance to run,
+#: with or without a kill. A node completing with no fired edges only
+#: records `rs.stalled_node` (checked as a fallback AFTER the drive
+#: loop's own `rs.tasks` empties); it does not set `rs.terminal`, so it
+#: never pre-empts the loop — the run keeps waiting for C, and reaches
+#: `done` only via E once C (and thus E) genuinely completes.
+WF_PHASE2_FANOUT = """\
+workflow: phase2_fanout
+nodes:
+  - id: a
+    type: action
+    action: repo.check_mr
+    with:
+      repo_host: github.com
+      repo_path: phase2-fanout/a
+      mr_id: "1"
+  - id: b
+    type: action
+    action: repo.check_mr
+    with:
+      repo_host: github.com
+      repo_path: phase2-fanout/b
+      mr_id: "2"
+  - id: c
+    type: agent
+    agent: ci_failure_analyst
+    inputs:
+      repo_path: phase2-slow-marker/fanout-c
+      mr_id: "3"
+      check: $nodes.a.outputs
+  - id: d
+    type: action
+    action: repo.check_mr
+    with:
+      repo_host: github.com
+      repo_path: phase2-fanout/d
+      mr_id: "4"
+  - id: e
+    type: action
+    action: repo.check_mr
+    with:
+      repo_host: github.com
+      repo_path: phase2-fanout/e
+      mr_id: "5"
+edges:
+  - from: a
+    to: b
+  - from: a
+    to: c
+  - from: b
+    to: d
+  - from: c
+    to: e
+  - from: e
+    to: done
+limits:
+  max_node_executions: 20
+  max_duration: 5m
+  max_llm_calls: 5
+"""
+
+#: H9: one fast check then one slow agent turn — the "in flight" window
+#: a heartbeat DB outage is induced during.
+WF_PHASE2_HB = """\
+workflow: phase2_hb_outage
+nodes:
+  - id: check
+    type: action
+    action: repo.check_mr
+    with:
+      repo_host: github.com
+      repo_path: phase2-hb/pre
+      mr_id: "1"
+  - id: work
+    type: agent
+    agent: ci_failure_analyst
+    inputs:
+      repo_path: phase2-slow-marker/hb
+      mr_id: "1"
+      check: $nodes.check.outputs
+edges:
+  - from: check
+    to: work
+  - from: work
+    to: done
+limits:
+  max_node_executions: 10
+  max_duration: 5m
+  max_llm_calls: 5
+"""
+
 RESULTS: list[tuple[str, bool, str]] = []
 
 
@@ -195,6 +430,25 @@ def sign(body: dict[str, Any], secret: str, delivery: str) -> tuple[bytes, dict[
     }
 
 
+def dsn_with_app_name(dsn: str, app_name: str) -> str:
+    """Add/override ``?application_name=`` on a Postgres DSN.
+
+    asyncpg forwards any DSN query parameter it doesn't itself recognise
+    into the connection's ``server_settings`` (see
+    ``asyncpg.connect_utils._parse_connect_dsn_and_args``), so this sets
+    ``pg_stat_activity.application_name`` for every physical connection
+    a worker's pool opens — no product-code change needed. The H9 check
+    uses it to target ONE worker's connections for
+    ``pg_terminate_backend`` without touching the other's.
+    """
+    parts = urlsplit(dsn)
+    query = dict(parse_qsl(parts.query))
+    query["application_name"] = app_name
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment)
+    )
+
+
 def run_cli(env: dict[str, str], *args: str) -> str:
     proc = subprocess.run(
         [sys.executable, "-m", "d3bs", *args],
@@ -206,6 +460,11 @@ def run_cli(env: dict[str, str], *args: str) -> str:
 
 
 async def main() -> int:
+    #: Phase 2 (C3/H8/H9) adds ~1 minute to an otherwise ~60s run; opt
+    #: out for a quick local pass with `python scripts/phase5_exit.py
+    #: --skip-phase2` (the nightly job and the pytest wrapper both call
+    #: this with no args, so they always run it).
+    skip_phase2 = "--skip-phase2" in sys.argv[1:]
     admin = os.environ.get("D3BS_TEST_POSTGRES_DSN")
     if not admin:
         print("D3BS_TEST_POSTGRES_DSN required (admin DSN)")
@@ -233,7 +492,12 @@ async def main() -> int:
     # The scripted LLM endpoint the serve process's real driver will call;
     # started before provisioning so cred-set can point llm.base_url at it.
     fake = fake_llm.FakeOpenAIServer(
-        graph_ir=BUILDER_IR, chat_tool_call=CHAT_ADD_NODE, final_text="Done."
+        graph_ir=BUILDER_IR,
+        chat_tool_call=CHAT_ADD_NODE,
+        tool_replies={CI_DIAGNOSIS_TOOL: CI_DIAGNOSIS_ARGS},
+        final_text="Done.",
+        delay_marker=PHASE2_DELAY_MARKER,
+        delay_seconds=PHASE2_DELAY_SECONDS,
     )
     fake.start()
     procs: list[subprocess.Popen[bytes]] = []
@@ -243,7 +507,7 @@ async def main() -> int:
         print("== provisioning tenants via d3bs tenant CLI ==")
         keys: dict[str, str] = {}
         hooks: dict[str, str] = {}
-        for tenant in ("acme", "globex"):
+        for tenant in ("acme", "globex", "kappa"):
             out = run_cli(env, "tenant", "create", tenant, "--name", tenant.title())
             for line in out.splitlines():
                 if line.startswith("webhook token:"):
@@ -278,7 +542,13 @@ async def main() -> int:
                 env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
             ))
         async with httpx.AsyncClient(base_url=BASE, timeout=10) as client:
-            for _ in range(100):
+            # 40s, not the original 20s: this harness now runs several
+            # extra worker processes back to back (Phase 2's tuned pair,
+            # plus SIGKILL replacements) on top of 1 serve + 2 workers,
+            # so a shared/loaded dev or CI box occasionally needs more
+            # than 20s for `d3bs serve` to bind and answer its first
+            # health check.
+            for _ in range(200):
                 try:
                     if (await client.get("/api/health")).status_code == 200:
                         break
@@ -595,6 +865,542 @@ async def main() -> int:
                   and llm_key_hit(chat_audit, "globex"),
                   str([(r["tenant_id"], r["key"]) for r in chat_audit]))
 
+            # ---- Phase 2 exit criteria (C3/H8/H9): real-process
+            # durability checks, on tenant `kappa` and a dedicated,
+            # short-leased pair of workers (see the constants above).
+            if not skip_phase2:
+                print("== Phase 2: stopping the original 2 workers "
+                      "(a short-leased pair takes over for kappa) ==")
+                original_workers = (procs[1], procs[2])
+                for p in original_workers:
+                    with contextlib_suppress():
+                        p.send_signal(signal.SIGTERM)
+                for p in original_workers:
+                    with contextlib_suppress():
+                        p.wait(timeout=15)
+
+                worker_seq = itertools.count(1)
+                p2_workers: dict[str, subprocess.Popen[bytes]] = {}
+
+                def spawn_phase2_worker() -> tuple[subprocess.Popen[bytes], str]:
+                    app_name = f"d3bs-phase2-worker-{next(worker_seq)}"
+                    worker_env = {
+                        **env, "D3BS_DATABASE_URL": dsn_with_app_name(dsn, app_name)
+                    }
+                    # Logged to a file (not DEVNULL, unlike the original
+                    # 2 workers above) so a check that fails after a
+                    # SIGKILL/connection-starvation round can print the
+                    # relevant worker's own tail as evidence — see the
+                    # H9 fail-stop check below, where this was what
+                    # actually distinguished "never touched the run's
+                    # lease row" from "silently swallowed a transient
+                    # failure" while this section's approach was being
+                    # worked out.
+                    logf = open(Path(tmpdir.name) / f"{app_name}.log", "wb")  # noqa: SIM115
+                    proc = subprocess.Popen(
+                        [sys.executable, "-m", "d3bs", "worker", "-v",
+                         "--tick-seconds", "0.3",
+                         "--lease-seconds", str(PHASE2_LEASE_SECONDS),
+                         "--heartbeat-seconds", str(PHASE2_HEARTBEAT_SECONDS),
+                         "--grace-seconds", str(PHASE2_GRACE_SECONDS)],
+                        env=worker_env, stdout=logf,
+                        stderr=subprocess.STDOUT,
+                    )
+                    procs.append(proc)
+                    return proc, app_name
+
+                async def ensure_phase2_worker() -> tuple[subprocess.Popen[bytes], str]:
+                    """Spawn a worker, retrying past a startup crash.
+
+                    `hosted/pg.py`'s `init_pg` DDLs the schema (idempotent,
+                    `CREATE TABLE IF NOT EXISTS`) under a Postgres advisory
+                    lock on every worker startup — a no-op against an
+                    already-applied schema everywhere else in this
+                    harness, since it only ever starts workers once,
+                    against a quiescent database. This phase2 section is
+                    the exception: it starts NEW worker processes into an
+                    ALREADY-BUSY database (other workers mid-drive,
+                    claiming/heartbeating). A `CREATE TABLE/INDEX IF NOT
+                    EXISTS` still briefly needs the table's
+                    AccessExclusiveLock, which can genuinely deadlock
+                    against another worker's ordinary RowExclusiveLock
+                    traffic on the same tables — a real, if rare, Postgres
+                    condition (a `DeadlockDetectedError` designates one
+                    side the victim precisely so the client retries), not
+                    a bug in the worker. Retry the SPAWN itself rather
+                    than papering over it with a longer sleep.
+                    """
+                    for attempt in range(1, 4):
+                        proc, name = spawn_phase2_worker()
+                        await asyncio.sleep(1.5)
+                        if proc.poll() is None:
+                            return proc, name
+                        print(
+                            f"  (worker {name} exited during startup "
+                            f"(rc={proc.returncode}, attempt {attempt}/3) — "
+                            "retrying, likely the init_pg advisory-lock race "
+                            "described above)"
+                        )
+                    raise RuntimeError(
+                        "phase2 worker failed to start 3 times in a row"
+                    )
+
+                for _ in range(2):
+                    p, name = await ensure_phase2_worker()
+                    p2_workers[name] = p
+
+                async def owning_worker(
+                    run_id: str,
+                ) -> tuple[subprocess.Popen[bytes] | None, str | None]:
+                    owner_id = await pool.fetchval(
+                        "SELECT owner_id FROM workflow_runs WHERE run_id = $1", run_id
+                    )
+                    if not owner_id:
+                        return None, None
+                    pid = int(owner_id.split(":")[1])
+                    proc = next(
+                        (p for p in p2_workers.values() if p.pid == pid), None
+                    )
+                    return proc, owner_id
+
+                async def owner_epoch_column_exists() -> bool:
+                    row = await pool.fetchval(
+                        "SELECT 1 FROM information_schema.columns"
+                        " WHERE table_name = 'workflow_runs'"
+                        "   AND column_name = 'owner_epoch'"
+                    )
+                    return row is not None
+
+                async def wait_run_status(
+                    run_id: str, target: str, *, deadline: float
+                ) -> str | None:
+                    status: str | None = None
+                    while time.monotonic() < deadline:
+                        status = await pool.fetchval(
+                            "SELECT status FROM workflow_runs WHERE run_id = $1", run_id
+                        )
+                        if status == target:
+                            return status
+                        await asyncio.sleep(0.2)
+                    return status
+
+                async def terminal_execs(run_id: str, node_id: str) -> int:
+                    rows = await pool.fetch(
+                        "SELECT status FROM node_executions"
+                        " WHERE run_id = $1 AND node_id = $2",
+                        run_id, node_id,
+                    )
+                    return sum(1 for r in rows if r["status"] != "started")
+
+                # ---- C3: a webhook-triggered run that outlives the queue lease
+                print("== Phase 2 / C3: webhook run outlives the queue lease "
+                      f"(lease={PHASE2_LEASE_SECONDS}s, node~{PHASE2_DELAY_SECONDS}s) ==")
+                resp = await client.put(
+                    "/api/workflows/phase2_c3_lease", headers=auth["kappa"],
+                    json={"yaml": WF_PHASE2_C3},
+                )
+                assert resp.status_code == 200, resp.text
+
+                c3_body = {
+                    "action": "opened",
+                    "pull_request": {"number": 900001},
+                    "repository": {"full_name": f"{PHASE2_DELAY_MARKER}/c3"},
+                }
+                raw, headers = sign(c3_body, SECRETS["kappa"], "dl-phase2-c3")
+                provider_lines_before = (
+                    len(calls_log.read_text().splitlines()) if calls_log.exists() else 0
+                )
+                t0 = time.monotonic()
+                resp = await client.post(
+                    f"/webhooks/github/{hooks['kappa']}", content=raw, headers=headers
+                )
+                check("phase2/C3: webhook accepted", resp.status_code == 200,
+                      str(resp.status_code))
+
+                expected_event_id = (
+                    hashlib.sha256(raw).hexdigest() + ":phase2_c3_lease"
+                )
+                c3_run_id: str | None = None
+                observed_acked_while_running = False
+                deadline = time.monotonic() + PHASE2_DELAY_SECONDS + 10
+                while time.monotonic() < deadline:
+                    qrow = await pool.fetchrow(
+                        "SELECT run_id, status FROM queue_events"
+                        " WHERE tenant_id = 'kappa' AND event_id = $1",
+                        expected_event_id,
+                    )
+                    if qrow and qrow["run_id"]:
+                        c3_run_id = qrow["run_id"]
+                        rstatus = await pool.fetchval(
+                            "SELECT status FROM workflow_runs WHERE run_id = $1",
+                            c3_run_id,
+                        )
+                        if qrow["status"] == "done" and rstatus == "running":
+                            observed_acked_while_running = True
+                            break
+                    await asyncio.sleep(0.15)
+                check(
+                    "phase2/C3: queue event acked (run_id stamped, status=done) "
+                    "BEFORE the run finished (C3 fix: dispatch acks before driving)",
+                    observed_acked_while_running and c3_run_id is not None,
+                    f"run_id={c3_run_id}",
+                )
+
+                if c3_run_id is not None:
+                    c3_status = await wait_run_status(
+                        c3_run_id, "done",
+                        deadline=time.monotonic() + PHASE2_DELAY_SECONDS + 20,
+                    )
+                    elapsed = time.monotonic() - t0
+                    check("phase2/C3: the run eventually completes done",
+                          c3_status == "done", f"status={c3_status} elapsed={elapsed:.1f}s")
+                    check(
+                        "phase2/C3: the node genuinely outlived the queue lease "
+                        f"(lease={PHASE2_LEASE_SECONDS}s, elapsed={elapsed:.1f}s)",
+                        elapsed > PHASE2_LEASE_SECONDS,
+                    )
+                    n_runs = await pool.fetchval(
+                        "SELECT COUNT(*) FROM workflow_runs"
+                        " WHERE tenant_id = 'kappa' AND workflow_name = 'phase2_c3_lease'"
+                    )
+                    check(
+                        "phase2/C3: exactly one run row for this delivery "
+                        "(no duplicate dispatch)",
+                        int(n_runs) == 1, str(n_runs),
+                    )
+                    new_lines = calls_log.read_text().splitlines()[provider_lines_before:]
+                    provider_calls = [json.loads(line) for line in new_lines]
+                    fetch_calls = [
+                        c for c in provider_calls
+                        if c.get("tenant") == "kappa" and c.get("method") == "fetch_mr_state"
+                    ]
+                    pipeline_calls = [
+                        c for c in provider_calls
+                        if c.get("tenant") == "kappa"
+                        and c.get("method") == "latest_pipeline_status"
+                    ]
+                    check(
+                        "phase2/C3: no duplicate provider side effect "
+                        "(check node ran exactly once)",
+                        len(fetch_calls) == 1 and len(pipeline_calls) == 1,
+                        f"fetch={len(fetch_calls)} pipeline={len(pipeline_calls)}",
+                    )
+                else:
+                    check("phase2/C3: the run eventually completes done", False, "no run_id")
+                    check("phase2/C3: exactly one run row for this delivery "
+                          "(no duplicate dispatch)", False, "no run_id")
+                    check("phase2/C3: no duplicate provider side effect "
+                          "(check node ran exactly once)", False, "no run_id")
+
+                # ---- H8: SIGKILL the worker driving a slow mid-fan-out branch
+                print("== Phase 2 / H8: mid-fan-out SIGKILL ==")
+                resp = await client.put(
+                    "/api/workflows/phase2_fanout", headers=auth["kappa"],
+                    json={"yaml": WF_PHASE2_FANOUT},
+                )
+                assert resp.status_code == 200, resp.text
+                resp = await client.post(
+                    "/api/workflows/phase2_fanout/trigger", headers=auth["kappa"], json={}
+                )
+                assert resp.status_code == 202, resp.text
+                h8_run_id = resp.json()["run_id"]
+
+                b_done = c_started = False
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline and not (b_done and c_started):
+                    rows = await pool.fetch(
+                        "SELECT node_id, status FROM node_executions WHERE run_id = $1",
+                        h8_run_id,
+                    )
+                    b_done = any(
+                        r["node_id"] == "b" and r["status"] != "started" for r in rows
+                    )
+                    c_started = any(
+                        r["node_id"] == "c" and r["status"] == "started" for r in rows
+                    )
+                    if not (b_done and c_started):
+                        await asyncio.sleep(0.1)
+                check(
+                    "phase2/H8: B completed while C was still in flight "
+                    "(observed before the SIGKILL)",
+                    b_done and c_started,
+                )
+
+                # Everything from here to `killed.kill()` is the
+                # SIGKILL-decision gap the delay above (PHASE2_DELAY_
+                # SECONDS) has to outlast — kept to the single query
+                # that's actually required (who owns the run) so a
+                # loaded machine has as little chance as possible to
+                # let C finish and the drive move on to E before the
+                # kill lands.
+                killed, h8_owner_id = await owning_worker(h8_run_id)
+                check(
+                    "phase2/H8: found the owning worker process to SIGKILL",
+                    killed is not None,
+                    f"owner_id={h8_owner_id!r} pids={[p.pid for p in p2_workers.values()]}",
+                )
+                if killed is not None:
+                    killed_name = next(
+                        n for n, p in p2_workers.items() if p is killed
+                    )
+                    killed.kill()
+
+                # The reaper only reclaims this run once its lease
+                # actually expires (several seconds from now), so
+                # `owner_epoch` (if the column exists) is still the
+                # pre-kill value here — safe to check for and read AFTER
+                # the kill rather than adding another query to the gap
+                # above.
+                has_owner_epoch = await owner_epoch_column_exists()
+                epoch_before = (
+                    await pool.fetchval(
+                        "SELECT owner_epoch FROM workflow_runs WHERE run_id = $1",
+                        h8_run_id,
+                    )
+                    if has_owner_epoch else None
+                )
+                if killed is not None:
+                    with contextlib_suppress():
+                        killed.wait(timeout=10)
+                    del p2_workers[killed_name]
+                    p, name = await ensure_phase2_worker()
+                    p2_workers[name] = p
+
+                h8_status = await wait_run_status(
+                    h8_run_id, "done",
+                    deadline=time.monotonic() + PHASE2_DELAY_SECONDS
+                    + PHASE2_LEASE_SECONDS + PHASE2_GRACE_SECONDS + 25,
+                )
+                check(
+                    "phase2/H8: run completes done after the replacement worker "
+                    "takes over",
+                    h8_status == "done", f"status={h8_status}",
+                )
+                d_ok = await terminal_execs(h8_run_id, "d")
+                e_ok = await terminal_execs(h8_run_id, "e")
+                c_ok = await terminal_execs(h8_run_id, "c")
+                check("phase2/H8: D executed exactly once", d_ok == 1, f"d_ok={d_ok}")
+                check("phase2/H8: E executed exactly once", e_ok == 1, f"e_ok={e_ok}")
+                check(
+                    "phase2/H8: C reached a terminal status exactly once "
+                    "(the killed worker never got to write C's completion)",
+                    c_ok == 1, f"c_ok={c_ok}",
+                )
+                if d_ok != 1 or e_ok != 1 or c_ok != 1:
+                    debug_rows = await pool.fetch(
+                        "SELECT node_id, seq, attempt, status, started_at, finished_at,"
+                        " error FROM node_executions WHERE run_id = $1 ORDER BY seq",
+                        h8_run_id,
+                    )
+                    print("  (unexpected node_executions for the phase2/H8 run:)")
+                    for r in debug_rows:
+                        print(f"    {dict(r)}")
+                    run_row = await pool.fetchrow(
+                        "SELECT run_id, tenant_id, workflow_name, status, status_reason,"
+                        " owner_id, lease_expires_at, claimed_at, wake_at, updated_at"
+                        " FROM workflow_runs WHERE run_id = $1",
+                        h8_run_id,
+                    )
+                    print(f"  (phase2/H8 workflow_runs row: {dict(run_row) if run_row else None})")
+                    other_runs = await pool.fetch(
+                        "SELECT run_id, workflow_name, status, owner_id, wake_at, updated_at"
+                        " FROM workflow_runs WHERE tenant_id = 'kappa' AND run_id != $1"
+                        " ORDER BY updated_at DESC LIMIT 10",
+                        h8_run_id,
+                    )
+                    print("  (other recent kappa runs, for cross-checking interleaved log lines:)")
+                    for r in other_runs:
+                        print(f"    {dict(r)}")
+                    for app_name_dbg, proc_dbg in p2_workers.items():
+                        logpath = Path(tmpdir.name) / f"{app_name_dbg}.log"
+                        print(f"  ({app_name_dbg} pid={proc_dbg.pid} log, last 60 lines:)")
+                        for line in logpath.read_text(errors="replace").splitlines()[-60:]:
+                            print(f"    {line}")
+                if has_owner_epoch:
+                    epoch_after = await pool.fetchval(
+                        "SELECT owner_epoch FROM workflow_runs WHERE run_id = $1",
+                        h8_run_id,
+                    )
+                    check(
+                        "phase2/H8: owner_epoch changed across the kill+reclaim "
+                        "(PR 2.1 probe)",
+                        epoch_before is not None and epoch_after is not None
+                        and epoch_after != epoch_before,
+                        f"before={epoch_before} after={epoch_after}",
+                    )
+                else:
+                    print(
+                        "  [SKIP] phase2/H8 owner_epoch assertion: needs PR 2.1 "
+                        "(owner_epoch column not present on workflow_runs)"
+                    )
+
+                # ---- H9: heartbeat DB outage fail-stops the owning worker
+                print("== Phase 2 / H9: heartbeat DB outage fail-stops the worker ==")
+                resp = await client.put(
+                    "/api/workflows/phase2_hb_outage", headers=auth["kappa"],
+                    json={"yaml": WF_PHASE2_HB},
+                )
+                assert resp.status_code == 200, resp.text
+                resp = await client.post(
+                    "/api/workflows/phase2_hb_outage/trigger",
+                    headers=auth["kappa"], json={},
+                )
+                assert resp.status_code == 202, resp.text
+                h9_run_id = resp.json()["run_id"]
+
+                work_started = False
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline and not work_started:
+                    st = await pool.fetchval(
+                        "SELECT status FROM node_executions"
+                        " WHERE run_id = $1 AND node_id = 'work'"
+                        " ORDER BY seq DESC LIMIT 1",
+                        h9_run_id,
+                    )
+                    work_started = st == "started"
+                    if not work_started:
+                        await asyncio.sleep(0.1)
+                check(
+                    "phase2/H9: the slow node is in flight before inducing the outage",
+                    work_started,
+                )
+
+                target_proc, h9_owner_id = await owning_worker(h9_run_id)
+                target_name = (
+                    next((n for n, p in p2_workers.items() if p is target_proc), None)
+                    if target_proc is not None else None
+                )
+                check(
+                    "phase2/H9: found the owning worker to starve of its "
+                    "Postgres connections",
+                    target_proc is not None,
+                    f"owner_id={h9_owner_id!r} pids={[p.pid for p in p2_workers.values()]}",
+                )
+
+                outage_started = time.monotonic()
+                died_at: float | None = None
+                if target_proc is not None:
+                    # Terminating an IDLE pooled connection is invisible
+                    # to the app: asyncpg's protocol notices the closed
+                    # socket via `connection_lost` and the pool quietly
+                    # swaps in a fresh connection on the next acquire,
+                    # all before `heartbeat()`'s own query ever runs
+                    # (confirmed: hammering every idle+active connection
+                    # every 0.25s for 20s terminated 60+ connections with
+                    # zero observed impact). Filtering to `state =
+                    # 'active'` only catches a connection genuinely
+                    # mid-query — but `heartbeat()`'s UPDATE takes
+                    # microseconds, so blindly polling for that window is
+                    # still a near-miss lottery (confirmed too: it caught
+                    # the tick loop's own, far more frequent,
+                    # `reap_expired` query instead — a HANDLED failure,
+                    # logged and shrugged off, never fail-stopping the
+                    # worker).
+                    #
+                    # Make the window seconds wide instead of
+                    # milliseconds: hold a `FOR UPDATE` row lock on this
+                    # run's `workflow_runs` row from a second connection.
+                    # `heartbeat()`'s own `UPDATE ... WHERE owner_id=$1
+                    # AND run_id = ANY($2)` needs the SAME row lock, so
+                    # it blocks — sitting `state = 'active'` (blocked on
+                    # a lock is still "active" to Postgres) for as long
+                    # as the lock is held, not a few microseconds. A
+                    # leisurely poll now reliably lands the kill on
+                    # heartbeat's in-flight (blocked) UPDATE, and
+                    # `pg_terminate_backend` ends a lock wait exactly
+                    # like it ends a running query.
+                    lock_conn = await asyncpg.connect(dsn)
+                    await lock_conn.execute("BEGIN")
+                    await lock_conn.fetchrow(
+                        "SELECT 1 FROM workflow_runs WHERE run_id = $1 FOR UPDATE",
+                        h9_run_id,
+                    )
+                    try:
+                        # Terminate EVERY connection this worker holds,
+                        # not just ones caught `state = 'active'`: the
+                        # row lock above makes heartbeat's blocked UPDATE
+                        # linger for as long as the lock is held (not
+                        # microseconds), so it should be reliably
+                        # catchable either way — but relying solely on
+                        # the `state` filter proved to still
+                        # occasionally miss it under a loaded shared
+                        # machine (confirmed: it kept catching the tick
+                        # loop's own, far more frequent, `reap_expired`
+                        # query instead, a HANDLED failure that never
+                        # fail-stopped the worker). Killing idle
+                        # connections too costs nothing extra — the pool
+                        # just quietly replaces them — and removes the
+                        # `state` filter as a variable.
+                        deadline = outage_started + 30
+                        while time.monotonic() < deadline:
+                            await pool.execute(
+                                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                                " WHERE application_name = $1 AND pid <> pg_backend_pid()",
+                                target_name,
+                            )
+                            if target_proc.poll() is not None:
+                                died_at = time.monotonic()
+                                break
+                            await asyncio.sleep(0.05)
+                    finally:
+                        with contextlib_suppress():
+                            await lock_conn.execute("ROLLBACK")
+                        await lock_conn.close()
+
+                fail_stop_elapsed = (
+                    (died_at - outage_started) if died_at is not None else None
+                )
+                # heartbeat_max_failures is fixed at 3 in hosted/worker.py
+                # (not CLI-tunable) — 3 * heartbeat_seconds is the minimum
+                # possible time to fail-stop; generous buffer on top for
+                # scheduling/CI jitter and for the outage loop's own
+                # 30s deadline above.
+                grace = 35.0
+                check(
+                    "phase2/H9: the starved worker fail-stops (exits non-zero) "
+                    "within the grace window",
+                    died_at is not None
+                    and target_proc is not None
+                    and target_proc.returncode not in (0, None)
+                    and fail_stop_elapsed is not None and fail_stop_elapsed < grace,
+                    f"returncode={target_proc.returncode if target_proc else None} "
+                    f"elapsed={fail_stop_elapsed}",
+                )
+                if died_at is None and target_name is not None:
+                    logpath = Path(tmpdir.name) / f"{target_name}.log"
+                    print(f"  (starved worker never exited — its own log, {logpath.name}, "
+                          "last 40 lines:)")
+                    for line in logpath.read_text(errors="replace").splitlines()[-40:]:
+                        print(f"    {line}")
+
+                if target_name is not None:
+                    p2_workers.pop(target_name, None)
+                p, name = await ensure_phase2_worker()
+                p2_workers[name] = p
+                check(
+                    "phase2/H9: the harness's supervisor restarted a worker "
+                    "(pool back to 2)",
+                    len(p2_workers) == 2
+                    and all(p.poll() is None for p in p2_workers.values()),
+                )
+
+                h9_status = await wait_run_status(
+                    h9_run_id, "done",
+                    deadline=time.monotonic() + PHASE2_DELAY_SECONDS
+                    + PHASE2_LEASE_SECONDS + PHASE2_GRACE_SECONDS + 25,
+                )
+                check(
+                    "phase2/H9: the run is reaped and completed by another worker",
+                    h9_status == "done", f"status={h9_status}",
+                )
+                work_ok = await terminal_execs(h9_run_id, "work")
+                check(
+                    "phase2/H9: the work node reached a terminal status exactly once",
+                    work_ok == 1, f"work_ok={work_ok}",
+                )
+            else:
+                print("== Phase 2 (C3/H8/H9) SKIPPED (--skip-phase2) ==")
+
         print()
         failed = [r for r in RESULTS if not r[1]]
         print(f"== {len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed ==")
@@ -602,6 +1408,11 @@ async def main() -> int:
         print("fake LLM endpoint + the local credential_access_audit stand in for")
         print("real provider/LLM traffic and AWS Secrets Manager auditing")
         print("(see docs/hosted.md).")
+        if skip_phase2:
+            print("Phase 2 durability checks (C3/H8/H9) SKIPPED (--skip-phase2).")
+        else:
+            print("Phase 2 durability checks (C3 lease-outlive, H8 mid-fan-out")
+            print("SIGKILL, H9 heartbeat DB outage) included above.")
         return 1 if failed else 0
     finally:
         with contextlib_suppress():
@@ -612,6 +1423,25 @@ async def main() -> int:
         for proc in procs:
             with contextlib_suppress():
                 proc.wait(timeout=15)
+        # A worker whose event loop is wedged on a query against a
+        # database this same `finally` is about to DROP (e.g. one still
+        # reconnecting after the Phase 2 H9 outage's `pg_terminate_backend`
+        # storm) can miss its SIGTERM's `add_signal_handler` callback for
+        # a while — `wait(timeout=15)` above then just times out
+        # (swallowed by `contextlib_suppress`), leaving the process
+        # running: an orphan that outlives this run, keeps a scratch
+        # database connection open, and burns CPU competing with every
+        # later invocation of this harness (the exact failure mode the
+        # PR 2.8 brief's "kill orphaned workers" note warns about).
+        # SIGKILL anything still alive rather than hoping a future run
+        # notices.
+        for proc in procs:
+            if proc.poll() is None:
+                with contextlib_suppress():
+                    proc.kill()
+        for proc in procs:
+            with contextlib_suppress():
+                proc.wait(timeout=10)
         if pool is not None:
             await pool.close()
         conn = await asyncpg.connect(admin)
