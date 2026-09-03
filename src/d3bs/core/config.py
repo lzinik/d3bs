@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator
 
 # ----------------------------------------------------------------------------
 #  Errors
@@ -465,6 +465,17 @@ class LLMConfig(BaseModel):
     api_key: str | None = None
     base_url: str | None = None
 
+    # H4: not a schema field (PrivateAttr — never populated by
+    # model_validate()/**kwargs from input data), so nothing that
+    # constructs an LLMConfig from an untrusted dict (tenant_runtime.py's
+    # per-tenant resolution) can set this to True. Only the operator-config
+    # builders in THIS module (`llm_config_from_env`, `load_config`) mark an
+    # instance trusted, after construction, once they know it came from the
+    # local process env or an explicit `--config` YAML file — never from a
+    # tenant. `build_driver` reads it to decide whether `base_url` may be
+    # http/loopback/private (see core/urlpolicy.py).
+    _trusted_operator: bool = PrivateAttr(default=False)
+
 
 class DevflowConfig(BaseModel):
     """Root configuration object for a d3bs run.
@@ -573,6 +584,10 @@ def load_config(
 
     # Pydantic v2 stores private attrs in __pydantic_private__
     object.__setattr__(config, "_base_dir", cfg_path.parent)
+    # H4: an explicit `--config <path>` YAML file is, by definition, one
+    # the operator running this process put on their own filesystem —
+    # trusted the same as `D3BS_LLM_*` env vars (see llm_config_from_env).
+    config.llm._trusted_operator = True
     return config
 
 
@@ -704,12 +719,18 @@ def llm_config_from_env(e: Mapping[str, str]) -> LLMConfig:
     )
     llm_api_key = e.get("D3BS_API_KEY") or e.get("ANTHROPIC_API_KEY") or None
     try:
-        return LLMConfig(
+        cfg = LLMConfig(
             provider=e.get("D3BS_LLM_PROVIDER", "anthropic"),  # type: ignore[arg-type]
             model=llm_model,
             api_key=llm_api_key,
             base_url=e.get("D3BS_LLM_BASE_URL") or None,
         )
+        # H4: this helper only ever reads the process's OWN environment
+        # (never a tenant's stored credentials — tenant_runtime.py builds
+        # LLMConfig directly, bypassing this function), so a base_url set
+        # here is operator-controlled by construction.
+        cfg._trusted_operator = True
+        return cfg
     except ValidationError as exc:
         raise ConfigError(
             f"Invalid LLM configuration from environment: {exc}"

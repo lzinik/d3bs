@@ -94,7 +94,9 @@ async def test_writes_land_in_the_tenants_cred_store_only(
         ]
 
 
-async def test_anthropic_refused_and_validation(serve_app: Any, two_tenants: dict[str, str]) -> None:
+async def test_anthropic_refused_and_validation(
+    serve_app: Any, two_tenants: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     acme = two_tenants["acme"]
     async with _client(serve_app) as client:
         resp = await client.put(
@@ -104,7 +106,23 @@ async def test_anthropic_refused_and_validation(serve_app: Any, two_tenants: dic
         )
         assert resp.status_code == 422 and "anthropic" in resp.json()["detail"]
 
-        # keyless openai-compatible endpoint is legal (Ollama case)
+        # H4: a bare tenant-supplied http://localhost base_url is now
+        # rejected by the outbound URL policy at write time — it would
+        # point the WORKER's outbound request at its own loopback, not
+        # at the tenant's machine (exactly the SSRF this fix closes).
+        resp = await client.put(
+            "/api/connectors/llm",
+            headers=_auth(acme),
+            json={"values": {"base_url": "http://localhost:11434/v1",
+                             "model": "qwen2.5:3b"}},
+        )
+        assert resp.status_code == 422, resp.text
+        assert "llm.base_url" in resp.json()["detail"]
+
+        # An operator who deliberately allowlists the host (a deployment
+        # env var, never tenant-settable) can still make the keyless
+        # Ollama case work — this is the supported path now.
+        monkeypatch.setenv("D3BS_EGRESS_ALLOW_HOSTS", "localhost")
         resp = await client.put(
             "/api/connectors/llm",
             headers=_auth(acme),

@@ -85,12 +85,21 @@ async def test_copilot_grounding_is_tenant_scoped(
 
 
 async def test_builder_credentials_resolved_per_tenant_and_audited(
-    serve_app: Any, two_tenants: dict[str, str]
+    serve_app: Any, two_tenants: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Without the seam, /builder/* resolves the TENANT's llm.* through
     the credential store (accessor serve:builder), never a foreign
     tenant's — and the chat turn-normalization contract holds when the
-    endpoint is unreachable."""
+    endpoint is unreachable.
+
+    H4: a bare tenant-supplied ``http://127.0.0.1:9/v1`` is now rejected
+    by the outbound URL policy at write time (that is the SSRF this
+    fixture would otherwise demonstrate against the API pod's own
+    loopback) — allowlist the discard port here the same way an
+    operator would for a real self-hosted endpoint, via the
+    deployment-level (never tenant-settable) env var.
+    """
+    monkeypatch.setenv("D3BS_EGRESS_ALLOW_HOSTS", "127.0.0.1")
     acme, globex = _auth(two_tenants["acme"]), _auth(two_tenants["globex"])
     async with _client(serve_app) as client:
         # BYO per-tenant LLM pointing at a dead endpoint (port 9 discard)

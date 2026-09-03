@@ -129,6 +129,51 @@ async def test_put_validation(tmp_path: Path) -> None:
         ).status_code == 422
 
 
+async def test_put_rejects_ssrf_url(tmp_path: Path) -> None:
+    """H4: a `url`-typed field is validated by the outbound URL policy
+    at write time. Web mode is treated as operator-trusted (see
+    core/urlpolicy.py / docs/hosted.md), so the loopback/RFC1918 checks
+    are skipped here — but the structural checks (scheme, query
+    string) still apply regardless of trust tier."""
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        resp = await client.put(
+            "/api/connectors/jira",
+            headers=AUTH,
+            json={
+                "values": {
+                    "url": "https://jira.example.com/?",
+                    "token": "t" * 12,
+                }
+            },
+        )
+        assert resp.status_code == 422
+        assert "jira.url" in resp.json()["detail"]
+
+        resp = await client.put(
+            "/api/connectors/gitlab",
+            headers=AUTH,
+            json={"values": {"url": "not-a-url", "token": "t" * 12}},
+        )
+        assert resp.status_code == 422
+        assert "gitlab.url" in resp.json()["detail"]
+
+
+async def test_put_web_mode_url_stays_operator_trusted(tmp_path: Path) -> None:
+    """Self-hosted GitLab/Jira on an internal address must keep working
+    from web mode (single operator, already has host access) — only
+    the hosted `serve` mode's connector writes get the strict,
+    untrusted loopback/RFC1918 rejection (see test_api_connectors_pg.py)."""
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        resp = await client.put(
+            "/api/connectors/gitlab",
+            headers=AUTH,
+            json={"values": {"url": "http://gitlab.internal.corp", "token": "t" * 12}},
+        )
+        assert resp.status_code == 200, resp.text
+
+
 async def test_github_env_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "fake-github-env-secret-0123456789")
     app = _app(tmp_path)

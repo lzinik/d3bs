@@ -81,6 +81,72 @@ next run — runtimes are built per run, so there is no restart. In
 self-hosted ``d3bs web`` the same endpoints back onto the OS keyring
 with the historical restart-required semantics.
 
+## Outbound URL policy (egress / SSRF defence)
+
+Every ``url``-typed connector value (``github.url``, ``gitlab.url``,
+``jira.url``, ``llm.base_url``, ``embeddings.base_url``) is validated
+by ``core/urlpolicy.py`` before it is stored (``PUT
+/api/connectors/{id}``, ``d3bs tenant cred-set``) and again when the
+worker constructs a client from it (``build_driver``, the embeddings
+client). This closes H4 (2026-09-02 review): the API pod itself makes
+the outbound LLM/embeddings request on the tenant's behalf, so an
+unvalidated ``base_url`` was a direct SSRF primitive against the pod's
+own network, including cloud metadata endpoints — and the first 300
+bytes of any non-2xx response used to come back in the error, which
+was enough to read metadata credentials back out through the API.
+
+A tenant-supplied URL must be ``https://``, must not embed userinfo
+(``user:pass@host``), must not carry a query string or fragment (a
+trailing ``?`` lets a naive ``f"{base_url}/chat/completions"`` join
+swallow the appended path into the query, redirecting the request back
+onto the base URL alone — the drivers now join with
+``urllib.parse.urljoin`` instead, which cannot be steered this way
+regardless), and its host must not be — nor resolve to — a loopback,
+link-local, RFC1918/ULA, multicast, or unspecified address, nor a
+known cloud metadata host (``169.254.169.254``,
+``metadata.google.internal``, ``100.100.100.200``), nor
+``localhost``/``*.localhost``/``*.internal``. A rejected write gets a
+422 naming which field and why (never upstream response text); a
+value that somehow reaches construction time invalid (e.g. written
+before this check existed) is treated as unconfigured rather than
+used.
+
+Operator-controlled values — an explicit ``--config`` YAML file, the
+process's own ``D3BS_LLM_BASE_URL``/``D3BS_PLATFORM_EMBED_BASE_URL``
+env vars, or a self-hosted ``d3bs web`` operator's own keyring entry —
+are exempt from the loopback/private-address checks (an operator
+already has host access; pointing at their own local Ollama or an
+internal GitLab is not a privilege escalation for them). This
+exemption is threaded explicitly through the code
+(``trusted_operator_config=True`` / ``LLMConfig._trusted_operator``,
+never inferred from the URL itself) — a tenant's stored credential is
+never exempt, however it is set.
+
+Two env vars widen what a **deployment** (not a tenant — these are
+process-level, a tenant cannot set them through any API) allows:
+
+- ``D3BS_EGRESS_ALLOW_HTTP=1`` — allow ``http://`` (still subject to
+  every other check).
+- ``D3BS_EGRESS_ALLOW_HOSTS=host1,host2`` — comma-separated hostnames
+  or IP literals that skip every check (scheme included). This is the
+  actual "run against my own local Ollama from a hosted worker" knob,
+  e.g. ``D3BS_EGRESS_ALLOW_HOSTS=127.0.0.1,localhost``.
+
+**Not built here — Phase 2 scope:** this validates the hostname's
+*current* DNS answer at write time and again at construction time,
+which narrows but does not close a DNS-rebinding window (the resolved
+address could change between validation and the actual request). A
+connect-time IP pin (resolve once, hand the HTTP client the literal
+IP, verify TLS against the original hostname) closes that gap;
+``core.urlpolicy.assert_resolved_ip_allowed`` is the seam it will call.
+Construction-time validation also does not yet reach the GitHub/
+GitLab/Jira provider clients themselves (``core/providers/*.py``) —
+only their write path (the connectors above) is covered today; see the
+PR that introduced this section for the exact reason (a shared
+construction factory used by both the trusted self-hosted CLI path and
+the untrusted per-tenant path, with no existing seam to distinguish
+them without changing files outside this PR's scope).
+
 ## Managed inference (metering, billing + platform fallback)
 
 When a tenant has neither `llm.api_key` nor `llm.base_url` stored and

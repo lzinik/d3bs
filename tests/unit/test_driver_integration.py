@@ -30,7 +30,10 @@ def test_build_driver_openai_compatible_resolution(monkeypatch: pytest.MonkeyPat
         llm=LLMConfig(provider="openai-compatible", model="qwen2.5:3b",
                       base_url="http://localhost:11434/v1")
     )
-    driver = build_driver(cfg)
+    # H4: a loopback http:// base_url only passes construction-time
+    # validation when the caller asserts it is operator-controlled (the
+    # Ollama case this literally is) — see core/urlpolicy.py.
+    driver = build_driver(cfg, trusted_operator_config=True)
     assert isinstance(driver, OpenAICompatDriver)
     assert driver._base_url == "http://localhost:11434/v1"  # noqa: SLF001
     assert driver._api_key == "env-key"  # noqa: SLF001
@@ -55,9 +58,16 @@ def test_build_driver_anthropic_returns_claude_driver() -> None:
     assert isinstance(driver, ClaudeSdkDriver)
 
 
-def test_workflow_runtime_build_stage_runner_dispatches_generic() -> None:
+def test_workflow_runtime_build_stage_runner_dispatches_generic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from d3bs.workflow_runtime import build_stage_runner
 
+    # H4: build_stage_runner has no trust context of its own to pass
+    # build_driver — allowlist the fake test host (deployment-level env
+    # var) rather than have this dispatch test depend on a real DNS
+    # lookup for "x.example" resolving (or not).
+    monkeypatch.setenv("D3BS_EGRESS_ALLOW_HOSTS", "x.example")
     cfg = DevflowConfig(
         llm=LLMConfig(provider="openai-compatible", base_url="http://x.example/v1")
     )
@@ -65,9 +75,12 @@ def test_workflow_runtime_build_stage_runner_dispatches_generic() -> None:
     assert callable(runner)  # the dispatcher wrapping the generic driver
 
 
-async def test_dispatcher_still_routes_builtin_runners() -> None:
+async def test_dispatcher_still_routes_builtin_runners(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from d3bs.workflow_runtime import build_stage_runner
 
+    monkeypatch.setenv("D3BS_EGRESS_ALLOW_HOSTS", "x.example")
     cfg = DevflowConfig(
         llm=LLMConfig(provider="openai-compatible", base_url="http://x.example/v1")
     )
