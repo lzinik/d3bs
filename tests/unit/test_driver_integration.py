@@ -35,9 +35,9 @@ def test_build_driver_openai_compatible_resolution(monkeypatch: pytest.MonkeyPat
     # Ollama case this literally is) — see core/urlpolicy.py.
     driver = build_driver(cfg, trusted_operator_config=True)
     assert isinstance(driver, OpenAICompatDriver)
-    assert driver._base_url == "http://localhost:11434/v1"  # noqa: SLF001
-    assert driver._api_key == "env-key"  # noqa: SLF001
-    assert driver._default_model == "qwen2.5:3b"  # noqa: SLF001
+    assert driver._base_url == "http://localhost:11434/v1"
+    assert driver._api_key == "env-key"
+    assert driver._default_model == "qwen2.5:3b"
 
 
 def test_build_driver_openai_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -46,8 +46,8 @@ def test_build_driver_openai_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = DevflowConfig(llm=LLMConfig(provider="openai-compatible"))
     driver = build_driver(cfg)
     assert isinstance(driver, OpenAICompatDriver)
-    assert driver._base_url == "https://api.openai.com/v1"  # noqa: SLF001
-    assert driver._api_key is None  # noqa: SLF001
+    assert driver._base_url == "https://api.openai.com/v1"
+    assert driver._api_key is None
 
 
 def test_build_driver_anthropic_returns_claude_driver() -> None:
@@ -170,8 +170,8 @@ async def test_babysitter_diagnose_via_generic_driver() -> None:
 
     engine, store, registry, _, clock = _engine()
     # swap the engine's stage runner + agent resolver for the real thing
-    engine._stage_runner = generic  # noqa: SLF001
-    engine._agent_resolver = lambda name, params: load_agent(name, parameters=params)  # noqa: SLF001
+    engine._stage_runner = generic
+    engine._agent_resolver = lambda name, params: load_agent(name, parameters=params)
 
     checks = iter([
         {"provider": "github", "mr_state": "opened", "ci_status": "failed",

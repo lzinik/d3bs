@@ -82,7 +82,7 @@ class _PrefixAdapter(logging.LoggerAdapter):
     without configuration.
     """
 
-    def process(self, msg, kwargs):  # noqa: ANN001 — matches LoggerAdapter signature
+    def process(self, msg, kwargs):
         prefix = self.extra.get("prefix") if self.extra else None
         return (f"[{prefix}] {msg}" if prefix else msg, kwargs)
 

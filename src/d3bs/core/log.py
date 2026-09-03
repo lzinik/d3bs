@@ -101,7 +101,7 @@ class JSONFormatter(logging.Formatter):
     top level so downstream tools can filter on them without parsing ``msg``.
     """
 
-    def format(self, record: logging.LogRecord) -> str:  # noqa: A003
+    def format(self, record: logging.LogRecord) -> str:
         record.message = record.getMessage()
         obj: dict[str, Any] = {
             "ts": self._isotime(record.created),

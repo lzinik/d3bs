@@ -235,7 +235,7 @@ class RunEventHandler(logging.Handler):
             if self._publisher is not None:
                 # Scrubbed already — safe to fan out across processes.
                 self._loop.call_soon_threadsafe(self._publisher.enqueue, payload)
-        except Exception:  # noqa: BLE001 — a handler must never raise
+        except Exception:
             pass
 
 

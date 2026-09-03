@@ -44,7 +44,7 @@ pytestmark = [pytest.mark.requires_claude_sdk, pytest.mark.skipif(
 
 
 # Imports only attempted when the test will actually run.
-from claude_agent_sdk import (  # noqa: E402
+from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     HookMatcher,
@@ -53,11 +53,11 @@ from claude_agent_sdk import (  # noqa: E402
     query,
 )
 
-from d3bs.core.hooks import (  # noqa: E402
+from d3bs.core.hooks import (
     guard_file_tools_to_workspace,
     route_bash_to_sandbox,
 )
-from d3bs.core.sandbox.docker import DockerSandbox  # noqa: E402
+from d3bs.core.sandbox.docker import DockerSandbox
 
 SECRET_PHRASE = "peregrine-falcon-2027"
 

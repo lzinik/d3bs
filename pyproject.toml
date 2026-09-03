@@ -182,7 +182,13 @@ line-length = 110
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+# ARG/BLE/SLF/RUF100 added in Phase 4.4 (M22): the codebase already carried
+# ~125 `# noqa: ARG.../BLE001/SLF001` comments hand-written against these
+# exact rules without them being enabled, so ruff was never actually
+# checking any of it — every one of those comments was silencing nothing.
+# RUF100 (unused `noqa`) is what caught that; it also keeps this list from
+# rotting the same way going forward.
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "ARG", "BLE", "SLF", "RUF100"]
 # B008: function call in default arg — typer/FastAPI's `typer.Option(...)` and
 #       FastAPI's `Depends(...)` patterns require this. Standard usage; safe.
 ignore = ["B008"]
@@ -190,7 +196,9 @@ ignore = ["B008"]
 [tool.ruff.lint.per-file-ignores]
 # Pipeline definitions and CLI help strings are intentionally long for clarity.
 "src/d3bs/pipelines/__init__.py" = ["E501"]
-"src/d3bs/cli.py" = ["E501"]
+# BLE001 (Phase 4.4 / M22): see the ratchet block below — cli.py isn't owned
+# by this PR, so its one blind-except stays ignored, not fixed, here.
+"src/d3bs/cli.py" = ["E501", "BLE001"]
 # Exporter renderers are prose builders — long instruction strings.
 "src/d3bs/export/*.py" = ["E501"]
 # Long inline comments documenting docker / SDK invariants.
@@ -199,7 +207,60 @@ ignore = ["B008"]
 # Test files: long fixture strings are normal.
 # E402: the requires_claude_sdk guard pattern (pytest.importorskip before
 # the poisoning d3bs import) necessarily places imports mid-file.
-"tests/**/*.py" = ["E501", "B017", "E402"]
+# ARG/SLF/BLE (Phase 4.4 / M22): idiomatic in test code rather than a smell
+# — pytest fixtures are routinely requested for their side effect and never
+# read (ARG001/ARG002/ARG005), white-box tests deliberately reach into the
+# system under test's private attributes to assert internal state (SLF001),
+# and teardown/fixture cleanup commonly needs a catch-all so one test's
+# cleanup failure doesn't cascade into unrelated tests (BLE001). Enabling
+# these rules file-wide for tests/ (rather than per-line noqa, as
+# src/d3bs/*.py does) matches the existing E501/B017/E402 treatment above.
+"tests/**/*.py" = ["E501", "B017", "E402", "ARG001", "ARG002", "ARG005", "SLF001", "BLE001"]
+
+# Phase 4.4 / M22 ratchet: ARG/BLE/SLF are now enabled repo-wide (see
+# `select` above), and every violation this PR's own owned files
+# (`core/workflow/*`, `core/tools/*`, `core/toolcore.py`, `export/*`,
+# `runtime/*`) produced was fixed with a per-line `# noqa: CODE - reason`
+# instead. These 29 files are OUTSIDE that ownership — most are `hosted/`
+# or `api/` sources this PR is explicitly told not to touch (owned by
+# Phase 4.3/4.6), the rest belong to no Phase-4 worktree agent at all —
+# so fixing them here risks either a direct conflict with a parallel PR or
+# a wide, unreviewed diff through code this PR's author doesn't own.
+# Scoped here instead of `# noqa`-per-line so the rule stays fully ON
+# everywhere else and this list is one place to shrink as each file's
+# owner does its own pass (drop the file's line once it's clean).
+"src/d3bs/agent_runner.py" = ["ARG001", "SLF001"]
+"src/d3bs/api/app.py" = ["SLF001"]
+"src/d3bs/api/auth.py" = ["SLF001"]
+"src/d3bs/api/builder.py" = ["BLE001"]
+"src/d3bs/api/events.py" = ["BLE001", "SLF001"]
+"src/d3bs/api/runs.py" = ["SLF001"]
+"src/d3bs/api/webhooks_tenant.py" = ["SLF001"]
+"src/d3bs/api/workflows.py" = ["SLF001"]
+"src/d3bs/core/auth_verify.py" = ["ARG001"]
+"src/d3bs/core/builder.py" = ["BLE001"]
+"src/d3bs/core/builder_chat.py" = ["BLE001"]
+"src/d3bs/core/config.py" = ["SLF001"]
+"src/d3bs/core/drivers/native_tools.py" = ["BLE001"]
+"src/d3bs/core/drivers/openai_compat.py" = ["BLE001"]
+"src/d3bs/core/followup/scheduler.py" = ["BLE001"]
+"src/d3bs/core/pipeline.py" = ["ARG001"]
+"src/d3bs/core/runners/diff_capture.py" = ["ARG001"]
+"src/d3bs/core/runners/validator.py" = ["ARG001"]
+"src/d3bs/core/stage_runner.py" = ["ARG001"]
+# core/telemetry.py landed after this ratchet (PR #74 / Phase 4.3, merged
+# during this PR); same reasoning as the rest of this list — not owned here.
+"src/d3bs/core/telemetry.py" = ["BLE001"]
+"src/d3bs/core/webhooks/gitlab_handler.py" = ["BLE001"]
+"src/d3bs/core/webhooks/server.py" = ["BLE001"]
+"src/d3bs/core/worker.py" = ["BLE001"]
+"src/d3bs/hosted/dispatch.py" = ["SLF001"]
+"src/d3bs/hosted/embeddings.py" = ["BLE001"]
+"src/d3bs/hosted/notify.py" = ["ARG002", "BLE001"]
+"src/d3bs/hosted/worker.py" = ["BLE001", "SLF001"]
+"src/d3bs/orchestrator.py" = ["SLF001"]
+"src/d3bs/tenant_runtime.py" = ["SLF001"]
+"src/d3bs/workflow_runtime.py" = ["BLE001"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -215,3 +276,20 @@ disable_error_code = ["import-untyped"]
 [[tool.mypy.overrides]]
 module = "tests.*"
 ignore_errors = true
+
+# Phase 4.4 mypy ratchet (M22): `check_untyped_defs` is off globally above
+# because most of the codebase isn't fully typed yet, but these five
+# packages/modules are the ones this PR fixed to pass WITH it on — the
+# global setting stays lenient so unrelated packages don't gain new
+# obligations from this PR. Widen this list (never narrow it) as more of
+# the tree earns the stricter check; each new package must land its own
+# type-fix pass first the same way this one did.
+[[tool.mypy.overrides]]
+module = [
+    "d3bs.core.workflow.*",
+    "d3bs.core.tools.*",
+    "d3bs.core.toolcore",
+    "d3bs.export.*",
+    "d3bs.runtime.*",
+]
+check_untyped_defs = true

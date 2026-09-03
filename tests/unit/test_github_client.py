@@ -182,7 +182,7 @@ async def test_ghe_style_url_uses_same_host_for_api_and_repo() -> None:
     `api.` split like github.com/api.github.com), so the configured host
     for credential purposes is the GHE hostname itself."""
 
-    def handler(request):  # noqa: ANN001
+    def handler(request):
         return httpx.Response(200, json=_pull_json())
 
     cfg = ProviderConfig(
@@ -252,7 +252,7 @@ async def test_member_role_404_is_non_member() -> None:
 
 
 async def test_member_role_network_failure_returns_none() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("boom")
 
     gc = _make_client(handler)
@@ -264,7 +264,7 @@ async def test_member_role_network_failure_returns_none() -> None:
 async def test_member_role_refuses_host_mismatch() -> None:
     from d3bs.core.providers import ProviderError
 
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("should never reach the network")
 
     gc = _make_client(handler)

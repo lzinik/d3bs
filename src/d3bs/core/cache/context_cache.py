@@ -292,7 +292,7 @@ async def store_context(
     try:
         async with flock_ctx(lock_path, exclusive=True):
             await _build_and_write()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         _log.warning("Context cache store error for %s/%s: %s", repo, ticket_id, e)
         raise
 

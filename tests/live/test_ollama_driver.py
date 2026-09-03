@@ -20,7 +20,7 @@ import pytest
 
 pytestmark = [pytest.mark.requires_ollama, pytest.mark.slow]
 
-import httpx  # noqa: E402
+import httpx
 
 OLLAMA_BASE = "http://localhost:11434/v1"
 MODEL = "qwen2.5:3b"
@@ -40,10 +40,10 @@ if not _ollama_available():
         allow_module_level=True,
     )
 
-from d3bs.core.agent_loader import load_agent  # noqa: E402
-from d3bs.core.drivers.openai_compat import OpenAICompatDriver  # noqa: E402
-from d3bs.core.pipeline import StageSpec  # noqa: E402
-from d3bs.core.tools import CIDiagnosisArgs  # noqa: E402
+from d3bs.core.agent_loader import load_agent
+from d3bs.core.drivers.openai_compat import OpenAICompatDriver
+from d3bs.core.pipeline import StageSpec
+from d3bs.core.tools import CIDiagnosisArgs
 
 CHECK_PAYLOAD = {
     "provider": "github",
@@ -126,7 +126,7 @@ async def test_engine_agent_node_through_ollama() -> None:
     run_id = await engine.start_run(doc, {"check": CHECK_PAYLOAD})
     handle = await engine.execute(run_id)
     assert handle.status == "done", f"reason={handle.reason}"
-    rows = await engine._store.list_executions(run_id)  # noqa: SLF001
+    rows = await engine._store.list_executions(run_id)
     assert rows[0].status == "ok"
     assert rows[0].outputs.get("summary")
     assert rows[0].node_kind == "agent"

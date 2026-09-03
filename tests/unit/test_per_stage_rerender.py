@@ -205,7 +205,7 @@ async def test_stage_runner_rerenders_with_live_inputs(monkeypatch) -> None:
 async def test_stage_runner_re_render_failure_is_graceful(monkeypatch) -> None:
     """If the caller's stage inputs don't cover the template's variables, we
     fail cleanly with a `failed` StageResult rather than raising."""
-    async def fake_query(*, prompt, options):  # noqa: ARG001 — not reached
+    async def fake_query(*, prompt, options):
         yield _result_msg()
         return
 

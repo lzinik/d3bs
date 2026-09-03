@@ -280,7 +280,7 @@ def _fake_request(app: Any, tenant_id: str) -> Any:
 
 
 async def test_stream_disconnect_bills_partial_usage(
-    serve_app: Any, two_tenants: dict[str, str]  # noqa: ARG001 — tenant seeded
+    serve_app: Any, two_tenants: dict[str, str]
 ) -> None:
     """M5: a client that disconnects mid-turn — after at least one
     useful mutation frame — still gets billed. Previously the streaming
@@ -336,7 +336,7 @@ async def test_stream_disconnect_bills_partial_usage(
 
 
 async def test_non_streaming_chat_cancelled_bills_partial_usage(
-    serve_app: Any, two_tenants: dict[str, str]  # noqa: ARG001 — tenant seeded
+    serve_app: Any, two_tenants: dict[str, str]
 ) -> None:
     """M5: 'same for the non-streaming path on timeout/cancel' — a
     request task cancelled (server timeout, client gone) mid-turn on

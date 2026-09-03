@@ -31,9 +31,9 @@ class StubSandbox(Sandbox):
 
     async def exec(
         self,
-        command: str,  # noqa: ARG002
-        timeout: float = 60.0,  # noqa: ARG002
-        env: dict[str, str] | None = None,  # noqa: ARG002
+        command: str,
+        timeout: float = 60.0,
+        env: dict[str, str] | None = None,
     ) -> ExecResult:  # pragma: no cover
         return ExecResult(0, "", "")
 
@@ -130,7 +130,7 @@ async def test_file_tool_parent_escape_is_denied() -> None:
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
-async def test_file_tool_symlink_escape_is_denied(tmp_path) -> None:  # noqa: ANN001
+async def test_file_tool_symlink_escape_is_denied(tmp_path) -> None:
     """Agent-created symlink inside workspace pointing outside must be denied.
 
     Attack model: agent runs `Bash: ln -s /etc/passwd workspace/sneaky` in the
@@ -157,7 +157,7 @@ async def test_file_tool_symlink_escape_is_denied(tmp_path) -> None:  # noqa: AN
     assert "outside" in out["hookSpecificOutput"]["permissionDecisionReason"].lower()
 
 
-async def test_file_tool_write_through_symlinked_dir_is_denied(tmp_path) -> None:  # noqa: ANN001
+async def test_file_tool_write_through_symlinked_dir_is_denied(tmp_path) -> None:
     """Write on a new file under a symlinked-out directory must be denied."""
     workspace = tmp_path / "ws"
     workspace.mkdir()

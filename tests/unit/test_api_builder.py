@@ -9,7 +9,7 @@ from typing import Any
 from d3bs.api import create_app
 from d3bs.core.pipeline import StageResult
 
-from .test_api_auth import TOKEN, make_client, make_runtime_builder  # noqa: F401
+from .test_api_auth import TOKEN, make_client, make_runtime_builder
 from .test_api_runs import AUTH, _registry
 from .test_builder import ScriptedBuilderRunner, _ir_dump
 

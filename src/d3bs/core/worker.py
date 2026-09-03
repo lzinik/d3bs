@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 # Import at module level so they're patchable in tests.
 # These are lazy-ish but present at module scope.
-from ..orchestrator import handle_comments, solve_ticket  # noqa: E402
+from ..orchestrator import handle_comments, solve_ticket
 from .config import DevflowConfig
 from .log import log_event
 from .providers import RepoRef

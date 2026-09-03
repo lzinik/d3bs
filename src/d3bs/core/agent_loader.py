@@ -286,7 +286,7 @@ def _render_prompt_uncapped(
 
     collected: list[tuple[str, str, str]] = []
 
-    def _untrusted(source: str, text: Any, id: str | None = None) -> str:  # noqa: A002
+    def _untrusted(source: str, text: Any, id: str | None = None) -> str:
         collected.append(
             (str(source), "" if id is None else str(id), "" if text is None else str(text))
         )

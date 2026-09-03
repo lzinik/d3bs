@@ -97,7 +97,7 @@ class FakeOpenAIServer:
             def log_message(self, fmt: str, *args: Any) -> None:
                 del fmt, args  # keep harness output clean
 
-            def do_POST(self) -> None:  # noqa: N802 — http.server API
+            def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
                 try:
                     body = json.loads(self.rfile.read(length) or b"{}")

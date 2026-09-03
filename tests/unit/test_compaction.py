@@ -80,7 +80,7 @@ class _StubSandbox(Sandbox):
     async def start(self) -> str:
         return "cid"
 
-    async def exec(self, command: str, timeout: float = 60.0, env=None) -> ExecResult:  # noqa: ARG002
+    async def exec(self, command: str, timeout: float = 60.0, env=None) -> ExecResult:
         return ExecResult(0, "", "")
 
     def workspace_path(self) -> str:
@@ -144,7 +144,7 @@ async def test_precompact_hook_unknown_stage_uses_default() -> None:
 async def test_token_usage_propagated_in_stage_result() -> None:
     usage = {"input_tokens": 1234, "output_tokens": 567}
 
-    async def fake_query(*, prompt: str, options: Any) -> Any:  # noqa: ARG001
+    async def fake_query(*, prompt: str, options: Any) -> Any:
         yield _result_msg(usage=usage)
 
     runner = DefaultStageRunner(sdk_query=fake_query)

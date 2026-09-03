@@ -40,16 +40,16 @@ if not _ollama_available():
     pytest.skip(f"no Ollama server with {MODEL}", allow_module_level=True)
 
 
-from ._helpers import github_token, merged_pr  # noqa: E402
+from ._helpers import github_token, merged_pr
 
 TOKEN = github_token()
 if not TOKEN:
     pytest.skip("no GitHub token available", allow_module_level=True)
 
-from mcp import Client, StdioServerParameters  # noqa: E402
+from mcp import Client, StdioServerParameters
 
-from d3bs.core.workflow.schema import load_workflow  # noqa: E402
-from d3bs.export import export_pack  # noqa: E402
+from d3bs.core.workflow.schema import load_workflow
+from d3bs.export import export_pack
 
 
 async def _chat(client: httpx.AsyncClient, messages: list[dict[str, Any]],

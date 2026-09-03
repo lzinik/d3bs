@@ -88,7 +88,7 @@ async def workspace_setup(ctx: ActionContext, args: dict[str, Any]) -> dict[str,
 
                 await copy_into(cached_path, Path(workspace))
                 cloned = True
-        except Exception as e:  # cache degrades, never kills the run
+        except Exception as e:  # noqa: BLE001 - cache degrades, never kills the run
             ctx.log.warning("warm-clone cache failed (%s); falling back to cold clone", e)
     if not cloned:
         from pathlib import Path
@@ -106,7 +106,7 @@ async def workspace_setup(ctx: ActionContext, args: dict[str, Any]) -> dict[str,
     return {"workspace": workspace, "warm_cache": cloned}
 
 
-async def workspace_teardown(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+async def workspace_teardown(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:  # noqa: ARG001 - action-handler signature contract; every action takes (ctx, args)
     sandbox = ctx.state.pop("workspace_handle", None)
     if sandbox is not None:
         await sandbox.destroy()
@@ -317,7 +317,7 @@ async def repo_check_mr(ctx: ActionContext, args: dict[str, Any]) -> dict[str, A
     if hasattr(client, "commits_behind_target"):
         try:
             behind = await client.commits_behind_target(repo, mr_id=str(mr_id))
-        except Exception:  # advisory metric — never fail the check on it
+        except Exception:  # noqa: BLE001 - advisory metric, never fail the check on it
             behind = None
     return {
         "provider": name,
@@ -362,7 +362,7 @@ async def escalate_post_needs_human(ctx: ActionContext, args: dict[str, Any]) ->
         try:
             await ctx.provider("jira").post_comment(str(ticket_id), body)
             posted.append("jira")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - best-effort notification, never fails the run
             ctx.log.warning("needs-human Jira comment failed: %s", e)
     mr_id = args.get("mr_id")
     if mr_id and args.get("repo_host"):
@@ -370,7 +370,7 @@ async def escalate_post_needs_human(ctx: ActionContext, args: dict[str, Any]) ->
             _, client = ctx.router.resolve(str(args["repo_host"]))
             await client.post_mr_comment(_repo_ref(args), str(mr_id), body)
             posted.append("mr")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - best-effort notification, never fails the run
             ctx.log.warning("needs-human MR comment failed: %s", e)
     return {"posted": posted, "reason": reason}
 
