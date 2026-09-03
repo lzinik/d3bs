@@ -191,7 +191,16 @@ class _FakeMetricsBackend:
         return b"# fake\n", "text/plain"
 
 
-def test_metrics_backend_none_when_nothing_available() -> None:
+def test_metrics_backend_none_when_nothing_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Deterministic regardless of whether prometheus_client happens to
+    # be installed in whatever environment runs this test (e.g. a
+    # full-extras venv assembled to verify the otel/metrics extras
+    # themselves) — force the import to fail the way Python's own
+    # import system does for an absent package, rather than relying on
+    # ambient absence.
+    monkeypatch.setitem(sys.modules, "prometheus_client", None)
     assert telemetry.render_prometheus_metrics() is None
 
 

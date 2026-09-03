@@ -302,6 +302,19 @@ class _OTelBackend:
         self._histogram(name).record(value, attributes=attributes)
 
 
+def _package_version() -> str:
+    """The installed ``d3bs`` version — hatch-vcs-derived, never
+    hardcoded here (mirrors ``api/app.py``'s ``_version()``; the two
+    are not shared to avoid a module-level import between them for one
+    three-line helper)."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("d3bs")
+    except PackageNotFoundError:
+        return "unknown"
+
+
 def _build_otel_backend() -> TelemetryBackend:
     """Lazy: only ever called from ``_active_backend`` once
     ``D3BS_OTEL_ENABLED=1`` has already been observed. Requires the SDK
@@ -323,7 +336,9 @@ def _build_otel_backend() -> TelemetryBackend:
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
     mode = os.environ.get(_ENV_SERVICE_MODE, "unknown")
-    resource = Resource.create({"service.name": f"d3bs-{mode}"})
+    resource = Resource.create(
+        {"service.name": f"d3bs-{mode}", "service.version": _package_version()}
+    )
 
     tracer_provider = TracerProvider(resource=resource)
     tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))

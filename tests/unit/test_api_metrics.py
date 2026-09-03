@@ -3,15 +3,18 @@ exposition via ``prometheus_client`` when installed, else 501 with a
 clear body; bearer-protected by the same auth as ``/api/*`` unless
 ``D3BS_METRICS_PUBLIC=1``.
 
-This dev venv genuinely lacks ``prometheus_client``, so the 501 path is
-exercised for real; the 200 path is exercised via
-``telemetry.set_test_metrics_backend`` (the same seam
+The 501 path forces ``prometheus_client`` to look absent via
+``sys.modules`` (deterministic regardless of whether this environment
+actually has it installed — e.g. a full-extras venv assembled to
+verify the ``otel``/``metrics`` extras themselves); the 200 path is
+exercised via ``telemetry.set_test_metrics_backend`` (the same seam
 ``test_telemetry.py`` uses) rather than requiring the extra installed.
 """
 
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -55,7 +58,10 @@ async def test_metrics_requires_auth_by_default(tmp_path: Path) -> None:
         assert r.status_code == 401
 
 
-async def test_metrics_501_without_prometheus_client(tmp_path: Path) -> None:
+async def test_metrics_501_without_prometheus_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "prometheus_client", None)
     app = _app(tmp_path)
     async with app.router.lifespan_context(app), make_client(app) as client:
         r = await client.get(
