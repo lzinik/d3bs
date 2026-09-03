@@ -430,6 +430,17 @@ class SandboxConfig(BaseModel):
         return v
 
 
+#: M3/17 default LLM call budgets — see ``LLMConfig`` below for the full
+#: accounting. Exposed at module level so the drivers (which must stay
+#: importable without a ``DevflowConfig`` in hand, e.g. as constructor
+#: defaults) share exactly one source of truth with ``LLMConfig()``'s
+#: own unconfigured defaults.
+DEFAULT_MAX_ITERATIONS = 40
+DEFAULT_TIMEOUT_SECONDS = 1800.0
+DEFAULT_MAX_TOKENS = 8192
+DEFAULT_PER_NODE_REQUEST_BUDGET = 60
+
+
 class LLMConfig(BaseModel):
     """LLM backend configuration for d3bs.
 
@@ -465,6 +476,35 @@ class LLMConfig(BaseModel):
     model: str = "claude-sonnet-5"
     api_key: str | None = None
     base_url: str | None = None
+    # M3/17: per-agent-attempt LLM call budgets, applied by the drivers
+    # when an AgentSpec omits its own max_iterations/timeout_seconds
+    # (and by api/agents.py when a stored agent PUT omits them). See
+    # ARCHITECTURE.md Sec.4 for the full accounting: max_llm_calls (the
+    # engine's node-execution counter) bounds agent ATTEMPTS;
+    # max_iterations/default_max_iterations bounds turns (roughly one
+    # HTTP request each) per attempt; per_node_request_budget is a
+    # harder ceiling on actual HTTP requests (including retries) across
+    # a whole attempt, so the worst-case request count for a node is
+    # max_llm_calls * per_node_request_budget. The module-level
+    # DEFAULT_* constants below are the single source of truth — the
+    # drivers import them directly so an unconfigured LLMConfig() and a
+    # driver built with no explicit overrides always agree.
+    default_max_iterations: int = DEFAULT_MAX_ITERATIONS
+    default_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    default_max_tokens: int = DEFAULT_MAX_TOKENS
+    per_node_request_budget: int = DEFAULT_PER_NODE_REQUEST_BUDGET
+
+    @field_validator(
+        "default_max_iterations",
+        "default_timeout_seconds",
+        "default_max_tokens",
+        "per_node_request_budget",
+    )
+    @classmethod
+    def _validate_positive(cls, v: float, info: Any) -> float:
+        if v <= 0:
+            raise ValueError(f"{info.field_name} must be positive, got {v!r}")
+        return v
 
     # H4: not a schema field (PrivateAttr — never populated by
     # model_validate()/**kwargs from input data), so nothing that

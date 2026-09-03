@@ -3,6 +3,7 @@ resolution + audit, and the generated-doc lifecycle over Postgres."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -223,3 +224,155 @@ async def test_chat_stream_endpoint_over_serve(
     result = frames[-1][1]
     assert result["changed"] is True
     assert result["mutations"] == [{"tool": "add_node", "summary": "added timer node wait"}]
+
+
+class HangingChatFactory:
+    """Like ``CapturingChatFactory`` (a real tool call, so a mutation
+    frame flows) but never returns after it — the stand-in for a client
+    disconnecting mid-turn. Also mirrors the real driver's
+    ``usage_sink`` contract (mirrors partial totals into
+    ``inputs["__usage_sink__"]``) so the M5 partial-billing wiring in
+    ``api/builder.py`` can be exercised end to end without depending on
+    ``OpenAICompatDriver``/``MockTransport`` internals — those are
+    covered by ``tests/unit/test_openai_compat_driver.py``. ``ready``
+    is set right before the hang so the test can synchronize instead of
+    sleeping."""
+
+    def __init__(
+        self, script: list[tuple[str, dict[str, Any]]], ready: asyncio.Event
+    ) -> None:
+        self.script = script
+        self.ready = ready
+
+    def __call__(self, tools: list[Any]) -> Any:
+        tool_map = {t.name: t for t in tools}
+        script = self.script
+        ready = self.ready
+
+        async def runner(stage: Any, spec: Any, inputs: Any, sandbox: Any) -> Any:
+            for name, args in script:
+                await tool_map[name].execute(args)
+            sink = inputs.get("__usage_sink__") if isinstance(inputs, dict) else None
+            if isinstance(sink, dict):
+                sink["input_tokens"] = 7
+                sink["output_tokens"] = 3
+                sink["requests_made"] = 1
+            ready.set()
+            await asyncio.Event().wait()  # never completes
+
+        return runner
+
+
+def _fake_request(app: Any, tenant_id: str) -> Any:
+    """A minimal Starlette ``Request`` good enough for the builder
+    endpoints: they only ever read ``request.app`` and
+    ``request.state.principal.tenant_id`` off it directly (auth itself
+    is a FastAPI ``Depends`` this helper bypasses by calling the route
+    function directly, same as the seam tests above bypass the driver).
+    """
+    from types import SimpleNamespace
+
+    from starlette.requests import Request
+
+    request = Request({"type": "http", "app": app, "headers": []})
+    request.state.principal = SimpleNamespace(tenant_id=tenant_id)
+    return request
+
+
+async def test_stream_disconnect_bills_partial_usage(
+    serve_app: Any, two_tenants: dict[str, str]  # noqa: ARG001 — tenant seeded
+) -> None:
+    """M5: a client that disconnects mid-turn — after at least one
+    useful mutation frame — still gets billed. Previously the streaming
+    endpoint's cancellation path recorded nothing; now a usage_events
+    row lands with ``partial=true`` and whatever the driver's
+    usage_sink had accumulated up to the disconnect.
+
+    Drives ``builder_chat_stream`` and its SSE generator directly
+    (rather than over a real HTTP connection) and closes the generator
+    explicitly — exactly what Starlette's disconnect-detection does on
+    a real dropped connection, but deterministic instead of depending
+    on the ASGI test transport's disconnect propagation (unreliable
+    in-process — the goal here is exercising *this* code's `except
+    asyncio.CancelledError` handling, not the transport)."""
+    from d3bs.api.builder import ChatMessage, ChatRequest, builder_chat_stream
+
+    ready = asyncio.Event()
+    factory = HangingChatFactory(
+        script=[("add_node", {"id": "wait", "kind": "timer", "duration": "5m"})],
+        ready=ready,
+    )
+    serve_app.state.builder_runner_factory = factory
+    try:
+        request = _fake_request(serve_app, "acme")
+        body = ChatRequest(
+            messages=[ChatMessage(role="user", content="add a timer")], doc=CHAT_DOC
+        )
+        response = await builder_chat_stream(request, body)
+        body_iter = response.body_iterator
+        first = await asyncio.wait_for(body_iter.__anext__(), 5)
+        assert "event: mutation" in first
+        await asyncio.wait_for(ready.wait(), 5)  # usage_sink is populated now
+        await body_iter.aclose()  # == a real client's connection dropping
+    finally:
+        del serve_app.state.builder_runner_factory
+
+    pool = await serve_app.state.base_store._pool()
+
+    async def _wait_for_row() -> Any:
+        while True:
+            row = await pool.fetchrow(
+                "SELECT * FROM usage_events WHERE source = 'builder'"
+                " AND purpose = 'chat' ORDER BY created_at DESC LIMIT 1"
+            )
+            if row is not None:
+                return row
+            await asyncio.sleep(0.05)
+
+    row = await asyncio.wait_for(_wait_for_row(), 5)
+    assert row["partial"] is True
+    assert row["input_tokens"] == 7
+    assert row["output_tokens"] == 3
+
+
+async def test_non_streaming_chat_cancelled_bills_partial_usage(
+    serve_app: Any, two_tenants: dict[str, str]  # noqa: ARG001 — tenant seeded
+) -> None:
+    """M5: 'same for the non-streaming path on timeout/cancel' — a
+    request task cancelled (server timeout, client gone) mid-turn on
+    the plain /builder/chat endpoint bills partial usage too, not just
+    the SSE one."""
+    from d3bs.api.builder import ChatMessage, ChatRequest, builder_chat
+
+    ready = asyncio.Event()
+    factory = HangingChatFactory(script=[], ready=ready)
+    serve_app.state.builder_runner_factory = factory
+    try:
+        request = _fake_request(serve_app, "acme")
+        body = ChatRequest(
+            messages=[ChatMessage(role="user", content="hello")], doc=CHAT_DOC
+        )
+        task = asyncio.create_task(builder_chat(request, body))
+        await asyncio.wait_for(ready.wait(), 5)  # usage_sink is populated now
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        del serve_app.state.builder_runner_factory
+
+    pool = await serve_app.state.base_store._pool()
+
+    async def _wait_for_row() -> Any:
+        while True:
+            row = await pool.fetchrow(
+                "SELECT * FROM usage_events WHERE source = 'builder'"
+                " AND purpose = 'chat' ORDER BY created_at DESC LIMIT 1"
+            )
+            if row is not None:
+                return row
+            await asyncio.sleep(0.05)
+
+    row = await asyncio.wait_for(_wait_for_row(), 5)
+    assert row["partial"] is True
+    assert row["input_tokens"] == 7
+    assert row["output_tokens"] == 3

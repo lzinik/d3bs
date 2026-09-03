@@ -657,10 +657,22 @@ async def chat_turn(
     messages: list[dict[str, str]],
     *,
     on_mutation: Callable[[dict[str, Any]], None] | None = None,
+    usage_sink: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one copilot turn; never raises for model/driver failures —
     applied mutations always survive into the response. ``on_mutation``
-    observes each recorded mutation as it happens (the streaming hook)."""
+    observes each recorded mutation as it happens (the streaming hook).
+
+    ``usage_sink``, if given, is threaded to the driver as
+    ``inputs["__usage_sink__"]`` (M5): a caller-owned dict the driver
+    mirrors its running token/request totals into after every completed
+    turn, so a caller that cancels this coroutine (e.g. a disconnected
+    streaming client) can still read out partial usage for billing —
+    see ``OpenAICompatDriver``'s module docstring. The SDK driver has no
+    equivalent incremental signal to write into it (the vendor SDK only
+    reports usage on its final ``ResultMessage``), so ``usage_sink``
+    stays empty for that driver on a cancelled turn.
+    """
     session = GraphSession(doc, ctx, on_mutation)
     tools = build_graph_tools(session)
     runner = runner_factory(tools)
@@ -673,7 +685,10 @@ async def chat_turn(
         max_iterations=MAX_TURN_ITERATIONS,
         timeout_seconds=TURN_TIMEOUT_SECONDS,
     )
-    result: StageResult = await runner(stage, spec, {}, None)
+    call_inputs: dict[str, Any] = {}
+    if usage_sink is not None:
+        call_inputs["__usage_sink__"] = usage_sink
+    result: StageResult = await runner(stage, spec, call_inputs, None)
 
     reply = str(result.outputs.get("assistant_text") or "").strip()
     errors, errors_structured = validate_generated(session.doc, ctx)

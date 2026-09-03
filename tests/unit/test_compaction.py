@@ -153,7 +153,9 @@ async def test_token_usage_propagated_in_stage_result() -> None:
     )
 
     assert stage_result.status == "ok"
-    assert stage_result.token_usage == usage
+    # M3/17: requests_made (the SDK's own turn count) is always added
+    # alongside whatever usage the SDK reported.
+    assert stage_result.token_usage == {**usage, "requests_made": 1}
 
 
 # ---------------------------------------------------------------------------

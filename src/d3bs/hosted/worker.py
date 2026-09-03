@@ -229,32 +229,32 @@ class HostedWorker:
             )
             self._register_redactor(claimed.tenant_id, runtime)
             if runtime.llm_managed:
-                from .billing import QUOTA_REASON_PREFIX
+                # M5: re-check admission on EVERY drive of an llm_managed
+                # run, not just ones already parked for quota — a run
+                # parked for any other reason (a timer node, a plain
+                # resume request) used to skip straight back onto the
+                # platform credential with no quota check at all. This
+                # mirrors the trigger/resume-endpoint admission gate and
+                # is independent of it (the endpoint check can pass and
+                # quota can still be exhausted by the time a worker
+                # actually claims the run).
+                from datetime import UTC, datetime
 
-                run = await self._store.get_run(claimed.run_id)
-                if (
-                    run is not None
-                    and (run.status_reason or "").startswith(QUOTA_REASON_PREFIX)
-                ):
-                    # Quota-parked run waking at period reset: re-check;
-                    # still over → re-park to the NEXT reset.
-                    from datetime import UTC, datetime
+                from .billing import BillingService, next_reset, quota_reason
 
-                    from .billing import BillingService, next_reset, quota_reason
-
-                    billing = BillingService(self._pool)
-                    if await billing.quota_error_if_exhausted(claimed.tenant_id):
-                        now = datetime.now(UTC)
-                        await self._store.park_run(
-                            claimed.run_id,
-                            wake_at=next_reset(now),
-                            reason=quota_reason(now),
-                        )
-                        log_event(
-                            _log, logging.INFO, "worker.resume_quota_parked",
-                            run_id=claimed.run_id, owner=self.owner,
-                        )
-                        return
+                billing = BillingService(self._pool)
+                if await billing.quota_error_if_exhausted(claimed.tenant_id):
+                    now = datetime.now(UTC)
+                    await self._store.park_run(
+                        claimed.run_id,
+                        wake_at=next_reset(now),
+                        reason=quota_reason(now),
+                    )
+                    log_event(
+                        _log, logging.INFO, "worker.resume_quota_parked",
+                        run_id=claimed.run_id, owner=self.owner,
+                    )
+                    return
                 await self._store.mark_llm_managed(claimed.run_id)
             handle = await runtime.engine.resume(claimed.run_id, force=claimed.force)
             log_event(

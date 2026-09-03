@@ -67,6 +67,12 @@ def build_driver(
             preferred_test_command=preferred_test_command,
             extra_tools=extra_tools,
             include_assistant_text=include_assistant_text,
+            # M3/17: LLMConfig's call-budget defaults, so an operator
+            # override in config.yaml/env reaches the driver instead of
+            # only its own hardcoded fallback.
+            default_max_turns=config.llm.default_max_iterations,
+            default_timeout_seconds=config.llm.default_timeout_seconds,
+            per_node_request_budget=config.llm.per_node_request_budget,
         )
     api_key = (
         config.llm.api_key
@@ -104,4 +110,8 @@ def build_driver(
         exec_timeout=config.sandbox.exec_timeout_seconds,
         extra_tools=extra_tools,
         include_assistant_text=include_assistant_text,
+        default_max_turns=config.llm.default_max_iterations,
+        default_timeout_seconds=config.llm.default_timeout_seconds,
+        default_max_tokens=config.llm.default_max_tokens,
+        per_node_request_budget=config.llm.per_node_request_budget,
     )

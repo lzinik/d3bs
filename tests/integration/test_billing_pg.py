@@ -140,6 +140,66 @@ async def test_trigger_402_when_exhausted(
         assert resp.status_code == 202
 
 
+async def test_resume_402_when_exhausted_and_force_does_not_bypass(
+    serve_app, two_tenants, monkeypatch  # type: ignore[no-untyped-def]
+) -> None:
+    """M5: POST /runs/{id}/resume gates on the same admission check as
+    trigger — a run that already drove on the platform credential
+    (llm_managed) and is now parked for ANY reason must not be nudged
+    straight back onto it once quota is spent, and `force` does not
+    bypass this (unlike the "already being driven" 409)."""
+    monkeypatch.setenv("D3BS_PLATFORM_LLM_BASE_URL", "http://127.0.0.1:9/v1")
+    pool = await serve_app.state.base_store._pool()
+    acme = _auth(two_tenants["acme"])
+    yaml = (
+        "workflow: wf_resume\n"
+        "trigger: {type: manual, inputs: {}}\n"
+        "limits: {max_node_executions: 5, max_duration: 1h, max_llm_calls: 2}\n"
+        "nodes:\n  - {id: a, type: action, action: context.search,"
+        " with: {query: hi}}\n"
+        "edges:\n  - {from: a, to: done}\n"
+    )
+    async with _client(serve_app) as client:
+        resp = await client.put(
+            "/api/workflows/wf_resume", headers=acme, json={"yaml": yaml}
+        )
+        assert resp.status_code == 200, resp.text
+        # Quota is still unlimited here — the trigger admits and creates
+        # the run parked-and-claimable, not yet driven by any worker.
+        resp = await client.post(
+            "/api/workflows/wf_resume/trigger", headers=acme, json={}
+        )
+        assert resp.status_code == 202
+        run_id = resp.json()["run_id"]
+
+        # Simulate what a real worker's first drive would have stamped
+        # (mark_llm_managed) and a park for some UNRELATED reason (a
+        # timer, a plain resume request) — not the quota one, so the
+        # OLD worker-side check (status_reason prefix only) would have
+        # missed this; the endpoint gate is independent of that anyway.
+        await serve_app.state.base_store.mark_llm_managed(run_id)
+        await pool.execute(
+            "UPDATE tenants SET managed_token_quota = 0 WHERE tenant_id = 'acme'"
+        )
+
+        resp = await client.post(
+            f"/api/runs/{run_id}/resume", headers=acme, json={"force": True}
+        )
+        assert resp.status_code == 402
+        assert QUOTA_REASON_PREFIX in resp.json()["detail"]
+        row = await pool.fetchrow(
+            "SELECT status FROM workflow_runs WHERE run_id = $1", run_id
+        )
+        assert row is not None and row["status"] == "parked"  # untouched
+
+        # A non-managed run is unaffected by the gate.
+        await pool.execute(
+            "UPDATE workflow_runs SET llm_managed = false WHERE run_id = $1", run_id
+        )
+        resp = await client.post(f"/api/runs/{run_id}/resume", headers=acme, json={})
+        assert resp.status_code == 202
+
+
 async def test_builder_402_before_llm(
     serve_app, two_tenants, monkeypatch  # type: ignore[no-untyped-def]
 ) -> None:
@@ -253,6 +313,70 @@ async def test_dispatch_parks_managed_run_over_quota(
     assert result.status == "parked"
     run = await scoped.get_run(result.run_id)
     assert run is not None and run.status == "parked"
+    assert (run.status_reason or "").startswith(QUOTA_REASON_PREFIX)
+    assert run.wake_at is not None
+    assert run.wake_at == next_reset(datetime.now(UTC))
+
+
+async def test_worker_rechecks_quota_on_every_llm_managed_resume(
+    pg_dsn, pg_store, monkeypatch  # type: ignore[no-untyped-def]
+) -> None:
+    """M5: the worker's own quota re-check used to fire ONLY for runs
+    already parked with the QUOTA_REASON_PREFIX reason — a run parked
+    for any OTHER reason (a timer node, a plain `/resume` request) used
+    to resume straight back onto the platform credential with no quota
+    check at all. Now every drive of an llm_managed run re-checks
+    admission, regardless of why it was parked."""
+    from cryptography.fernet import Fernet
+
+    from d3bs.core.workflow.engine import start_run
+    from d3bs.core.workflow.schema import load_workflow_yaml_text
+    from d3bs.hosted.lease import ClaimedRun
+    from d3bs.hosted.worker import HostedWorker
+
+    monkeypatch.setenv("D3BS_MASTER_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("D3BS_PLATFORM_LLM_BASE_URL", "http://127.0.0.1:9/v1")
+
+    pool = await pg_store._pool()
+    await create_tenant(pool, "acme")
+    await pool.execute(
+        "UPDATE tenants SET managed_token_quota = 0 WHERE tenant_id = 'acme'"
+    )
+
+    yaml = (
+        "workflow: parky\n"
+        "trigger: {type: manual, inputs: {}}\n"
+        "limits: {max_node_executions: 5, max_duration: 1h, max_llm_calls: 2}\n"
+        "nodes:\n  - {id: a, type: action, action: context.search,"
+        " with: {query: hi}}\n"
+        "edges:\n  - {from: a, to: done}\n"
+    )
+    scoped = pg_store.scoped("acme")
+    await scoped.put_workflow("parky", yaml)
+    run_id = await start_run(scoped, load_workflow_yaml_text(yaml), {})
+    # A real worker's first drive would have stamped this on discovering
+    # the platform credential applies; here it's forced directly so the
+    # run's PARK REASON below is unambiguously not the quota one.
+    await pg_store.mark_llm_managed(run_id)
+    await pg_store.park_run(
+        run_id, wake_at=datetime.now(UTC), reason="waiting on a timer"
+    )
+
+    worker = HostedWorker(pg_dsn)
+    await worker._setup()
+    try:
+        await worker._drive_resume(
+            ClaimedRun(run_id=run_id, tenant_id="acme", force=False)
+        )
+    finally:
+        worker._publisher_task.cancel()
+        await worker._store.close()
+
+    run = await scoped.get_run(run_id)
+    assert run is not None and run.status == "parked"
+    # Re-parked with the QUOTA reason, NOT left driving and NOT still
+    # parked under the original "waiting on a timer" reason — proof the
+    # widened check actually re-evaluated admission on this resume.
     assert (run.status_reason or "").startswith(QUOTA_REASON_PREFIX)
     assert run.wake_at is not None
     assert run.wake_at == next_reset(datetime.now(UTC))

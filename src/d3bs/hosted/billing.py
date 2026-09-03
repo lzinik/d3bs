@@ -93,17 +93,25 @@ class BillingService:
         llm_managed: bool,
         input_tokens: int,
         output_tokens: int,
+        partial: bool = False,
     ) -> None:
+        """``partial=True`` (M5) marks a row billed from a driver's
+        accumulated-so-far counters after the caller (an HTTP client,
+        typically) disconnected mid-turn — the token counts are real
+        but reflect less than the model would have produced had the
+        turn run to completion."""
         await self._pool.execute(
             "INSERT INTO usage_events"
-            " (tenant_id, source, purpose, llm_managed, input_tokens, output_tokens)"
-            " VALUES ($1, $2, $3, $4, $5, $6)",
+            " (tenant_id, source, purpose, llm_managed, input_tokens,"
+            "  output_tokens, partial)"
+            " VALUES ($1, $2, $3, $4, $5, $6, $7)",
             tenant_id,
             source,
             purpose,
             llm_managed,
             int(input_tokens),
             int(output_tokens),
+            partial,
         )
 
     async def managed_used(

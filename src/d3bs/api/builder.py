@@ -173,10 +173,20 @@ async def _refuse_if_quota_exhausted(request: Request, tenant_id: str) -> None:
 
 
 async def _record_usage(
-    request: Request, purpose: str, llm_managed: bool, usage: dict[str, Any] | None
+    request: Request,
+    purpose: str,
+    llm_managed: bool,
+    usage: dict[str, Any] | None,
+    *,
+    partial: bool = False,
 ) -> None:
     """Persist the call to the usage_events ledger (serve mode only;
-    the log event from _meter is unchanged). Never fails the request."""
+    the log event from _meter is unchanged). Never fails the request.
+
+    ``partial=True`` (M5) records whatever the driver's ``usage_sink``
+    had accumulated when a streaming client disconnected mid-turn —
+    still real tokens, just less than a completed turn would have
+    produced; see ``builder_chat_stream``."""
     billing = getattr(request.app.state, "billing", None)
     if billing is None:
         return
@@ -189,6 +199,7 @@ async def _record_usage(
             llm_managed=llm_managed,
             input_tokens=int(usage.get("input_tokens", 0) or 0),
             output_tokens=int(usage.get("output_tokens", 0) or 0),
+            partial=partial,
         )
     except Exception:  # ledger write must never break the response
         _log.exception("usage_events write failed")
@@ -318,12 +329,22 @@ async def builder_chat(request: Request, body: ChatRequest) -> dict[str, Any]:
     an applied edit."""
     factory, llm_managed = await _runner_factory_for(request)
     ctx = await _context_for(request)
-    result = await chat_turn(
-        factory,
-        ctx,
-        body.doc,
-        [m.model_dump() for m in body.messages],
-    )
+    usage_sink: dict[str, Any] = {}
+    try:
+        result = await chat_turn(
+            factory,
+            ctx,
+            body.doc,
+            [m.model_dump() for m in body.messages],
+            usage_sink=usage_sink,
+        )
+    except asyncio.CancelledError:
+        # M5: the request was cancelled (client disconnect / server
+        # timeout) mid-turn — bill whatever the driver had accumulated
+        # so far, flagged partial, then let the cancellation propagate
+        # (never swallow it — the task must actually stop).
+        await _record_usage(request, "chat", llm_managed, usage_sink, partial=True)
+        raise
     _meter("chat", llm_managed, result.get("token_usage"))
     await _record_usage(request, "chat", llm_managed, result.get("token_usage"))
     return result
@@ -347,6 +368,7 @@ async def builder_chat_stream(request: Request, body: ChatRequest) -> StreamingR
     queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
 
     async def run_turn() -> None:
+        usage_sink: dict[str, Any] = {}
         try:
             out = await chat_turn(
                 factory,
@@ -354,13 +376,22 @@ async def builder_chat_stream(request: Request, body: ChatRequest) -> StreamingR
                 body.doc,
                 [m.model_dump() for m in body.messages],
                 on_mutation=lambda m: queue.put_nowait(("mutation", m)),
+                usage_sink=usage_sink,
             )
+        except asyncio.CancelledError:
+            # M5: gen()'s finally cancels this task on client disconnect
+            # (or the SSE loop giving up) — bill whatever the driver's
+            # usage_sink had accumulated before cancellation instead of
+            # silently losing it, flagged partial, then propagate the
+            # cancellation (never swallow it — the task must stop).
+            await _record_usage(request, "chat", llm_managed, usage_sink, partial=True)
+            raise
         except Exception as exc:  # chat_turn contract says never; belt+braces
             _log.exception("chat stream turn crashed")
             queue.put_nowait(("error", {"detail": str(exc)}))
             return
         # metered on completion even if the client vanished before the
-        # frame flushed; a cancelled turn (disconnect) is not metered.
+        # frame flushed.
         _meter("chat", llm_managed, out.get("token_usage"))
         await _record_usage(request, "chat", llm_managed, out.get("token_usage"))
         queue.put_nowait(("result", out))

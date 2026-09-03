@@ -27,6 +27,11 @@ if TYPE_CHECKING:  # SDK types for annotations only — never imported at runtim
     from claude_agent_sdk import Message, ResultMessage
 
 from .agent_loader import AgentSpec
+from .config import (
+    DEFAULT_MAX_ITERATIONS,
+    DEFAULT_PER_NODE_REQUEST_BUDGET,
+    DEFAULT_TIMEOUT_SECONDS,
+)
 from .handler_registry import RuntimeContext, build_hooks, build_structural_hooks
 from .log import log_event
 from .pipeline import StageResult, StageSpec
@@ -219,6 +224,9 @@ class DefaultStageRunner:
         known_secrets: list[str] | None = None,
         preferred_test_command: str = "",
         extra_tools: list[Any] | None = None,
+        default_max_turns: int = DEFAULT_MAX_ITERATIONS,
+        default_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        per_node_request_budget: int = DEFAULT_PER_NODE_REQUEST_BUDGET,
     ) -> None:
         self._default_model = default_model
         self._permission_mode = permission_mode
@@ -242,6 +250,17 @@ class DefaultStageRunner:
         # stage call. Empty string = no hint; the tool falls back to
         # sandbox-side detection as before.
         self._preferred_test_command = preferred_test_command
+        # M3/17: applied when an AgentSpec omits its own
+        # max_iterations/timeout_seconds — previously `max_turns=None`
+        # meant the SDK ran genuinely unbounded. `per_node_request_budget`
+        # has no direct SDK equivalent (ClaudeAgentOptions has no
+        # per-request HTTP-attempt counter to hook), so it is enforced
+        # here the only way available: clamping max_turns itself, same
+        # as the OpenAI-compatible driver's harder ceiling on top of its
+        # own max_turns.
+        self._default_max_turns = default_max_turns
+        self._default_timeout_seconds = default_timeout_seconds
+        self._per_node_request_budget = per_node_request_budget
 
     async def __call__(
         self,
@@ -392,6 +411,39 @@ class DefaultStageRunner:
                 ),
             )
 
+        # M3/17: an agent that omits max_iterations no longer runs with
+        # max_turns=None (genuinely unbounded) — it falls back to
+        # default_max_turns, then that (or an agent's own explicit
+        # max_iterations) is clamped to per_node_request_budget as the
+        # closest available stand-in for a hard per-node HTTP-request
+        # ceiling (the SDK gives this driver no lower-level attempt
+        # count to enforce a budget against directly).
+        effective_max_turns = min(
+            rendered_spec.max_iterations or self._default_max_turns,
+            self._per_node_request_budget,
+        )
+        timeout_seconds = (
+            rendered_spec.timeout_seconds
+            if rendered_spec.timeout_seconds is not None
+            else self._default_timeout_seconds
+        )
+        # An optional wall-clock deadline (epoch seconds) the caller may
+        # pass through the inputs dict — mirrors OpenAICompatDriver's
+        # hook (see its module docstring). Not a StageSpec/engine field
+        # yet; this is the seam a future engine change can populate.
+        raw_deadline = inputs.get("__deadline__") if isinstance(inputs, dict) else None
+        if isinstance(raw_deadline, int | float):
+            remaining = raw_deadline - time.time()
+            if remaining <= 0:
+                return StageResult(
+                    status="failed",
+                    error=(
+                        f"Stage {stage.id!r} started after its wall-clock "
+                        "deadline; not attempting any LLM call"
+                    ),
+                )
+            timeout_seconds = min(timeout_seconds, remaining)
+
         options = ClaudeAgentOptions(
             system_prompt=rendered_spec.prompt,
             # Session tools ride the permission whitelist under their
@@ -402,7 +454,7 @@ class DefaultStageRunner:
             mcp_servers=mcp_servers,
             model=rendered_spec.model or self._default_model,
             permission_mode=permission_mode,
-            max_turns=rendered_spec.max_iterations,
+            max_turns=effective_max_turns,
             # cast: SDK uses TypedDict with Literal keys, but we build the dict
             # dynamically from agent specs validated at load time.
             hooks=cast(Any, all_hooks),
@@ -435,21 +487,22 @@ class DefaultStageRunner:
                             assistant_texts.append(block.text)
             return assistant_texts, result_message
 
-        # S2: wall-clock timeout from AgentSpec.timeout_seconds (if set).
+        # S2/M3: wall-clock timeout — AgentSpec.timeout_seconds, or the
+        # driver default, or less if a wall-clock deadline is nearer
+        # (see timeout_seconds computation above). Always applies now;
+        # previously an agent with no explicit timeout_seconds ran with
+        # no wall-clock bound at all.
         sdk_t0 = time.monotonic()
         try:
-            if rendered_spec.timeout_seconds is not None:
-                assistant_texts, result_message = await asyncio.wait_for(
-                    _drive_query(), timeout=rendered_spec.timeout_seconds
-                )
-            else:
-                assistant_texts, result_message = await _drive_query()
+            assistant_texts, result_message = await asyncio.wait_for(
+                _drive_query(), timeout=timeout_seconds
+            )
         except TimeoutError:
             return StageResult(
                 status="failed",
                 error=(
                     f"Stage {stage.id!r} exceeded agent timeout_seconds="
-                    f"{rendered_spec.timeout_seconds}"
+                    f"{timeout_seconds}"
                 ),
             )
         except Exception as e:  # noqa: BLE001
@@ -486,10 +539,17 @@ class DefaultStageRunner:
                 outputs=capture.outputs,
             )
 
-        token_usage = getattr(result_message, "usage", None) if result_message else None
-        tu = token_usage if isinstance(token_usage, dict) else (
-            token_usage.__dict__ if token_usage is not None else {}
+        raw_usage = getattr(result_message, "usage", None) if result_message else None
+        tu: dict[str, Any] = (
+            dict(raw_usage) if isinstance(raw_usage, dict)
+            else (dict(raw_usage.__dict__) if raw_usage is not None else {})
         )
+        # M3/17: requests_made is the closest proxy the SDK exposes to
+        # "how many HTTP requests did this attempt spend" — its own
+        # internal turn count. Reported even when the SDK returned no
+        # usage block at all, mirroring OpenAICompatDriver.
+        if result_message is not None:
+            tu["requests_made"] = result_message.num_turns
         log_event(
             _log,
             logging.INFO,
@@ -501,11 +561,12 @@ class DefaultStageRunner:
             token_output=tu.get("output_tokens"),
             token_cache_read=tu.get("cache_read_input_tokens"),
             token_cache_write=tu.get("cache_creation_input_tokens"),
+            requests_made=tu.get("requests_made"),
         )
         return StageResult(
             status="ok",
             outputs=_outputs_with_extras({}),
-            token_usage=token_usage,
+            token_usage=tu or None,
         )
 
 

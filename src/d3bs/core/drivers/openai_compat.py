@@ -32,6 +32,31 @@ Documented divergences from the SDK driver:
   ``SecretRedactor`` instead of the SDK's block-native-tools workaround
 - context-window overflow surfaces as a failed stage with a clear error
   (trimming/compaction is deferred)
+
+M3/17 budgets (all overridable via ``LLMConfig`` / the constructor):
+
+- a per-request ``max_tokens`` cap is always sent in the chat body
+- ``max_turns`` (``AgentSpec.max_iterations`` or ``default_max_turns``)
+  bounds *turns*; a separate, harder ``per_node_request_budget`` bounds
+  actual HTTP *requests* (including ``http_retry`` retries) across the
+  whole stage — a turn that needs three attempts to beat a flaky 503
+  still only spends one turn but three requests. ``requests_made`` is
+  reported back in ``StageResult.token_usage`` either way.
+- ``timeout_seconds`` (``AgentSpec.timeout_seconds`` or
+  ``default_timeout_seconds``) always applies now — previously a stage
+  with no explicit timeout ran unbounded.
+- callers may additionally pass a wall-clock ``__deadline__`` (epoch
+  seconds, ``time.time()``-based) in the ``inputs`` dict; this driver
+  clamps its own timeout to whatever time remains until that deadline.
+  This is a hook, not a contract the engine currently honours (M3's
+  "cancel node at deadline" needs an engine-side seam this PR does not
+  own) — a future scheduler-level fix can populate it per node from
+  ``max_duration`` without any driver change.
+- callers may also pass a mutable ``__usage_sink__`` dict in ``inputs``;
+  this driver mirrors its running token/request totals into it after
+  every completed turn, so a caller that cancels this coroutine mid-turn
+  (e.g. a disconnected streaming client) can still read out whatever was
+  accumulated before cancellation (M5 partial billing).
 """
 
 from __future__ import annotations
@@ -47,6 +72,12 @@ from urllib.parse import urljoin
 import httpx
 
 from ..agent_loader import AgentSpec
+from ..config import (
+    DEFAULT_MAX_ITERATIONS,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_PER_NODE_REQUEST_BUDGET,
+    DEFAULT_TIMEOUT_SECONDS,
+)
 from ..http_retry import request_with_retry
 from ..log import log_event
 from ..pipeline import StageResult, StageSpec
@@ -66,6 +97,20 @@ from ..tools import RUN_TESTS_TOOL_NAME
 from .native_tools import NATIVE_TOOL_NAMES, NATIVE_TOOL_SCHEMAS, NativeToolbox
 
 _log = logging.getLogger(__name__)
+
+
+class _RequestBudgetExceeded(Exception):
+    """Internal control-flow signal: the per-node HTTP request budget
+    (counting retries) was spent before the model finished."""
+
+    def __init__(self, requests_made: int, budget: int) -> None:
+        self.requests_made = requests_made
+        self.budget = budget
+        super().__init__(
+            f"exceeded per-node request budget ({requests_made} requests "
+            f">= budget {budget}, including retries)"
+        )
+
 
 _PY_TO_JSON = {str: "string", list: "array", bool: "boolean", float: "number", int: "integer", dict: "object"}
 
@@ -133,7 +178,10 @@ class OpenAICompatDriver:
         known_secrets: list[str] | None = None,
         preferred_test_command: str = "",
         exec_timeout: float = 120.0,
-        default_max_turns: int = 40,
+        default_max_turns: int = DEFAULT_MAX_ITERATIONS,
+        default_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        default_max_tokens: int = DEFAULT_MAX_TOKENS,
+        per_node_request_budget: int = DEFAULT_PER_NODE_REQUEST_BUDGET,
         request_timeout: float = 120.0,
         include_assistant_text: bool = False,
         client: httpx.AsyncClient | None = None,
@@ -146,6 +194,9 @@ class OpenAICompatDriver:
         self._preferred_test_command = preferred_test_command
         self._exec_timeout = exec_timeout
         self._default_max_turns = default_max_turns
+        self._default_timeout_seconds = default_timeout_seconds
+        self._default_max_tokens = default_max_tokens
+        self._per_node_request_budget = per_node_request_budget
         self._request_timeout = request_timeout
         self._include_assistant_text = include_assistant_text
         self._client = client  # injected = caller-owned (test seam)
@@ -222,6 +273,34 @@ class OpenAICompatDriver:
         )
         model = rendered_spec.model or self._default_model
         max_turns = rendered_spec.max_iterations or self._default_max_turns
+        timeout_seconds = (
+            rendered_spec.timeout_seconds
+            if rendered_spec.timeout_seconds is not None
+            else self._default_timeout_seconds
+        )
+
+        # M3: an optional wall-clock deadline (epoch seconds) the caller
+        # may pass through the inputs dict — see the module docstring.
+        # Not a StageSpec/engine field yet (out of this driver's seam);
+        # this is the hook a future engine change can populate.
+        raw_deadline = inputs.get("__deadline__") if isinstance(inputs, dict) else None
+        if isinstance(raw_deadline, int | float):
+            remaining = raw_deadline - time.time()
+            if remaining <= 0:
+                return StageResult(
+                    status="failed",
+                    error=(
+                        f"Stage {stage.id!r} started after its wall-clock "
+                        "deadline; not attempting any LLM call"
+                    ),
+                )
+            timeout_seconds = min(timeout_seconds, remaining)
+
+        # M5: an optional mutable sink the caller may pass through the
+        # inputs dict — mirrored after every completed turn so a caller
+        # that cancels this coroutine mid-turn can still bill whatever
+        # was accumulated (see the module docstring).
+        usage_sink = inputs.get("__usage_sink__") if isinstance(inputs, dict) else None
 
         # H6: the user turn carries every `<untrusted>`-fenced value the
         # template collected via `untrusted()` (labelled, behind the fixed
@@ -236,15 +315,34 @@ class OpenAICompatDriver:
         assistant_texts: list[str] = []
         usage_in = usage_out = usage_cached = 0
         saw_usage = False
+        requests_made = 0
 
         owned_client = self._client is None
         client = self._client or httpx.AsyncClient(timeout=self._request_timeout)
 
+        def _sync_usage_sink() -> None:
+            if isinstance(usage_sink, dict):
+                usage_sink["requests_made"] = requests_made
+                if saw_usage:
+                    usage_sink["input_tokens"] = usage_in
+                    usage_sink["output_tokens"] = usage_out
+                    usage_sink["cache_read_input_tokens"] = usage_cached
+
         async def _one_request() -> dict[str, Any]:
+            nonlocal requests_made
+
+            def _count_attempt(_n: int) -> None:
+                nonlocal requests_made
+                requests_made += 1
+
             headers = {"Content-Type": "application/json"}
             if self._api_key:
                 headers["Authorization"] = f"Bearer {self._api_key}"
-            body: dict[str, Any] = {"model": model, "messages": messages}
+            body: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "max_tokens": self._default_max_tokens,
+            }
             if tool_defs:
                 body["tools"] = tool_defs
                 body["tool_choice"] = "auto"
@@ -255,6 +353,7 @@ class OpenAICompatDriver:
                     headers=headers,
                 ),
                 label=f"llm chat {stage.id}",
+                on_attempt=_count_attempt,
             )
             resp.raise_for_status()
             data: dict[str, Any] = resp.json()
@@ -281,6 +380,10 @@ class OpenAICompatDriver:
         async def _drive() -> None:
             nonlocal usage_in, usage_out, usage_cached, saw_usage
             for _turn in range(max_turns):
+                if requests_made >= self._per_node_request_budget:
+                    raise _RequestBudgetExceeded(
+                        requests_made, self._per_node_request_budget
+                    )
                 data = await _one_request()
                 usage = data.get("usage") or {}
                 if usage:
@@ -289,6 +392,7 @@ class OpenAICompatDriver:
                     usage_out += int(usage.get("completion_tokens") or 0)
                     details = usage.get("prompt_tokens_details") or {}
                     usage_cached += int(details.get("cached_tokens") or 0)
+                _sync_usage_sink()
                 choices = data.get("choices") or []
                 if not choices:
                     raise RuntimeError("LLM response contained no choices")
@@ -328,18 +432,17 @@ class OpenAICompatDriver:
 
         llm_t0 = time.monotonic()
         try:
-            if rendered_spec.timeout_seconds is not None:
-                await asyncio.wait_for(_drive(), timeout=rendered_spec.timeout_seconds)
-            else:
-                await _drive()
+            await asyncio.wait_for(_drive(), timeout=timeout_seconds)
         except TimeoutError:
             return StageResult(
                 status="failed",
                 error=(
                     f"Stage {stage.id!r} exceeded agent "
-                    f"timeout_seconds={rendered_spec.timeout_seconds}"
+                    f"timeout_seconds={timeout_seconds}"
                 ),
             )
+        except _RequestBudgetExceeded as e:
+            return StageResult(status="failed", error=f"Stage {stage.id!r} {e}")
         except httpx.HTTPStatusError as e:
             # H4: the upstream body is attacker-controlled when base_url
             # points at a server the caller does not own (SSRF) — it must
@@ -370,19 +473,25 @@ class OpenAICompatDriver:
                 await client.aclose()
 
         duration_ms = int((time.monotonic() - llm_t0) * 1000)
-        token_usage: dict[str, Any] | None = None
+        # M3/17: requests_made is always reported (the per-node request
+        # budget accounting needs it even when the model never returned
+        # a usage block, e.g. a provider that omits it entirely).
+        token_usage: dict[str, Any] = {"requests_made": requests_made}
         if saw_usage:
-            token_usage = {
-                "input_tokens": usage_in,
-                "output_tokens": usage_out,
-                "cache_read_input_tokens": usage_cached,
-            }
+            token_usage.update(
+                {
+                    "input_tokens": usage_in,
+                    "output_tokens": usage_out,
+                    "cache_read_input_tokens": usage_cached,
+                }
+            )
         log_event(
             _log, logging.INFO, "stage.llm_complete",
             stage=stage.id, model=model, driver="openai-compatible",
             duration_ms=duration_ms,
             token_input=usage_in if saw_usage else None,
             token_output=usage_out if saw_usage else None,
+            requests_made=requests_made,
         )
 
         def _outputs_with_extras(base: dict[str, Any]) -> dict[str, Any]:

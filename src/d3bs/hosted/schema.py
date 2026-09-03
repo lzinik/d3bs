@@ -209,6 +209,12 @@ CREATE TABLE IF NOT EXISTS webhook_bindings (
 -- adopt the run it already created instead of creating a duplicate
 -- (C3); it is stamped in the SAME statement that acks the event.
 ALTER TABLE queue_events ADD COLUMN IF NOT EXISTS run_id TEXT;
+
+-- Quota/metering hardening (idempotent append; no version bump — see
+-- the llm_managed note above). Distinguishes a usage_events row billed
+-- from a driver's accumulated-so-far counters after the caller
+-- disconnected mid-turn (M5) from an ordinary completed call.
+ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS partial BOOLEAN NOT NULL DEFAULT false;
 """
 
 DEFAULT_TENANT_SEED = """
