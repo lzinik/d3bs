@@ -10,15 +10,19 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from d3bs.core.config import _ENV_PATTERN
 from d3bs.core.pipeline import StageResult
 from d3bs.core.workflow.actions import ActionContext, ActionError, ActionRegistry
 from d3bs.core.workflow.engine import (
+    _BIND_REF_RE,
     Clock,
     RunBusyError,
+    SecretResolutionError,
+    SecretResolver,
     WorkflowEngine,
     WorkflowEngineError,
 )
-from d3bs.core.workflow.schema import load_workflow_doc
+from d3bs.core.workflow.schema import SECRET_REF, load_workflow_doc
 from d3bs.core.workflow.store import WorkflowStore
 
 # ---------------------------------------------------------------------------
@@ -78,6 +82,7 @@ def _engine(
     runner: ScriptedRunner | None = None,
     clock: FakeClock | None = None,
     agent_resolver: Any = None,
+    secret_resolver: SecretResolver | None = None,
 ) -> tuple[WorkflowEngine, WorkflowStore, ActionRegistry, ScriptedRunner, FakeClock]:
     store = store or WorkflowStore(":memory:")
     registry = registry or ActionRegistry()
@@ -90,6 +95,7 @@ def _engine(
         agent_resolver=agent_resolver or (lambda name, params: {"agent": name}),
         sandbox_factory=lambda: MagicMock(),
         clock=clock,
+        secret_resolver=secret_resolver,
     )
     return engine, store, registry, runner, clock
 
@@ -1060,3 +1066,177 @@ async def test_concurrent_resume_same_process_rejected() -> None:
     gate.set()
     handle = await drive_task
     assert handle.status == "done"
+
+
+# ---------------------------------------------------------------------------
+#  H5: ${secret:KEY}/${VAR} resolved at action-BIND time, never before
+# ---------------------------------------------------------------------------
+
+FAKE_SECRET = "fake-x-secret-0123456789"
+
+
+def _secret_doc(with_: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "workflow": "secret_bind",
+        "nodes": [{"id": "a", "type": "action", "action": "x.a", "with": with_}],
+        "edges": [{"from": "a", "to": "done"}],
+        "limits": _limits(),
+    }
+
+
+async def test_bind_time_resolver_receives_the_resolved_value() -> None:
+    """The action gets the RESOLVED secret; the fake resolver stands in
+    for a real credential-store lookup (never a real-looking token in
+    this file — see the pattern-shaped-fake-token repo rule)."""
+
+    async def resolver(kind: str, key: str) -> str:
+        assert kind == "secret" and key == "GITLAB_TOKEN"
+        return FAKE_SECRET
+
+    engine, store, registry, _, _ = _engine(secret_resolver=resolver)
+    calls = _register_recorder(registry, "x.a")
+    doc = load_workflow_doc(_secret_doc({"token": "${secret:GITLAB_TOKEN}"}))
+    run_id, handle = await _run(engine, doc.model_dump(by_alias=True))
+    assert handle.status == "done"
+    assert calls == [{"token": FAKE_SECRET}]
+
+
+async def test_bind_time_resolution_never_reaches_doc_json_journal_or_outputs() -> None:
+    """Resolved values must never enter doc_json, node outputs, or the
+    journal (H5) — only the reference does. Verified end to end against
+    the store, not just the in-memory args the action saw."""
+
+    async def resolver(kind: str, key: str) -> str:
+        return FAKE_SECRET
+
+    engine, store, registry, _, _ = _engine(secret_resolver=resolver)
+    _register_recorder(registry, "x.a", result={"echoed": "ok"})
+    doc = load_workflow_doc(_secret_doc({"token": "${secret:GITLAB_TOKEN}"}))
+    run_id, handle = await _run(engine, doc.model_dump(by_alias=True))
+    assert handle.status == "done"
+
+    row = await store.get_run(run_id)
+    assert FAKE_SECRET not in row.doc_json
+    assert "${secret:GITLAB_TOKEN}" in row.doc_json
+
+    execs = await store.list_executions(run_id)
+    assert execs, "expected at least one execution row"
+    for e in execs:
+        assert FAKE_SECRET not in str(e.outputs)
+        assert FAKE_SECRET not in str(e.error or "")
+
+
+async def test_bind_time_resolution_embedded_and_multiple_refs_in_one_leaf() -> None:
+    """Matches what the old whole-document textual substitution allowed:
+    a ref sitting next to literal text, and more than one ref in a
+    single leaf."""
+
+    async def resolver(kind: str, key: str) -> str:
+        if kind == "secret":
+            return {"TOKEN": FAKE_SECRET}[key]
+        return {"D3BS_WF_HOST": "example.com"}[key]
+
+    engine, store, registry, _, _ = _engine(secret_resolver=resolver)
+    calls = _register_recorder(registry, "x.a")
+    doc = load_workflow_doc(
+        _secret_doc(
+            {
+                "header": "Bearer ${secret:TOKEN}",
+                "url": "https://${D3BS_WF_HOST}/api/${secret:TOKEN}",
+            }
+        )
+    )
+    run_id, handle = await _run(engine, doc.model_dump(by_alias=True))
+    assert handle.status == "done"
+    assert calls == [
+        {
+            "header": f"Bearer {FAKE_SECRET}",
+            "url": f"https://example.com/api/{FAKE_SECRET}",
+        }
+    ]
+
+
+async def test_bind_time_resolution_round_trips_colon_space_and_newline() -> None:
+    """A resolved secret containing ': ' / '#' / a newline must reach the
+    action byte-for-byte — the old design's YAML-injection risk (H5) is
+    structurally gone once the document is never re-serialized with the
+    value spliced in; this proves the VALUE itself is not mangled either."""
+    tricky = "line1: value\n#comment\nline2"
+
+    async def resolver(kind: str, key: str) -> str:
+        return tricky
+
+    engine, store, registry, _, _ = _engine(secret_resolver=resolver)
+    calls = _register_recorder(registry, "x.a")
+    doc = load_workflow_doc(_secret_doc({"token": "${secret:X}"}))
+    run_id, handle = await _run(engine, doc.model_dump(by_alias=True))
+    assert handle.status == "done"
+    assert calls == [{"token": tricky}]
+    # doc structure (keys) is unaffected — only the leaf VALUE ever
+    # changes at action-bind time, in memory, never in the document.
+    row = await store.get_run(run_id)
+    assert "${secret:X}" in row.doc_json
+
+
+async def test_bind_time_missing_secret_fails_the_node_not_the_process() -> None:
+    async def resolver(kind: str, key: str) -> str:
+        raise SecretResolutionError(f"tenant credential {key!r} is not set")
+
+    engine, store, registry, _, _ = _engine(secret_resolver=resolver)
+    _register_recorder(registry, "x.a")
+    doc = load_workflow_doc(_secret_doc({"t": "${secret:X}"}))
+    run_id, handle = await _run(engine, doc.model_dump(by_alias=True))
+    execs = await store.list_executions(run_id)
+    assert execs[0].status == "failed"
+    assert "secret resolution failed" in (execs[0].error or "")
+    assert "not set" in (execs[0].error or "")
+
+
+async def test_no_secret_resolver_configured_fails_node_with_clear_message() -> None:
+    engine, store, registry, _, _ = _engine()  # no secret_resolver
+    _register_recorder(registry, "x.a")
+    doc = load_workflow_doc(_secret_doc({"token": "${secret:X}"}))
+    run_id, handle = await _run(engine, doc.model_dump(by_alias=True))
+    execs = await store.list_executions(run_id)
+    assert execs[0].status == "failed"
+    assert "no secret resolver configured" in (execs[0].error or "")
+
+
+async def test_plain_with_args_unaffected_by_secret_resolution() -> None:
+    """No `${...}` present -> resolver is never called; ordinary
+    $trigger/$nodes/$run refs keep working exactly as before."""
+
+    async def resolver(kind: str, key: str) -> str:  # pragma: no cover
+        raise AssertionError("resolver should not be called")
+
+    engine, store, registry, _, _ = _engine(secret_resolver=resolver)
+    calls = _register_recorder(registry, "x.a")
+    doc = load_workflow_doc(_secret_doc({"branch": "d3bs/$trigger.ticket_id", "plain": "hello"}))
+    run_id, handle = await _run(engine, doc.model_dump(by_alias=True), trigger={"ticket_id": "T-1"})
+    assert handle.status == "done"
+    assert calls == [{"branch": "d3bs/T-1", "plain": "hello"}]
+
+
+def test_bind_ref_regex_mirrors_secret_ref_and_env_pattern() -> None:
+    """Kept in sync (per _BIND_REF_RE's docstring) with the two source
+    patterns it mirrors: any string either matches, this one matches
+    too, with the SAME captured key/name/default."""
+    samples = [
+        "${secret:FOO}",
+        "${secret:foo.bar-baz}",
+        "${VAR}",
+        "${VAR:-default}",
+        "${VAR:-}",
+        "prefix-${secret:X}-suffix and ${Y:-z}",
+    ]
+    for s in samples:
+        secret_m = SECRET_REF.search(s)
+        env_m = _ENV_PATTERN.search(s)
+        bind_m = _BIND_REF_RE.search(s)
+        assert secret_m or env_m, f"fixture {s!r} matches neither source pattern"
+        assert bind_m, f"_BIND_REF_RE failed to match {s!r}"
+        if secret_m:
+            assert bind_m.group("skey") == secret_m.group(1)
+        elif env_m:
+            assert bind_m.group("ename") == env_m.group("name")
+            assert bind_m.group("edefault") == env_m.group("default")

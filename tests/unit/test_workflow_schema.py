@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from d3bs.core.workflow.schema import (
+    SECRET_REF,
     NodeSpec,
     WorkflowValidationError,
     load_workflow_doc,
@@ -551,3 +552,132 @@ def test_trigger_map_payload_refs_are_not_flagged() -> None:
         )
     )
     assert doc.trigger.map["mr_id"] == "$payload.pull_request.number"
+
+
+# ---------------------------------------------------------------------------
+#  H5: ${secret:KEY} / ${VAR} reference placement — with: only
+# ---------------------------------------------------------------------------
+
+
+def test_secret_ref_under_with_is_allowed_and_never_substituted() -> None:
+    doc = load_workflow_doc(
+        _doc(
+            nodes=[
+                {
+                    "id": "a",
+                    "type": "action",
+                    "action": "x.y",
+                    "with": {"token": "${secret:GITLAB_TOKEN}", "url": "${D3BS_WF_URL}"},
+                },
+                {"id": "b", "type": "action", "action": "x.z"},
+            ]
+        )
+    )
+    assert doc.nodes[0].with_ == {
+        "token": "${secret:GITLAB_TOKEN}",
+        "url": "${D3BS_WF_URL}",
+    }
+    # never resolved — the literal reference round-trips through dump too.
+    dumped = doc.model_dump_json(by_alias=True)
+    assert "${secret:GITLAB_TOKEN}" in dumped
+    assert "${D3BS_WF_URL}" in dumped
+
+
+def test_secret_ref_under_agent_inputs_rejected_and_anchored() -> None:
+    try:
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {
+                        "id": "a",
+                        "type": "agent",
+                        "agent": "some_agent",
+                        "inputs": {"tok": "${secret:GITLAB_TOKEN}"},
+                    },
+                    {"id": "b", "type": "action", "action": "x.z"},
+                ]
+            )
+        )
+    except WorkflowValidationError as e:
+        assert "only allowed in action arguments" in str(e)
+        anchored = [s for s in e.structured if s.get("node_id") == "a"]
+        assert anchored, f"expected an entry anchored on node 'a': {e.structured}"
+        assert anchored[0]["field"] == "inputs"
+    else:  # pragma: no cover - the load must fail
+        raise AssertionError("expected WorkflowValidationError")
+
+
+def test_env_ref_under_agent_inputs_rejected_too() -> None:
+    with pytest.raises(WorkflowValidationError, match="only allowed in action arguments"):
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {
+                        "id": "a",
+                        "type": "agent",
+                        "agent": "some_agent",
+                        "inputs": {"tok": "${D3BS_WF_URL}"},
+                    },
+                    {"id": "b", "type": "action", "action": "x.z"},
+                ]
+            )
+        )
+
+
+def test_secret_ref_in_description_rejected() -> None:
+    try:
+        load_workflow_doc(_doc(description="uses ${secret:X} for auth"))
+    except WorkflowValidationError as e:
+        anchored = [s for s in e.structured if s.get("field") == "description"]
+        assert anchored, f"expected a description-anchored entry: {e.structured}"
+    else:  # pragma: no cover - the load must fail
+        raise AssertionError("expected WorkflowValidationError")
+
+
+def test_secret_ref_in_edge_if_rejected_and_anchors_on_edge_index() -> None:
+    try:
+        load_workflow_doc(
+            _doc(
+                edges=[
+                    {"from": "a", "to": "b", "if": "'${secret:X}' == $trigger.x"},
+                    {"from": "b", "to": "done"},
+                ]
+            )
+        )
+    except WorkflowValidationError as e:
+        anchored = [s for s in e.structured if s.get("edge_index") == 0]
+        assert anchored, f"expected an entry anchored on edge[0]: {e.structured}"
+    else:  # pragma: no cover - the load must fail
+        raise AssertionError("expected WorkflowValidationError")
+
+
+def test_secret_ref_in_trigger_map_rejected() -> None:
+    with pytest.raises(WorkflowValidationError, match="only allowed in action arguments"):
+        load_workflow_doc(
+            _doc(
+                trigger={
+                    "type": "webhook",
+                    "provider": "github",
+                    "map": {"token": "${secret:X}"},
+                }
+            )
+        )
+
+
+def test_secret_ref_in_trigger_inputs_default_rejected() -> None:
+    with pytest.raises(WorkflowValidationError, match="only allowed in action arguments"):
+        load_workflow_doc(_doc(trigger={"inputs": {"token": "${secret:X}"}}))
+
+
+def test_secret_ref_placement_checked_before_condition_compile() -> None:
+    # A ref inside `if:` would otherwise blow up inside compile_condition
+    # with a confusing syntax error — the placement check must win.
+    with pytest.raises(WorkflowValidationError, match="only allowed in action arguments"):
+        load_workflow_doc(
+            _doc(edges=[{"from": "a", "to": "b", "if": "${secret:X}"}, {"from": "b", "to": "done"}])
+        )
+
+
+def test_secret_ref_regex_does_not_match_env_syntax() -> None:
+    assert SECRET_REF.match("${secret:FOO_BAR.baz-1}")
+    assert not SECRET_REF.match("${FOO_BAR}")

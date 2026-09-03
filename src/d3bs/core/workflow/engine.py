@@ -37,8 +37,9 @@ import contextlib
 import inspect
 import json
 import logging
+import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -65,6 +66,30 @@ class WorkflowEngineError(RuntimeError):
     """Engine-level failure (bad run id, terminal run, invalid stored doc)."""
 
 
+class SecretResolutionError(Exception):
+    """A ``${secret:KEY}``/``${VAR}`` reference inside a node's ``with:``
+    could not be resolved at action-bind time (H5) — unknown kind for
+    this runtime, no resolver configured, or the key/var is unset. The
+    node ends ``failed`` with this as its error; never journaled,
+    logged, or otherwise persisted with the reference's raw text beyond
+    that error string (which never contains a resolved VALUE — only
+    the reference itself)."""
+
+
+#: Bind-time reference token: matches whichever of ``SECRET_REF`` /
+#: ``config._ENV_PATTERN`` the leaf uses, in one pass so a leaf mixing
+#: literal text with (embedded) refs resolves like ``$trigger``
+#: embedding does (``refs._EMBED_RE``). Named groups so the resolver
+#: below can tell which kind matched without re-testing each pattern;
+#: kept in sync with ``SECRET_REF``/``_ENV_PATTERN`` by a test
+#: (``test_workflow_engine.py``) asserting every string either regex
+#: matches is also matched here.
+_BIND_REF_RE = re.compile(
+    r"\$\{secret:(?P<skey>[A-Za-z0-9_.\-]+)\}"
+    r"|\$\{(?P<ename>[A-Za-z_][A-Za-z0-9_]*)(?::-(?P<edefault>[^}]*))?\}"
+)
+
+
 class RunBusyError(WorkflowEngineError):
     """A second concurrent ``execute``/``resume`` of the same run was
     rejected by this engine instance (H10): an in-memory per-engine set
@@ -86,6 +111,76 @@ class Clock:
 # injected StageRunner. Typed as Any to keep this module free of any
 # import path that leads to the SDK.
 AgentResolver = Callable[[str, dict[str, Any]], Any]
+
+#: (kind, key) -> value. kind is "secret" (``${secret:KEY}``) or "env"
+#: (``${VAR}``); the runtime wiring (``workflow_runtime.py`` for
+#: web/CLI, ``tenant_runtime.py`` for hosted) decides which kind(s) it
+#: answers and how (credential-store lookup vs. ``os.environ``),
+#: raising ``SecretResolutionError`` for an unknown kind or a
+#: key/var it cannot resolve. ``None`` (the default) means this
+#: runtime has no resolver configured at all — any reference then
+#: fails the node with a clear error instead of a confusing one from
+#: deeper in the action.
+SecretResolver = Callable[[str, str], Awaitable[str]]
+
+
+async def _resolve_bind_refs(value: Any, resolver: SecretResolver | None) -> Any:
+    """Recursively resolve ``${secret:KEY}``/``${VAR}`` leaves of a
+    node's ``with:`` structure against ``resolver`` — BEFORE
+    ``refs.resolve_structure`` runs (H5).
+
+    Deliberately ordered before ``resolve_structure``, not after, for
+    two reasons: (1) ``refs._resolve_ref`` treats ANY string starting
+    with ``$`` as an attempted ``$trigger``/``$nodes``/``$run`` path
+    and raises on a near-miss — ``${...}`` would be rejected as a typo
+    before this module ever got a chance to resolve it; (2) resolving
+    only the document's OWN authored text (never the output of
+    ``resolve_structure``) means a value that flows in from
+    ``$trigger`` — i.e. attacker-controlled webhook payload data —
+    can never be mistaken for a secret/env reference and trigger a
+    resolve; only literal ``${...}`` text the workflow's author wrote
+    can. Supports the same "whole-leaf or embedded" shape ``$trigger``
+    embedding does, matching what the old whole-document substitution
+    effectively allowed (a ref could sit next to literal text, e.g.
+    ``"Bearer ${secret:TOKEN}"``).
+    """
+    if isinstance(value, str):
+        return await _resolve_bind_refs_leaf(value, resolver)
+    if isinstance(value, dict):
+        return {k: await _resolve_bind_refs(v, resolver) for k, v in value.items()}
+    if isinstance(value, list):
+        return [await _resolve_bind_refs(v, resolver) for v in value]
+    return value
+
+
+async def _resolve_bind_refs_leaf(text: str, resolver: SecretResolver | None) -> str:
+    matches = list(_BIND_REF_RE.finditer(text))
+    if not matches:
+        return text
+    if resolver is None:
+        raise SecretResolutionError(
+            "workflow references a secret/environment value but this "
+            "runtime has no secret resolver configured"
+        )
+    parts: list[str] = []
+    last = 0
+    for m in matches:
+        parts.append(text[last : m.start()])
+        if m.group("skey") is not None:
+            value = await resolver("secret", m.group("skey"))
+        else:
+            name = m.group("ename")
+            default = m.group("edefault")
+            try:
+                value = await resolver("env", name)
+            except SecretResolutionError:
+                if default is None:
+                    raise
+                value = default
+        parts.append(value)
+        last = m.end()
+    parts.append(text[last:])
+    return "".join(parts)
 
 
 @dataclass
@@ -194,6 +289,7 @@ class WorkflowEngine:
         config: DevflowConfig | None = None,
         clock: Clock | None = None,
         max_concurrency: int = 4,
+        secret_resolver: SecretResolver | None = None,
     ) -> None:
         self._store = store
         self._registry = registry
@@ -205,6 +301,13 @@ class WorkflowEngine:
         self._clock = clock or Clock()
         self._router = ProviderRouter(self._providers, self._config)
         self._semaphore = asyncio.Semaphore(max_concurrency)
+        # H5: injectable (kind, key) -> value resolver for ${secret:KEY}/
+        # ${VAR} references inside a node's `with:` — called per action
+        # leaf in `_execute_action`, never at doc load/parse time. None
+        # is a valid runtime (no such runtime feature configured); a
+        # document that references one anyway fails that node loudly
+        # (SecretResolutionError) rather than silently.
+        self._secret_resolver = secret_resolver
         # H10: run ids currently inside execute()/resume() on THIS engine
         # instance — guards against a second concurrent drive of the same
         # run in one process (e.g. a UI resume racing the wake scheduler).
@@ -643,8 +746,21 @@ class WorkflowEngine:
         self, rs: _RunState, node: NodeSpec, seq: int
     ) -> tuple[str, dict[str, Any], str | None, dict[str, Any] | None]:
         assert node.action is not None
+        # H5: resolve ${secret:KEY}/${VAR} against the injected resolver
+        # FIRST, on the node's own authored `with:` text — before
+        # `resolve_structure` runs $trigger/$nodes/$run refs. See
+        # `_resolve_bind_refs`'s docstring for why this order (not
+        # after, despite reading closer to a substitution pipeline):
+        # it keeps `resolve_structure` from treating `${...}` as a
+        # malformed `$`-ref, and it keeps a resolve from ever being
+        # triggered by attacker-controlled data that FLOWS THROUGH a
+        # $trigger/$nodes ref rather than being literal document text.
         try:
-            args = resolve_structure(node.with_, rs.ctx())
+            with_ = await _resolve_bind_refs(node.with_, self._secret_resolver)
+        except SecretResolutionError as e:
+            return "failed", {}, f"secret resolution failed: {e}", None
+        try:
+            args = resolve_structure(with_, rs.ctx())
         except WorkflowRefError as e:
             return "failed", {}, f"input resolution failed: {e}", None
         idem_key = f"{node.id}:{seq}"

@@ -3,10 +3,18 @@ trigger, and export.
 
 Stored documents live as YAML text in the store's ``workflows`` table
 (schema v2) and shadow builtins at trigger/read time; builtin names are
-read-only (fork under a new name). Env expansion policy: ``/validate``
-is lenient — unset ``${VAR}`` references become warnings — while
-trigger/export expand strictly against the server environment, matching
-the CLI's semantics.
+read-only (fork under a new name).
+
+Reference policy (H5 — see ``core.workflow.schema.SECRET_REF`` and
+``REF_PLACEMENT_MSG``): ``${secret:KEY}`` (serve) / ``${VAR}`` (web,
+``D3BS_WF_`` prefix only) are NEVER substituted into the document by
+this module — the engine resolves them per action leaf at BIND time.
+What this module still does, at PUT/validate/trigger, is validate that
+a reference is legal: placement (``with:`` only — schema-enforced),
+naming (allowed env prefix / no server env at all in serve mode), and,
+strictly at trigger, existence (the referenced key/var is actually
+there) — mirroring the CLI's old "fail loudly at load time" contract
+without ever keeping the resolved value.
 """
 
 from __future__ import annotations
@@ -14,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import io
 import os
-import re
 import tempfile
 import zipfile
 from pathlib import Path
@@ -24,9 +31,10 @@ import yaml as pyyaml
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from ..core.config import _ENV_PATTERN, ConfigError, _walk_and_expand
+from ..core.config import _ENV_PATTERN, WF_ENV_PREFIX, ConfigError, _is_allowed_wf_env_name
 from ..core.workflow.engine import WorkflowEngineError
 from ..core.workflow.schema import (
+    SECRET_REF,
     WorkflowDoc,
     WorkflowValidationError,
     load_workflow,
@@ -43,13 +51,6 @@ router = APIRouter(dependencies=[Depends(require_token)])
 
 #: Mirrors ``_read_yaml_bounded``'s cap for on-disk documents.
 MAX_YAML_BYTES = 1_000_000
-
-#: Hosted-mode credential references: ``${secret:KEY}``, resolved from
-#: the tenant's credential store at trigger time (audited). Plain
-#: ``${VAR}`` is rejected in serve mode — stored docs must never read
-#: the server process environment (that would let any tenant exfiltrate
-#: e.g. the master key).
-SECRET_REF = re.compile(r"\$\{secret:([A-Za-z0-9_.\-]+)\}")
 
 
 class PutWorkflowRequest(BaseModel):
@@ -87,12 +88,19 @@ def _parse_yaml_text(text: str) -> dict[str, Any]:
 def _validate_lenient(
     text: str, *, serve_mode: bool = False
 ) -> tuple[WorkflowDoc, list[str]]:
-    """Structure-validate with unset env refs seeded empty; report them.
+    """Structure-validate WITHOUT substituting ``${secret:KEY}``/``${VAR}``
+    (H5) — the document keeps every reference literal; the engine
+    resolves them per action leaf at bind time. Raises
+    WorkflowValidationError for structural problems, including a
+    reference outside ``with:`` (``schema._check_reference_placement``).
 
-    Raises WorkflowValidationError for structural problems. In serve
-    mode plain ``${VAR}`` is a hard error (server-env exfiltration);
-    ``${secret:KEY}`` refs are structurally fine and resolved at
-    trigger time.
+    In serve mode plain ``${VAR}`` is a hard error (server-env
+    exfiltration) checked up front for a clearer message than the
+    generic placement one; ``${secret:KEY}`` existence is NOT probed
+    here (only at trigger — see ``_load_strict_serve`` — so a document
+    can be saved before its credential is provisioned). In web mode
+    ``${VAR}`` is restricted to the ``D3BS_WF_`` prefix and an unset
+    allowed var is a WARNING, not an error (same reasoning).
     """
     if serve_mode:
         env_names = sorted({m.group("name") for m in _ENV_PATTERN.finditer(text)})
@@ -102,14 +110,22 @@ def _validate_lenient(
                 f"mode: {', '.join('${' + n + '}' for n in env_names)} — "
                 "use ${secret:KEY} (tenant credential store) instead"
             )
-        seeded = SECRET_REF.sub("secret-placeholder", text)
-        raw = _parse_yaml_text(seeded)
+        raw = _parse_yaml_text(text)
         return load_workflow_doc(raw), []
+
     raw = _parse_yaml_text(text)
-    names = {m.group("name") for m in _ENV_PATTERN.finditer(text) if m.group("default") is None}
-    missing = sorted(name for name in names if name not in os.environ)
-    env = {**os.environ, **dict.fromkeys(missing, "")}
-    doc = load_workflow_doc(_walk_and_expand(raw, env))
+    doc = load_workflow_doc(raw)
+    names = sorted({m.group("name") for m in _ENV_PATTERN.finditer(text)})
+    disallowed = [n for n in names if not _is_allowed_wf_env_name(n)]
+    if disallowed:
+        raise WorkflowValidationError(
+            f"environment references are limited to the {WF_ENV_PREFIX!r} "
+            "prefix in web mode: " + ", ".join("${" + n + "}" for n in disallowed)
+        )
+    required = {
+        m.group("name") for m in _ENV_PATTERN.finditer(text) if m.group("default") is None
+    }
+    missing = sorted(name for name in required if name not in os.environ)
     warnings = [
         f"${{{name}}} is unset in the server environment; triggering will fail until it is set"
         for name in missing
@@ -118,43 +134,71 @@ def _validate_lenient(
 
 
 def _load_strict(text: str) -> WorkflowDoc:
+    """Web-mode strict load (trigger/export): same reference policy as
+    ``_validate_lenient``, but an unset allowed ``${VAR}`` fails loudly
+    here instead of warning — matching the CLI's "fail at load time"
+    contract. The looked-up value is discarded; only its presence is
+    checked. The document itself is never substituted (H5)."""
     raw = _parse_yaml_text(text)
-    expanded = _walk_and_expand(raw, dict(os.environ))
-    return load_workflow_doc(expanded)
+    doc = load_workflow_doc(raw)
+    names = sorted({m.group("name") for m in _ENV_PATTERN.finditer(text)})
+    disallowed = [n for n in names if not _is_allowed_wf_env_name(n)]
+    if disallowed:
+        raise ConfigError(
+            f"environment references are limited to the {WF_ENV_PREFIX!r} "
+            "prefix in web mode: " + ", ".join("${" + n + "}" for n in disallowed)
+        )
+    required = {
+        m.group("name") for m in _ENV_PATTERN.finditer(text) if m.group("default") is None
+    }
+    missing = sorted(name for name in required if name not in os.environ)
+    if missing:
+        raise ConfigError(
+            "Environment variable(s) required but unset: "
+            + ", ".join(f"${{{name}}}" for name in missing)
+        )
+    return doc
 
 
 async def _load_strict_serve(request: Request, text: str) -> WorkflowDoc:
-    """Hosted strict load: substitute ``${secret:KEY}`` from the
-    tenant's credential store (every resolve audited), reject ``${VAR}``."""
+    """Hosted strict load (trigger/export): validate that every
+    ``${secret:KEY}`` names a key the tenant actually has — an audited
+    existence probe against the credential store — and reject ``${VAR}``
+    outright. The resolved value is discarded here; the engine resolves
+    it again, per action leaf, at BIND time (H5) — never embedded in
+    the document or the run row."""
+    if _ENV_PATTERN.search(text):
+        raise HTTPException(
+            status_code=422,
+            detail="server environment references (${VAR}) are not available "
+            "in hosted mode",
+        )
+    raw = _parse_yaml_text(text)
+    try:
+        doc = load_workflow_doc(raw)
+    except WorkflowValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"errors": [str(exc)], "errors_structured": exc.structured},
+        ) from exc
+
     principal = request.state.principal
     cred_store = request.app.state.cred_store
-    missing: list[str] = []
-
     keys = sorted({m.group(1) for m in SECRET_REF.finditer(text)})
-    values: dict[str, str] = {}
+    missing: list[str] = []
     for key in keys:
         value = await cred_store.resolve(
             principal.tenant_id, key, accessor="serve:trigger"
         )
         if value is None:
             missing.append(key)
-        else:
-            values[key] = value
     if missing:
         raise HTTPException(
             status_code=422,
             detail="unset tenant credentials referenced by the document: "
             + ", ".join("${secret:" + k + "}" for k in missing),
         )
-    substituted = SECRET_REF.sub(lambda m: values[m.group(1)], text)
-    if _ENV_PATTERN.search(substituted):
-        raise HTTPException(
-            status_code=422,
-            detail="server environment references (${VAR}) are not available "
-            "in hosted mode",
-        )
-    raw = _parse_yaml_text(substituted)
-    return load_workflow_doc(raw)
+    return doc
 
 
 def _doc_json(doc: WorkflowDoc) -> dict[str, Any]:
@@ -168,9 +212,11 @@ def _serve_mode(request: Request) -> bool:
 async def _resolve_doc(request: Request, name: str) -> WorkflowDoc:
     """Trigger/export resolution: stored (strict) → builtin → 404.
 
-    Strictness differs by mode: web expands ``${VAR}`` from the server
-    env (self-hosted semantics); serve resolves ``${secret:KEY}`` from
-    the tenant credential store and refuses ``${VAR}``.
+    Strictness differs by mode: web checks every ``${VAR}`` is present
+    in the server env (self-hosted semantics); serve checks every
+    ``${secret:KEY}`` names a key the tenant has and refuses ``${VAR}``
+    outright. Neither substitutes — the returned document keeps every
+    reference literal; the engine resolves them at bind time (H5).
     """
     stored = await _store(request).get_workflow(name)
     if stored is not None:

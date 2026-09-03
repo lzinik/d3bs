@@ -7,7 +7,13 @@ from textwrap import dedent
 
 import pytest
 
-from d3bs.core.config import ConfigError, _expand_env, load_config
+from d3bs.core.config import (
+    WF_ENV_PREFIX,
+    ConfigError,
+    _expand_env,
+    _is_allowed_wf_env_name,
+    load_config,
+)
 
 # ------------- _expand_env unit tests --------------------------------------
 
@@ -37,6 +43,21 @@ def test_expand_multiple_in_one_string() -> None:
 
 def test_expand_no_env_refs_passes_through() -> None:
     assert _expand_env("plain text", {}) == "plain text"
+
+
+# ------------- H5: web-mode workflow-document env allowlist ----------------
+
+
+def test_wf_env_prefix_is_d3bs_wf() -> None:
+    assert WF_ENV_PREFIX == "D3BS_WF_"
+
+
+def test_is_allowed_wf_env_name() -> None:
+    assert _is_allowed_wf_env_name("D3BS_WF_TOKEN")
+    assert _is_allowed_wf_env_name("D3BS_WF_")
+    assert not _is_allowed_wf_env_name("D3BS_MASTER_KEY")
+    assert not _is_allowed_wf_env_name("AWS_SECRET_ACCESS_KEY")
+    assert not _is_allowed_wf_env_name("D3BS_WF")  # no trailing underscore
 
 
 # ------------- load_config integration tests -------------------------------

@@ -100,6 +100,23 @@ def _walk_and_expand(node: Any, env: dict[str, str]) -> Any:
     return node
 
 
+#: H5: workflow documents (web-mode API, stored/triggered over HTTP —
+#: NOT this module's own `config.yaml`/agent/pipeline loading, which
+#: stays a fully-trusted local file) may reference the server process
+#: environment via ``${VAR}`` only under this prefix. Unprefixed names
+#: are refused at PUT/validate/trigger — otherwise any stored document
+#: could read (and, via the "unset variable" report, even enumerate)
+#: arbitrary process env, an oracle over secrets it never held rights
+#: to (see docs/web.md).
+WF_ENV_PREFIX = "D3BS_WF_"
+
+
+def _is_allowed_wf_env_name(name: str) -> bool:
+    """Whether ``name`` (an ``${VAR}`` reference found in a stored
+    workflow document) is inside the web-mode allowlist."""
+    return name.startswith(WF_ENV_PREFIX)
+
+
 # ----------------------------------------------------------------------------
 #  Schema
 # ----------------------------------------------------------------------------

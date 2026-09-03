@@ -170,3 +170,21 @@ async def test_env_policy_hosted(serve_app: Any, two_tenants: dict[str, str]) ->
             " AND event = 'resolve' ORDER BY audit_id"
         )
         assert [r["found"] for r in audit] == [False, True]
+
+        # H5: the credential store was only PROBED for existence — the
+        # stored run row (nobody has driven it; there is no worker in
+        # this test) keeps the LITERAL reference, never the resolved
+        # value. GET /api/runs/{id} echoes the same template.
+        run_id = resp.json()["run_id"]
+        row = await pool.fetchrow(
+            "SELECT doc_json FROM workflow_runs WHERE run_id = $1", run_id
+        )
+        assert row is not None
+        assert "acme/private-repo" not in row["doc_json"]
+        assert "${secret:repo.path}" in row["doc_json"]
+
+        detail = (
+            await client.get(f"/api/runs/{run_id}", headers=_auth(acme))
+        ).json()
+        assert "acme/private-repo" not in str(detail)
+        assert detail["doc"]["nodes"][0]["with"]["repo_path"] == "${secret:repo.path}"

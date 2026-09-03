@@ -264,10 +264,22 @@ The invariants, in one place (the legacy doc details their origin):
    deterministic clients only; the secret scrubber redacts known secrets
    from logs, run events, and SSE streams. Workspace containers never see
    the host PAT (workspace git operations run outside the sandbox).
-3. **Prompt templates are not an exfiltration channel.** Stored documents
-   support `${VAR}` / `${secret:KEY}` expansion at *trigger* time for
-   action arguments — resolved values are never templated into agent
-   prompts.
+3. **Prompt templates are not an exfiltration channel.** A stored document
+   may reference `${secret:KEY}` (hosted: the tenant credential store) or
+   `${VAR}` (self-hosted web mode: the server environment, `D3BS_WF_*`
+   prefix only) **only inside a node's `with:` (action arguments)** —
+   rejected everywhere else at load time (agent `inputs:`, `description`,
+   an edge `if:`, the trigger map), because those are exactly the places
+   a resolved value could reach an agent prompt, a condition evaluation,
+   or a trigger input. The reference is never substituted into the
+   document: PUT/validate/trigger only check it is well-formed and
+   (trigger only) that the key/var actually exists — the value itself is
+   discarded. The engine resolves the reference again, per action leaf,
+   at **bind time** (`WorkflowEngine._execute_action`, immediately before
+   the action runs) via an injected resolver, audited with the run id in
+   hosted mode. The resolved value lives only in that action's in-memory
+   arguments — it is never written to `doc_json`, node outputs, the
+   journal, or an event, so `GET /api/runs/{id}` can never return it.
 4. **Tenant isolation (hosted).** API keys are stored hashed
    (`d3bs_<key_id>_<secret>`); per-tenant credentials are Fernet-encrypted
    with every access audited (`credential_access_audit`, including the run

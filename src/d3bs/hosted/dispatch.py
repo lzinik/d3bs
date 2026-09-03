@@ -1,11 +1,13 @@
 """Queue-event dispatch: the fuse between webhook ingress and the engine.
 
-``dispatch_event`` takes one claimed ``webhook.trigger`` event, builds
-the tenant's per-run runtime (audited credential resolves carry the
-run id), maps the delivery payload into run inputs, creates the run
-ALREADY leased to this worker, and — in the SAME call — records the
-run id on the queue event and acks it. Only THEN does it drive the run
-(``engine.resume`` on the parked-at-start row it just created).
+``dispatch_event`` takes one claimed ``webhook.trigger`` event, maps
+the delivery payload into run inputs, creates the run ALREADY leased
+to this worker, and — in the SAME call — records the run id on the
+queue event and acks it. Only THEN does it build the tenant's per-run
+runtime (now with a real run id to thread through: every audited
+credential resolve, including the engine's H5 bind-time secret
+resolver, carries it) and drive the run (``engine.resume`` on the
+parked-at-start row it just created).
 
 This ordering is the fix for C3: a queue claim is held only for the
 brief "create + lease + ack" prelude, never for the drive, so a run
@@ -163,9 +165,13 @@ async def dispatch_event(
             f"{workflow_name!r} (binding stale?)"
         )
 
-    # Documents are validated at save time; ${secret:} refs are not
-    # supported on the webhook path in v0 (they would re-open the
-    # snapshot-embedding question per delivery) — load the YAML as-is.
+    # Documents are validated at save time; loaded as-is (no
+    # substitution, ever — see core.workflow.schema.load_workflow_yaml_text
+    # and H5): a stored ${secret:KEY} reference is resolved fresh, per
+    # action leaf, at BIND time below (`runtime.engine.resume`), audited
+    # against the run id created just below — never embedded in this
+    # snapshot, so unlike the pre-H5 design there is no per-delivery
+    # staleness question to re-open.
     from ..core.workflow.schema import WorkflowValidationError, load_workflow_yaml_text
 
     try:
@@ -178,33 +184,37 @@ async def dispatch_event(
     except TriggerMapError as exc:
         raise DispatchError(str(exc)) from exc
 
+    # Create (leased, parked) BEFORE building the tenant runtime so the
+    # run id exists in time to be threaded into it — the engine's H5
+    # secret-resolver audits every resolve with this run's id.
+    run_id = await create_leased_run(
+        scoped,
+        doc,
+        inputs,
+        start_parked=True,
+        lease_owner=owner,
+        lease_expires_at=datetime.now(UTC) + lease,
+    )
+    # Record run_id + ack NOW — before any driving. A slow node
+    # (longer than the queue lease) can no longer cause this event
+    # to be re-claimed and re-dispatched as a duplicate run (C3):
+    # from here on the run is the durable unit, not the event.
+    assert event.event_seq is not None
+    await queue.ack(event.event_seq, run_id=run_id)
+    log_event(
+        _log, logging.INFO, "dispatch.run_started",
+        run_id=run_id, tenant_id=event.tenant_id,
+        workflow=workflow_name, event_id=event.event_id,
+    )
+
     runtime = await build_tenant_runtime(
         event.tenant_id,
         base_store=base_store,
         cred_store=cred_store,
         accessor=f"worker:{owner}",
+        run_id=run_id,
     )
     try:
-        run_id = await create_leased_run(
-            runtime.store,
-            doc,
-            inputs,
-            start_parked=True,
-            lease_owner=owner,
-            lease_expires_at=datetime.now(UTC) + lease,
-        )
-        # Record run_id + ack NOW — before any driving. A slow node
-        # (longer than the queue lease) can no longer cause this event
-        # to be re-claimed and re-dispatched as a duplicate run (C3):
-        # from here on the run is the durable unit, not the event.
-        assert event.event_seq is not None
-        await queue.ack(event.event_seq, run_id=run_id)
-        log_event(
-            _log, logging.INFO, "dispatch.run_started",
-            run_id=run_id, tenant_id=event.tenant_id,
-            workflow=workflow_name, event_id=event.event_id,
-        )
-
         if getattr(runtime, "llm_managed", False):
             # Admission control: a managed run over quota parks until
             # the billing period resets (visible, durable, auto-wakes
