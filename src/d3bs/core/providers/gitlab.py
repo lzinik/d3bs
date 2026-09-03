@@ -742,6 +742,71 @@ class GitLabClient(RepoProvider):
         )
         resp.raise_for_status()
 
+    async def member_role(self, repo: RepoRef, user: int | str) -> str | None:
+        """Resolve `user`'s (numeric id or username) effective project
+        membership (H6: comment authorship must not be treated as
+        authorisation without this check).
+
+        `user` an `int` (or a digit-only `str`) is looked up directly via
+        `/projects/:id/members/all/:user_id` (includes inherited group
+        membership). A non-digit `str` is treated as a username and
+        resolved via the same `members/all` listing's `query=` search —
+        the id-keyed endpoint has no username variant, and the discussion
+        payload this is driven from (`ReviewComment.author`,
+        `list_review_comments`) only carries the username today.
+
+        Returns:
+          - ``"member"``     — access_level >= 30 (Developer or above:
+            GitLab's scale is 10 Guest, 20 Reporter, 30 Developer,
+            40 Maintainer, 50 Owner).
+          - ``"non_member"`` — the user was found but below that level,
+            or is definitively not a project member.
+          - ``None``         — the lookup itself failed (network error,
+            non-2xx, unexpected shape). Callers MUST treat `None` the
+            same as `"non_member"` — fail closed, never fail open into
+            treating an unresolved author as trusted.
+        """
+        self._check_host(repo)
+        try:
+            client = self._get_client()
+            if isinstance(user, int) or (isinstance(user, str) and user.isdigit()):
+                path = (
+                    f"/api/v4/projects/{_project_path(repo)}/members/all/"
+                    f"{quote(str(int(user)), safe='')}"
+                )
+                resp = await request_with_retry(
+                    lambda: client.get(path),
+                    label=f"gitlab member_role {repo.full_path}",
+                )
+                if resp.status_code == 404:
+                    return "non_member"
+                resp.raise_for_status()
+                access_level = int(resp.json().get("access_level") or 0)
+            else:
+                username = str(user)
+                path = f"/api/v4/projects/{_project_path(repo)}/members/all"
+                resp = await request_with_retry(
+                    lambda: client.get(
+                        path, params={"query": username, "per_page": 100}
+                    ),
+                    label=f"gitlab member_role {repo.full_path}",
+                )
+                resp.raise_for_status()
+                match = next(
+                    (m for m in resp.json() if m.get("username") == username),
+                    None,
+                )
+                if match is None:
+                    return "non_member"
+                access_level = int(match.get("access_level") or 0)
+            return "member" if access_level >= 30 else "non_member"
+        except Exception as e:  # noqa: BLE001 — fail closed, never raise into a security gate
+            _log.warning(
+                "gitlab member_role lookup failed for %r on %s: %s",
+                user, repo.full_path, e,
+            )
+            return None
+
     # ------------------------------------------------------------------
     # MR followup endpoints (consumed by d3bs.core.followup tasks)
     # ------------------------------------------------------------------

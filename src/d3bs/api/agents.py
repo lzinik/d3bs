@@ -24,7 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from ..agents import BUILTIN_AGENTS
-from ..core.agent_loader import HookEvent, HookRef, derive_parameters
+from ..core.agent_loader import HookEvent, HookRef, derive_parameters, render_smoke_test
 from ..core.config import ConfigError
 from ..core.drivers.native_tools import NATIVE_TOOL_NAMES
 from ..core.handler_registry import HANDLER_REGISTRY
@@ -88,6 +88,17 @@ def _validate_put(name: str, body: PutAgentRequest) -> list[dict[str, Any]]:
         derive_parameters(body.prompt_template)
     except ConfigError as exc:
         errors.append(_err("prompt_template", str(exc)))
+    else:
+        # M1: catch a pathological template (unbounded loop, huge `**`/
+        # `*`) at authoring time — render once with permissive
+        # placeholders rather than waiting for the first real run to
+        # discover it pins a worker. Only attempted once parsing already
+        # succeeded (`derive_parameters` above), since a smoke-test
+        # failure message on top of a syntax error is just noise.
+        try:
+            render_smoke_test(body.prompt_template)
+        except ConfigError as exc:
+            errors.append(_err("prompt_template", f"render smoke-test failed: {exc}"))
     unknown = sorted(set(body.tools) - _known_tools())
     if unknown:
         errors.append(

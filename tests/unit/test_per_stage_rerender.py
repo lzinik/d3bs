@@ -67,8 +67,11 @@ def test_load_agent_populates_prompt_template() -> None:
     assert spec.prompt_template is not None
     assert "{{ ticket" in spec.prompt_template  # raw template
     assert "{{" not in spec.prompt  # rendered — no template markers remain
-    # The rendered version used our initial parameters.
-    assert "initial" in spec.prompt
+    assert "{{" not in spec.user_turn
+    # H6: the untrusted title is fenced into the user turn, not the
+    # (stable, cache-friendly) system prompt.
+    assert "initial" not in spec.prompt
+    assert "initial" in spec.user_turn
 
 
 def test_render_with_returns_fresh_spec_with_new_prompt() -> None:
@@ -93,11 +96,15 @@ def test_render_with_returns_fresh_spec_with_new_prompt() -> None:
             }
         }
     )
-    # Original spec untouched.
-    assert "initial" in spec.prompt
+    # Original spec untouched. H6: title is untrusted -> user_turn, not prompt.
+    assert "initial" in spec.user_turn
+    assert "NEW TITLE" not in spec.user_turn
     assert "NEW TITLE" not in spec.prompt
-    # New spec has re-rendered prompt.
-    assert "NEW TITLE" in new.prompt
+    # New spec has re-rendered user turn (the system prompt is unaffected —
+    # it never carried the title in the first place, which is also what
+    # keeps it cache-stable across re-renders).
+    assert "NEW TITLE" in new.user_turn
+    assert new.prompt == spec.prompt
     # Template preserved on the new spec too.
     assert new.prompt_template == spec.prompt_template
 
@@ -130,9 +137,11 @@ async def test_stage_runner_rerenders_with_live_inputs(monkeypatch) -> None:
     the stage's `inputs` dict, not whatever params the orchestrator passed
     to the initial `load_agent` call."""
     seen_prompts: list[str] = []
+    seen_user_turns: list[str] = []
 
-    async def fake_query(*, prompt, options) -> Any:  # noqa: ARG001
+    async def fake_query(*, prompt, options) -> Any:
         seen_prompts.append(options.system_prompt)
+        seen_user_turns.append(prompt)
         yield _result_msg()
 
     captured_ref: dict[str, ToolCallCapture] = {}
@@ -154,7 +163,9 @@ async def test_stage_runner_rerenders_with_live_inputs(monkeypatch) -> None:
         }
     }
     spec = load_agent("ticket_reader", parameters=stale_params)
-    assert "placeholder title" in spec.prompt  # initial render used stale data
+    # H6: the title is untrusted -> fenced into user_turn, not the system
+    # prompt (which stays stable regardless of ticket content).
+    assert "placeholder title" in spec.user_turn  # initial render used stale data
 
     # The runner is handed `inputs` with the REAL ticket (e.g. after
     # orchestrator fetched it). The prompt sent to the SDK must reflect this,
@@ -177,13 +188,18 @@ async def test_stage_runner_rerenders_with_live_inputs(monkeypatch) -> None:
     )
 
     assert len(seen_prompts) == 1
-    final_prompt = seen_prompts[0]
-    # Live data is in the prompt the SDK saw.
-    assert "REAL-1" in final_prompt
-    assert "actually fix login" in final_prompt
-    # Stale data is NOT there.
-    assert "STALE" not in final_prompt
-    assert "placeholder title" not in final_prompt
+    final_system_prompt = seen_prompts[0]
+    final_user_turn = seen_user_turns[0]
+    # Live ticket id (trusted, stays in the system prompt) is there.
+    assert "REAL-1" in final_system_prompt
+    # Live title (untrusted -> user turn) is there, fenced.
+    assert "actually fix login" in final_user_turn
+    assert "actually fix login" not in final_system_prompt
+    # Stale data is NOT there, in either turn.
+    assert "STALE" not in final_system_prompt
+    assert "STALE" not in final_user_turn
+    assert "placeholder title" not in final_system_prompt
+    assert "placeholder title" not in final_user_turn
 
 
 async def test_stage_runner_re_render_failure_is_graceful(monkeypatch) -> None:

@@ -8,8 +8,10 @@ Implements the same ``StageRunner`` callable contract as the Claude
 driver and mirrors its observable semantics (see the Phase 2 plan's
 behavioral spec):
 
-- the system prompt carries the whole task; the user message is the
-  literal ``"Begin."``
+- the system prompt carries the static, operator-authored task (role,
+  rules, tool doctrine); the opening user message carries any
+  ``<untrusted>``-fenced content the agent's template collected (H6) —
+  or the literal ``"Begin."`` when the template fenced nothing
 - recorder tools use the SAME shallow schemas and the SAME validator as
   the SDK MCP server (``toolcore``) — validation failures are tool
   results the model retries against, never exceptions
@@ -221,9 +223,15 @@ class OpenAICompatDriver:
         model = rendered_spec.model or self._default_model
         max_turns = rendered_spec.max_iterations or self._default_max_turns
 
+        # H6: the user turn carries every `<untrusted>`-fenced value the
+        # template collected via `untrusted()` (labelled, behind the fixed
+        # warning preamble — see `agent_loader.RenderedPrompt`); the system
+        # prompt never contains that content. Agents whose template made no
+        # `untrusted()` calls get the same fixed opening turn as before.
+        opening_turn = rendered_spec.user_turn or "Begin."
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": rendered_spec.prompt},
-            {"role": "user", "content": "Begin."},
+            {"role": "user", "content": opening_turn},
         ]
         assistant_texts: list[str] = []
         usage_in = usage_out = usage_cached = 0

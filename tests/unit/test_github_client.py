@@ -213,6 +213,67 @@ async def test_mr_id_plain_digits_accepted() -> None:
 
 
 # ---------------------------------------------------------------------------
+#  member_role (H6)
+# ---------------------------------------------------------------------------
+
+
+def _permission_client(permission_by_user: dict[str, str], *, status: int = 200) -> GitHubClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.startswith(
+            "/repos/lzinik/d3bs/collaborators/"
+        ) and request.url.path.endswith("/permission")
+        username = request.url.path.split("/")[-2]
+        if username not in permission_by_user:
+            return httpx.Response(404, json={"message": "Not Found"})
+        return httpx.Response(status, json={"permission": permission_by_user[username]})
+
+    return _make_client(handler)
+
+
+@pytest.mark.parametrize(
+    ("permission", "expected"),
+    [
+        ("admin", "member"),
+        ("maintain", "member"),
+        ("write", "member"),
+        ("triage", "non_member"),
+        ("read", "non_member"),
+        ("none", "non_member"),
+    ],
+)
+async def test_member_role_permission_mapping(permission: str, expected: str) -> None:
+    gc = _permission_client({"alice": permission})
+    assert await gc.member_role(REPO, "alice") == expected
+
+
+async def test_member_role_404_is_non_member() -> None:
+    gc = _permission_client({})
+    assert await gc.member_role(REPO, "ghost") == "non_member"
+
+
+async def test_member_role_network_failure_returns_none() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        raise httpx.ConnectError("boom")
+
+    gc = _make_client(handler)
+    # H6: a lookup failure must fail closed (None), never raise into a
+    # security gate and never resolve to "member".
+    assert await gc.member_role(REPO, "alice") is None
+
+
+async def test_member_role_refuses_host_mismatch() -> None:
+    from d3bs.core.providers import ProviderError
+
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        raise AssertionError("should never reach the network")
+
+    gc = _make_client(handler)
+    evil_repo = RepoRef(host="evil.example.com", namespace="a", name="b")
+    with pytest.raises(ProviderError):
+        await gc.member_role(evil_repo, "alice")
+
+
+# ---------------------------------------------------------------------------
 #  config_from_env: optional github
 # ---------------------------------------------------------------------------
 

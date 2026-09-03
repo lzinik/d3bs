@@ -200,3 +200,46 @@ class GitHubClient:
             label=f"github comment {repo.full_path}#{mr_id}",
         )
         resp.raise_for_status()
+
+    async def member_role(self, repo: RepoRef, username: str) -> str | None:
+        """Resolve `username`'s effective permission on `repo` (H6: comment
+        authorship must not be treated as authorisation without this
+        check).
+
+        Uses `/repos/{owner}/{repo}/collaborators/{username}/permission`,
+        which returns an effective permission level even for a
+        non-collaborator (e.g. `"read"` on a public repo everyone can
+        read, `"none"` otherwise) — this endpoint itself requires the
+        caller to hold push access to the repo, which the bot's PAT does.
+
+        Returns:
+          - ``"member"``     — permission is `admin`, `maintain`, or
+            `write` (push access — the rough GitHub analog of GitLab's
+            Developer-and-above access level).
+          - ``"non_member"`` — permission is `triage`, `read`, `none`, or
+            the user isn't found (404).
+          - ``None``         — the lookup itself failed (network error,
+            non-2xx, unexpected shape). Callers MUST treat `None` the
+            same as `"non_member"` — fail closed.
+        """
+        self._check_host(repo)
+        try:
+            client = self._get_client()
+            resp = await request_with_retry(
+                lambda: client.get(
+                    f"/repos/{self._repo_path(repo)}/collaborators/"
+                    f"{quote(username, safe='')}/permission"
+                ),
+                label=f"github member_role {repo.full_path}",
+            )
+            if resp.status_code == 404:
+                return "non_member"
+            resp.raise_for_status()
+            permission = str(resp.json().get("permission") or "").lower()
+            return "member" if permission in {"admin", "maintain", "write"} else "non_member"
+        except Exception as e:  # noqa: BLE001 — fail closed, never raise into a security gate
+            _log.warning(
+                "github member_role lookup failed for %r on %s: %s",
+                username, repo.full_path, e,
+            )
+            return None

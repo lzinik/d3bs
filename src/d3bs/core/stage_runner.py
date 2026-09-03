@@ -418,7 +418,15 @@ class DefaultStageRunner:
             # think-heavy runs where the LLM emits a lot of text blocks.
             assistant_texts: list[str] = []
             result_message: ResultMessage | None = None
-            async for msg in self._sdk_query(prompt="Begin.", options=options):
+            # H6: the opening user turn carries every `<untrusted>`-fenced
+            # value the template collected via `untrusted()` (labelled,
+            # behind the fixed warning preamble — see
+            # `agent_loader.RenderedPrompt`). `rendered_spec.prompt`
+            # (the system prompt) never contains that content. Agents
+            # whose template made no `untrusted()` calls get the same
+            # fixed opening turn as before.
+            opening_turn = rendered_spec.user_turn or "Begin."
+            async for msg in self._sdk_query(prompt=opening_turn, options=options):
                 if isinstance(msg, _ResultMessage):
                     result_message = msg
                 elif collect_text and isinstance(msg, _AssistantMessage):

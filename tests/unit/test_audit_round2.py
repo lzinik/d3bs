@@ -112,7 +112,7 @@ def test_s3_prompt_render_cannot_access_dunder_attributes() -> None:
 
     # Accessing the public attribute works.
     out = _render_prompt("{{ obj.name }}", {"obj": Obj()})
-    assert out == "vis"
+    assert out.system == "vis"
 
     with pytest.raises(ConfigError, match="template"):
         _render_prompt("{{ obj.__class__ }}", {"obj": Obj()})

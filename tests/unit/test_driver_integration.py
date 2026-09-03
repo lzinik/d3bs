@@ -132,8 +132,11 @@ async def test_real_ticket_reader_spec_through_generic_driver() -> None:
         "input_tokens": 50, "output_tokens": 9, "cache_read_input_tokens": 0,
     }
     # the real prompt rendered with the real ticket, and only the real
-    # whitelist was offered
-    assert "Fix typo" in requests[0]["messages"][0]["content"]
+    # whitelist was offered. H6: the ticket title/body are untrusted Jira
+    # content — they're fenced into the user turn, not the system prompt.
+    assert "Fix typo" not in requests[0]["messages"][0]["content"]
+    assert "Fix typo" in requests[0]["messages"][1]["content"]
+    assert requests[0]["messages"][1]["role"] == "user"
     assert [t["function"]["name"] for t in requests[0]["tools"]] == ["record_ticket_analysis"]
 
 

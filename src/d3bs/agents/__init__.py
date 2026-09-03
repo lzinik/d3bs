@@ -243,7 +243,12 @@ BUILTIN_AGENTS: dict[str, dict[str, Any]] = {
         ],
         "max_iterations": 50,
         "timeout_seconds": 900,
-        "parameters": ["mr", "comments", "workspace"],
+        # comment_roles: dict[comment_id, "member"|"non_member"|"unknown"],
+        # resolved by the orchestrator via GitLabClient.member_role() from
+        # the provider payload's author id (H6). Optional in the template
+        # (defaults missing entries to "unknown") so this stays backward
+        # compatible with any caller not yet passing it.
+        "parameters": ["mr", "comments", "workspace", "comment_roles"],
         "hooks": {
             "PreToolUse": [
                 {"match": "Bash", "handler": "route_bash_to_sandbox"},
