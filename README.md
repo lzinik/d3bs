@@ -272,6 +272,8 @@ the Configuration table above).
 - [`docs/legacy-pipeline.md`](docs/legacy-pipeline.md) — the original 6-stage ticket→MR engine.
 - [`docs/deployment.md`](docs/deployment.md) — deployment notes (web / serve / worker; legacy daemon).
 - [`docs/soak-methodology.md`](docs/soak-methodology.md) — five-tier methodology for measuring quality, cost, and latency.
+- [`docs/threat-model.md`](docs/threat-model.md) — assets, trust boundaries, attacker set, and what each delivery mode does and does not defend against.
+- [`SECURITY.md`](SECURITY.md) — supported versions and how to report a vulnerability.
 - [`CHANGELOG.md`](CHANGELOG.md) — release notes.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — dev setup, tests, conventions.
 
