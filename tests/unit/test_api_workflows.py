@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json as _json
 from pathlib import Path
 from typing import Any
 
@@ -127,9 +128,9 @@ async def test_put_rejects_invalid_docs_with_graph_errors(tmp_path: Path) -> Non
 async def test_env_expansion_lenient_validate_strict_trigger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("D3BS_TEST_WF_VAR", raising=False)
+    monkeypatch.delenv("D3BS_WF_TEST_VAR", raising=False)
     env_yaml = WF_YAML.replace(
-        "action: x.a", "action: x.a\n    with:\n      target: ${D3BS_TEST_WF_VAR}"
+        "action: x.a", "action: x.a\n    with:\n      target: ${D3BS_WF_TEST_VAR}"
     )
     app = _app(tmp_path)
     async with app.router.lifespan_context(app), make_client(app) as client:
@@ -139,7 +140,7 @@ async def test_env_expansion_lenient_validate_strict_trigger(
         )
         body = resp.json()
         assert body["ok"] is True
-        assert any("D3BS_TEST_WF_VAR" in w for w in body["warnings"])
+        assert any("D3BS_WF_TEST_VAR" in w for w in body["warnings"])
 
         # validate: structural failure reports errors
         resp = await client.post(
@@ -155,15 +156,58 @@ async def test_env_expansion_lenient_validate_strict_trigger(
             "/api/workflows/my_watch", headers=AUTH, json={"yaml": env_yaml}
         )
         assert resp.status_code == 200
-        assert any("D3BS_TEST_WF_VAR" in w for w in resp.json()["warnings"])
+        assert any("D3BS_WF_TEST_VAR" in w for w in resp.json()["warnings"])
         resp = await client.post(
             "/api/workflows/my_watch/trigger", headers=AUTH, json={}
         )
         assert resp.status_code == 422
-        assert "D3BS_TEST_WF_VAR" in resp.json()["detail"]
+        assert "D3BS_WF_TEST_VAR" in resp.json()["detail"]
 
-        # set the var → trigger works
-        monkeypatch.setenv("D3BS_TEST_WF_VAR", "pr-1")
+        # set the var → trigger works, and doc_json/GET keep the LITERAL
+        # reference — never the resolved value (H5).
+        monkeypatch.setenv("D3BS_WF_TEST_VAR", "pr-1")
+        resp = await client.post(
+            "/api/workflows/my_watch/trigger", headers=AUTH, json={}
+        )
+        assert resp.status_code == 202
+        run_id = resp.json()["run_id"]
+        await _poll_status(client, run_id, "done")
+
+        detail = (await client.get(f"/api/runs/{run_id}", headers=AUTH)).json()
+        body_text = _json.dumps(detail)
+        assert "pr-1" not in body_text
+        assert "${D3BS_WF_TEST_VAR}" in body_text
+
+
+async def test_web_mode_env_ref_prefix_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only ${D3BS_WF_*} may be referenced from a stored document in web
+    mode (H5) — anything else is refused at PUT, not just at trigger, so
+    it can never become an oracle over the whole server environment."""
+    monkeypatch.setenv("D3BS_WF_TOKEN", "pr-1")
+    monkeypatch.setenv("NOT_ALLOWED", "should-never-be-readable")
+    disallowed_yaml = WF_YAML.replace(
+        "action: x.a", "action: x.a\n    with:\n      target: ${NOT_ALLOWED}"
+    )
+    allowed_yaml = WF_YAML.replace(
+        "action: x.a", "action: x.a\n    with:\n      target: ${D3BS_WF_TOKEN}"
+    )
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        resp = await client.put(
+            "/api/workflows/my_watch", headers=AUTH, json={"yaml": disallowed_yaml}
+        )
+        assert resp.status_code == 422
+        assert "D3BS_WF_" in str(resp.json()["detail"])
+        assert (
+            await client.get("/api/workflows/my_watch", headers=AUTH)
+        ).status_code == 404
+
+        resp = await client.put(
+            "/api/workflows/my_watch", headers=AUTH, json={"yaml": allowed_yaml}
+        )
+        assert resp.status_code == 200
         resp = await client.post(
             "/api/workflows/my_watch/trigger", headers=AUTH, json={}
         )

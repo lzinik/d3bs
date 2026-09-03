@@ -144,14 +144,31 @@ audit, generated-doc lifecycle) +
 
 Hosted stored documents may not read the server process environment:
 `${VAR}` is rejected (422) — it would let any tenant exfiltrate e.g.
-`D3BS_MASTER_KEY`. Use `${secret:KEY}` instead, resolved from the
-tenant credential store at trigger time (audited).
+`D3BS_MASTER_KEY`. Use `${secret:KEY}` instead — a reference to the
+tenant credential store, checked for existence at PUT/trigger time
+(audited) but resolved to its actual value only at **action-bind
+time**, inside the engine, immediately before the action that
+references it runs. A reference may only appear inside a node's
+`with:` (action arguments); the same syntax anywhere else in the
+document — agent `inputs:`, `description`, an edge `if:`, the trigger
+map — is a load-time validation error, because those are the places a
+resolved value could reach an agent's system prompt, a condition
+evaluation, or a trigger input before the resolver ever runs.
 
-**Limitation (documented, deliberate):** resolved `${secret:…}` values
-are embedded in the run's immutable document snapshot for the run's
-lifetime. Use them for low-sensitivity configuration (URLs, project
-ids); provider credentials belong in the credential store proper, where
-the per-tenant runtime injects them without ever entering a document.
+The document itself is **never substituted**: `doc_json` (the run's
+stored snapshot, returned by `GET /api/runs/{id}`) always keeps the
+literal `${secret:KEY}` text, for the run's entire lifetime. The
+resolved value lives only in the referencing action's in-memory
+arguments for the duration of that one call — it is never written to
+`doc_json`, node outputs, the action journal, or an SSE event.
+
+**Backfill note:** runs created before this change (pre-dating
+bind-time resolution) may still have a resolved secret VALUE embedded
+in their `doc_json` snapshot, from the old textual-substitution design.
+If you have long-lived pre-upgrade run rows you care about, treat any
+credential referenced by one as exposed and rotate it — this is a
+one-time cleanup, not an ongoing concern for runs created after the
+upgrade.
 
 ## Context store (RAG v1: semantic with lexical fallback)
 

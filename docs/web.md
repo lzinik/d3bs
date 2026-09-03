@@ -54,9 +54,18 @@ export packs.
   (`NodeSpec` is `extra="forbid"`, and export packs stay unchanged).
   Builtin names are read-only; saving one forks it under a new name;
   a stored name shadows a builtin at read/trigger time.
-- **Env expansion.** `/validate` is lenient: unset `${VAR}` references
-  are warnings. Trigger and export expand strictly against the server
-  environment (CLI semantics) and fail with the ConfigError message.
+- **Env references (H5).** A stored document may reference the server
+  environment as `${VAR}`, restricted to the `D3BS_WF_` prefix and only
+  inside a node's `with:` (action arguments) — any other name or
+  location is a load-time error, at both PUT and `/validate`. The
+  document is never substituted: `/validate` is lenient (an unset
+  allowed var is a warning); trigger/export are strict (fail with the
+  ConfigError message if unset), but in both cases only the var's
+  *presence* is checked — its value is discarded. The engine reads the
+  real value from `os.environ` itself, per action leaf, at bind time
+  (immediately before that action runs) — never at load/parse time, and
+  never persisted into `doc_json`, node outputs, the journal, or an SSE
+  event.
 - **Connectors.** Status endpoints return booleans and metadata only —
   secret values never travel back over HTTP. Writes go to the OS
   keyring and answer `restart_required: true`: provider clients are

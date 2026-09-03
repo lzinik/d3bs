@@ -53,12 +53,26 @@ class RunDetail(RunSummary):
 
     @classmethod
     def from_row_detail(
-        cls, row: RunRow, *, live: bool, counts: dict[str, int]
+        cls, row: RunRow, *, live: bool, counts: dict[str, int], redactor: Any | None = None
     ) -> RunDetail:
+        # H5: `doc` is the stored TEMPLATE — ${secret:KEY}/${VAR}
+        # references, never resolved values (the engine resolves those
+        # per action leaf at bind time and never persists them). Safe
+        # by construction, but scrub it and `status_reason` anyway as
+        # belt-and-braces (same presentation-layer pattern as
+        # `Execution.from_row`; stored values stay raw).
+        doc = json.loads(row.doc_json)
+        status_reason = row.status_reason
+        if redactor is not None:
+            doc, _ = redactor.scrub_payload(doc)
+            if status_reason is not None:
+                status_reason = redactor.scrub(status_reason).text
+        summary = RunSummary.from_row(row, live=live).model_dump()
+        summary["status_reason"] = status_reason
         return cls(
-            **RunSummary.from_row(row, live=live).model_dump(),
+            **summary,
             trigger=row.trigger,
-            doc=json.loads(row.doc_json),
+            doc=doc,
             edge_fires=row.edge_fires,
             counts=counts,
         )

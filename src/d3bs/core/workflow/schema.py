@@ -24,7 +24,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from ..config import ConfigError, _read_yaml_bounded, _walk_and_expand
+from ..config import _ENV_PATTERN, ConfigError, _read_yaml_bounded, _walk_and_expand
 from .conditions import ConditionError, compile_condition
 
 _log = logging.getLogger(__name__)
@@ -53,6 +53,23 @@ _KNOWN_REF_ROOTS = frozenset({"trigger", "nodes", "run"})
 
 #: TriggerSpec.inputs value marking a run input the caller must supply.
 REQUIRED_INPUT = "!required"
+
+#: A hosted tenant-credential reference (``${secret:KEY}``) or a
+#: server-environment reference (``${VAR}`` / ``${VAR:-default}``,
+#: ``config._ENV_PATTERN``). Historically both were substituted
+#: TEXTUALLY into the raw YAML before parsing (H5): the resolved value
+#: ended up snapshotted in ``doc_json``, returned unredacted by
+#: ``GET /api/runs/{id}``, and — because substitution covered agent
+#: ``inputs:`` — became a Jinja parameter in the system prompt. Neither
+#: form is substituted anymore: the document keeps the reference
+#: literally, and the engine resolves it per action leaf at BIND time
+#: (``WorkflowEngine._execute_action``, injectable ``secret_resolver``).
+#: Consequently a reference may only appear inside a node's ``with:``
+#: (action arguments) — see ``_check_reference_placement`` below — never
+#: in ``inputs:``, ``description``, an edge ``if:``, or the trigger
+#: ``map``, all of which the resolved value could reach before bind time
+#: (a prompt parameter, a condition evaluation, or a trigger input).
+SECRET_REF = re.compile(r"\$\{secret:([A-Za-z0-9_.\-]+)\}")
 
 
 class WorkflowValidationError(ConfigError):
@@ -561,12 +578,114 @@ def structured_errors(
 
 
 # ----------------------------------------------------------------------
+#  Reference placement (H5): ${secret:KEY} / ${VAR} only inside `with:`
+# ----------------------------------------------------------------------
+
+REF_PLACEMENT_MSG = (
+    "secret and environment references are only allowed in action "
+    "arguments (with:)"
+)
+
+
+def _contains_ref(value: Any) -> bool:
+    """True if any string leaf contains a ``${secret:...}``/``${VAR}``
+    token. Walks dicts/lists; a node's ``with:`` subtree is never passed
+    here — callers exclude it explicitly, since that is the one allowed
+    location."""
+    if isinstance(value, str):
+        return bool(SECRET_REF.search(value) or _ENV_PATTERN.search(value))
+    if isinstance(value, dict):
+        return any(_contains_ref(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_contains_ref(v) for v in value)
+    return False
+
+
+def _check_reference_placement(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Anchored violations for ``${secret:KEY}``/``${VAR}`` found anywhere
+    other than a node's ``with:``. Operates on the RAW (pre-validation)
+    dict so it runs before pydantic/condition compilation ever sees the
+    token, and so a malformed document still gets this — the more
+    specific — error instead of a confusing downstream one."""
+    violations: list[dict[str, Any]] = []
+
+    def entry(*, loc: list[Any], node_id: str | None, edge_index: int | None, field: str) -> dict[str, Any]:
+        return {
+            "loc": loc,
+            "msg": REF_PLACEMENT_MSG,
+            "type": "value_error",
+            "node_id": node_id,
+            "edge_index": edge_index,
+            "field": field,
+        }
+
+    if _contains_ref(raw.get("description")):
+        violations.append(
+            entry(loc=["description"], node_id=None, edge_index=None, field="description")
+        )
+
+    nodes = raw.get("nodes")
+    if isinstance(nodes, list):
+        for idx, node in enumerate(nodes):
+            if not isinstance(node, dict):
+                continue
+            node_id = node.get("id") if isinstance(node.get("id"), str) else None
+            if _contains_ref(node.get("inputs")):
+                violations.append(
+                    entry(
+                        loc=["nodes", idx, "inputs"],
+                        node_id=node_id,
+                        edge_index=None,
+                        field="inputs",
+                    )
+                )
+            # `with:`/`from` are exempt — that IS the allowed location.
+
+    edges = raw.get("edges")
+    if isinstance(edges, list):
+        for idx, edge in enumerate(edges):
+            if isinstance(edge, dict) and _contains_ref(edge.get("if")):
+                violations.append(
+                    entry(loc=["edges", idx, "if"], node_id=None, edge_index=idx, field="if")
+                )
+
+    trigger = raw.get("trigger")
+    if isinstance(trigger, dict):
+        if _contains_ref(trigger.get("map")):
+            violations.append(
+                entry(
+                    loc=["trigger", "map"], node_id=None, edge_index=None, field="trigger.map"
+                )
+            )
+        if _contains_ref(trigger.get("inputs")):
+            violations.append(
+                entry(
+                    loc=["trigger", "inputs"],
+                    node_id=None,
+                    edge_index=None,
+                    field="trigger.inputs",
+                )
+            )
+
+    return violations
+
+
+# ----------------------------------------------------------------------
 #  Loaders
 # ----------------------------------------------------------------------
 
 
 def load_workflow_doc(raw: dict[str, Any]) -> WorkflowDoc:
     """Validate a dict-shaped document (builtin or already-parsed YAML)."""
+    violations = _check_reference_placement(raw)
+    if violations:
+        locations = "; ".join(
+            f"node {v['node_id']!r} {v['field']}" if v["node_id"] else v["field"]
+            for v in violations
+        )
+        raise WorkflowValidationError(
+            f"{REF_PLACEMENT_MSG}: {locations}", structured=violations
+        )
     try:
         return WorkflowDoc.model_validate(raw)
     except ValidationError as e:

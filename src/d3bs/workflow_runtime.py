@@ -19,10 +19,12 @@ from typing import Any
 
 from .core.agent_loader import AgentSpec, load_agent
 from .core.config import (
+    WF_ENV_PREFIX,
     AuthConfig,
     ConfigError,
     DevflowConfig,
     ProviderConfig,
+    _is_allowed_wf_env_name,
     llm_config_from_env,
     resolve_config,
 )
@@ -32,7 +34,7 @@ from .core.runners.validator import make_validator_runner
 from .core.sandbox import Sandbox
 from .core.workflow.actions import ActionRegistry
 from .core.workflow.builtin_actions import register_builtin_actions
-from .core.workflow.engine import Clock, WorkflowEngine
+from .core.workflow.engine import Clock, SecretResolutionError, SecretResolver, WorkflowEngine
 from .core.workflow.store import SqliteWorkflowStore, default_db_path
 from .core.workflow.store_protocol import WorkflowStore
 
@@ -274,6 +276,31 @@ class WorkflowRuntime:
         await self.store.close()
 
 
+async def _wf_env_secret_resolver(kind: str, key: str) -> str:
+    """H5 bind-time resolver for web mode / the CLI: a stored document's
+    ``${VAR}`` is resolved from THIS process's own environment,
+    restricted to the ``D3BS_WF_`` prefix (the load-time check in
+    ``api/workflows.py`` already enforces this at PUT/trigger; this is
+    defense in depth against a document that reached the engine some
+    other way, e.g. a builtin overlay). ``${secret:KEY}`` has no
+    meaning outside hosted mode — there is no tenant credential store
+    to resolve it from — so it always fails here."""
+    if kind != "env":
+        raise SecretResolutionError(
+            f"${{{kind}:{key}}}: {kind} references are only resolved in "
+            "hosted (serve) mode"
+        )
+    if not _is_allowed_wf_env_name(key):
+        raise SecretResolutionError(
+            f"${{{key}}}: environment references are limited to the "
+            f"{WF_ENV_PREFIX!r} prefix"
+        )
+    value = os.environ.get(key)
+    if value is None:
+        raise SecretResolutionError(f"${{{key}}} is unset")
+    return value
+
+
 def build_runtime(
     config: DevflowConfig,
     *,
@@ -284,8 +311,17 @@ def build_runtime(
     sandbox_factory: Callable[[], Sandbox] | None = None,
     registry: ActionRegistry | None = None,
     clock: Clock | None = None,
+    secret_resolver: SecretResolver | None = _wf_env_secret_resolver,
 ) -> WorkflowRuntime:
-    """Assemble a ready WorkflowEngine. Every piece is injectable."""
+    """Assemble a ready WorkflowEngine. Every piece is injectable.
+
+    ``secret_resolver`` defaults to the ``D3BS_WF_*`` env resolver
+    (H5) — harmless for CLI-loaded documents, which never carry a
+    literal ``${...}`` reference by the time they reach the engine
+    (``core.workflow.schema.load_workflow``/``load_workflow_yaml``
+    substitute eagerly from a fully-trusted local environment, unlike
+    the web API's stored-document path).
+    """
     store = make_store(db_path)
     if registry is None:
         registry = ActionRegistry()
@@ -301,6 +337,7 @@ def build_runtime(
         providers=providers,
         config=config,
         clock=clock,
+        secret_resolver=secret_resolver,
     )
     return WorkflowRuntime(
         engine=engine, store=store, registry=registry, providers=providers, config=config

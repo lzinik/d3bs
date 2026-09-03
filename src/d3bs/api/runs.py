@@ -86,7 +86,10 @@ async def get_run(request: Request, run_id: str) -> RunDetail:
         await _load_liveness(request, [run_id])
     counts = await _store(request).counts(run_id)
     return RunDetail.from_row_detail(
-        run, live=_is_live(request, run_id), counts=counts
+        run,
+        live=_is_live(request, run_id),
+        counts=counts,
+        redactor=request.app.state.redactor,
     )
 
 

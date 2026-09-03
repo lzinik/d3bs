@@ -30,7 +30,7 @@ from .core.config import (
     ProviderConfig,
     SandboxConfig,
 )
-from .core.workflow.engine import WorkflowEngine
+from .core.workflow.engine import SecretResolutionError, WorkflowEngine
 from .workflow_runtime import (
     build_agent_resolver,
     build_providers,
@@ -252,6 +252,30 @@ async def build_tenant_runtime(
         registry = _Registry()
         register_builtin_actions(registry)
 
+    async def _cred_secret_resolver(kind: str, key: str) -> str:
+        """H5 bind-time resolver: a stored document's ``${secret:KEY}``
+        is resolved from THIS tenant's credential store, audited with
+        the SAME run id every other resolve for this run carries
+        (``accessor="run:<run_id>"`` — distinct from the
+        ``resolve_tenant_config``/embeddings resolves above, which use
+        the caller's own ``accessor``, so the audit trail can tell a
+        workflow-document reference apart from provider/LLM config
+        resolution). ``${VAR}`` has no meaning in hosted mode — stored
+        documents never read the server process environment — so it
+        always fails here (load-time validation in ``api/workflows.py``
+        already rejects it; this is defense in depth)."""
+        if kind != "secret":
+            raise SecretResolutionError(
+                f"${{{kind}:{key}}}: {kind} references are not available in "
+                "hosted (serve) mode"
+            )
+        value = await cred_store.resolve(
+            tenant_id, key, accessor=f"run:{run_id}", run_id=run_id
+        )
+        if value is None:
+            raise SecretResolutionError(f"tenant credential {key!r} is not set")
+        return value
+
     scoped = base_store.scoped(tenant_id)
     engine = WorkflowEngine(
         store=scoped,
@@ -263,6 +287,7 @@ async def build_tenant_runtime(
         sandbox_factory=build_sandbox_factory(config),
         providers=providers,
         config=config,
+        secret_resolver=_cred_secret_resolver,
     )
     return TenantRuntime(
         tenant_id=tenant_id,

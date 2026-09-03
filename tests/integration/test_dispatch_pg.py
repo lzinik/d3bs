@@ -13,19 +13,23 @@ import hashlib
 import hmac
 import json
 from collections.abc import AsyncIterator
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import pytest
+import yaml
 from cryptography.fernet import Fernet
 from httpx import ASGITransport
 
 from d3bs.api import create_app
+from d3bs.core.workflow.actions import ActionRegistry
+from d3bs.core.workflow.schema import load_workflow_doc
 from d3bs.hosted import tenants as hosted_tenants
-from d3bs.hosted.dispatch import DispatchError, dispatch_event
+from d3bs.hosted.dispatch import DispatchError, create_leased_run, dispatch_event
 from d3bs.hosted.fakes import RecordingProviderClient
 from d3bs.hosted.queue import PostgresWorkQueue
+from d3bs.tenant_runtime import build_tenant_runtime
 
 pytestmark = pytest.mark.requires_postgres
 
@@ -419,3 +423,115 @@ async def test_redelivery_with_run_id_adopts_without_duplicating(
     assert len(runs) == 1
     execs = await app.state.base_store.scoped("acme").list_executions(first.run_id)
     assert [(e.node_id, e.status) for e in execs] == [("check", "ok")]
+
+
+SECRET_WF_YAML = """\
+workflow: secret_bind_e2e
+nodes:
+  - id: probe
+    type: action
+    action: test.probe
+    with:
+      tok: ${secret:extra.token}
+edges:
+  - from: probe
+    to: done
+limits:
+  max_node_executions: 10
+  max_duration: 1h
+  max_llm_calls: 5
+"""
+
+FAKE_SECRET = "fake-x-secret-0123456789"
+
+
+async def test_bind_time_secret_resolution_audits_with_the_run_id(
+    stack: dict[str, Any],
+) -> None:
+    """H5, end to end against real Postgres: dispatch.py creates the run
+    BEFORE building the tenant runtime (reordered so a real run id can
+    be threaded through) and the engine's injected resolver audits its
+    resolve with THAT run's id — not the worker/tenant-config accessor
+    used for provider credentials elsewhere in the same runtime build.
+    """
+    app = stack["app"]
+    await app.state.cred_store.set(
+        "acme", "extra.token", FAKE_SECRET, accessor="test"
+    )
+
+    seen: list[dict[str, Any]] = []
+    registry = ActionRegistry()
+
+    async def probe(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+        # Records what it saw for the test's own assertions, but its
+        # ACTUAL node output deliberately does NOT echo the secret back
+        # — proving the resolved value only reaches the action's `args`,
+        # never anything the engine journals/persists on its own.
+        seen.append(args)
+        return {"received": bool(args.get("tok"))}
+
+    registry.register("test.probe", probe, idempotent=True)
+
+    scoped = app.state.base_store.scoped("acme")
+    doc = load_workflow_doc(yaml.safe_load(SECRET_WF_YAML))
+    run_id = await create_leased_run(
+        scoped,
+        doc,
+        {},
+        start_parked=True,
+        lease_owner="w-test",
+        lease_expires_at=datetime.now(UTC) + timedelta(seconds=60),
+    )
+
+    runtime = await build_tenant_runtime(
+        "acme",
+        base_store=app.state.base_store,
+        cred_store=app.state.cred_store,
+        accessor="worker:w-test",
+        run_id=run_id,
+        registry=registry,
+    )
+    try:
+        handle = await runtime.engine.resume(run_id)
+    finally:
+        await runtime.aclose()
+
+    assert handle.status == "done"
+    assert seen == [{"tok": FAKE_SECRET}]
+
+    # doc_json (the run's own snapshot) keeps the LITERAL reference —
+    # never the resolved value.
+    row = await stack["pool"].fetchrow(
+        "SELECT doc_json FROM workflow_runs WHERE run_id = $1", run_id
+    )
+    assert FAKE_SECRET not in row["doc_json"]
+    assert "${secret:extra.token}" in row["doc_json"]
+
+    # the node's own recorded outputs/journal never carry the value —
+    # only the action_journal's result and node_executions' outputs,
+    # neither of which the resolved secret ever reaches (only `args`,
+    # in-memory, does).
+    exec_row = await stack["pool"].fetchrow(
+        "SELECT outputs_json FROM node_executions"
+        " WHERE run_id = $1 AND node_id = 'probe'",
+        run_id,
+    )
+    assert exec_row is not None
+    assert FAKE_SECRET not in (exec_row["outputs_json"] or "")
+    journal_row = await stack["pool"].fetchrow(
+        "SELECT result_json FROM action_journal WHERE run_id = $1", run_id
+    )
+    assert journal_row is not None
+    assert FAKE_SECRET not in (journal_row["result_json"] or "")
+
+    # the resolve is audited against THIS run id specifically — distinct
+    # from the "worker:<owner>" accessor used for provider/LLM config
+    # resolves in the very same tenant-runtime build.
+    audit = await stack["pool"].fetch(
+        "SELECT accessor, found, run_id FROM credential_access_audit"
+        " WHERE tenant_id = 'acme' AND key = 'extra.token' AND event = 'resolve'"
+    )
+    assert any(
+        r["accessor"] == f"run:{run_id}" and r["found"] and r["run_id"] == run_id
+        for r in audit
+    )
