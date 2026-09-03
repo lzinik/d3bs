@@ -273,60 +273,6 @@ async def _store_workflow(pg_store, yaml_text: str, name: str) -> None:  # type:
     await pg_store.scoped("acme").put_workflow(name, yaml_text)
 
 
-@pytest.mark.xfail(
-    reason=(
-        "Real engine bug (not a test-timing flake), root-caused 2026-09-03: "
-        "resume()'s in-line frontier completion of a due timer node (`nap`) "
-        "synchronously schedules its successor (`check2`, engine.py "
-        "_schedule ~L1043) *before* persisting the timer's own "
-        "completion (`_resume_frontier_row`'s trailing `await "
-        "self._store.complete_execution(...)`, ~L1571). That await yields "
-        "the event loop, giving `check2`'s freshly-created task room to "
-        "run: `_execute_once` (engine.py ~L1365) marks it 'issued' "
-        "(`rs.issued_actions[node.id] = seq`) then, on its SUCCESS path "
-        "(~L1407-1411), writes `journal_complete` and pops "
-        "`rs.issued_actions.pop(node.id, None)` — clearing the 'issued' "
-        "flag *before* `_run_node`'s own subsequent `complete_execution` "
-        "write (engine.py ~L1112, which persists the `node_executions` "
-        "row's terminal status) has even been issued, let alone awaited. "
-        "If `check2`'s own `_complete_node` call (which runs synchronously "
-        "right after, and can set `rs.terminal` when its edge fires to "
-        "the 'done' sentinel) races ahead of that trailing persist landing, "
-        "`_drive`'s `while rs.tasks and rs.terminal is None:` loop "
-        "(engine.py ~L641) never even enters — `rs.terminal` is already "
-        "set — so `_finalize` -> `_settle_siblings` (fix/phase2-fanout-"
-        "sibling-exactly-once, engine.py ~L828) runs next and classifies "
-        "`check2`'s still-pending task as NOT issued (its entry was "
-        "already popped), cancelling it via `_cancel_tasks` (engine.py "
-        "~L864) instead of awaiting it. The cancellation interrupts the "
-        "pending `complete_execution` write, permanently abandoning "
-        "`check2`'s `node_executions` row at status='started' while the "
-        "RUN itself finalizes to a terminal status ('done') that should "
-        "only be reachable once every node on the path actually "
-        "completed — invariant broken: a run can reach a terminal status "
-        "with a node still genuinely in flight. `rs.issued_actions`'s "
-        "'issued' window covers 'action started' through 'journal marked "
-        "done', but NOT 'journal done' through 'node_executions row "
-        "persisted' — a gap `_settle_siblings` relies on it to cover. "
-        "Confirmed with a deterministic single-process repro (two "
-        "WorkflowEngine instances over one PostgresWorkflowStore, "
-        "artificially delaying check2's own `complete_execution` call "
-        "just past `_settle_siblings`'s cancel decision): 100% "
-        "reproduction, final state `workflow_runs.status='done'`, "
-        "`node_executions` row for check2 permanently 'started' (not a "
-        "transient race — confirmed still 'started' 10s later with the "
-        "worker still alive and ticking). Under real subprocess timing "
-        "(no artificial delay) this reproduces roughly 40-60% of runs on "
-        "a loaded machine, ~0% when the machine is idle — hence xfail, "
-        "not a hard failure, and strict=False so an incidental pass "
-        "isn't itself an error. Fix belongs in engine.py (widen the "
-        "'protect this task' condition `_settle_siblings` uses beyond "
-        "`rs.issued_actions`, or don't let a resumed timer's own "
-        "persistence await run before its successor is scheduled) — out "
-        "of scope for this test-only PR."
-    ),
-    strict=False,
-)
 async def test_park_kill_handoff(env_stack: dict[str, Any], pg_store) -> None:  # type: ignore[no-untyped-def]
     """The contract: a run parked mid-drive by a worker that is then
     SIGKILLed (no drain, no release) completes EXACTLY ONCE, on the
@@ -339,12 +285,23 @@ async def test_park_kill_handoff(env_stack: dict[str, Any], pg_store) -> None:  
     whatever else is on the machine, and this test's job is to prove
     the handoff completes, not to prove it completes fast.
 
-    XFAIL (see marker above): this test also currently catches a real,
-    confirmed engine race — not the timing issue this docstring
-    describes — where the run can finalize 'done' while `check2`'s own
-    execution row is abandoned mid-flight at 'started'. Left un-xfailed
-    this would flap CI red on an unrelated, already-diagnosed bug; the
-    xfail marker carries the full root cause for the follow-up fix.
+    This test used to carry an `xfail(strict=False)` (root-caused
+    2026-09-03): resume()'s in-line frontier completion of a due timer
+    node (`nap`) synchronously scheduled its successor (`check2`) BEFORE
+    persisting the timer's own completion — the trailing await gave
+    `check2`'s freshly-created task room to run, and `rs.issued_actions`
+    was popped the instant its journal went `done`, before `_run_node`'s
+    own `complete_execution` write for `check2` had even been issued.
+    If `check2` then raced `_drive`'s wait loop (i.e. the run went
+    terminal from elsewhere before `check2`'s own persist landed),
+    `_settle_siblings` misclassified it 'not issued' and cancelled it
+    outright, abandoning `check2`'s `node_executions` row at
+    status='started' forever while the run finalized 'done'.
+    fix/phase2-engine-replay-settle-regressions closes the gap: the
+    issued-actions marker now survives until the node's OWN
+    `complete_execution` lands (see `engine.py`'s `_run_node`/
+    `_execute_action`), so `check2` is correctly classified 'issued' and
+    given the bounded wait `_settle_siblings` always intended for it.
     """
     pool = env_stack["pool"]
     await _store_workflow(pg_store, WF_PARKING, "parky")

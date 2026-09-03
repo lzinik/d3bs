@@ -28,6 +28,7 @@ from typing import Any, Literal
 import asyncpg
 
 from ..core.workflow.engine import StaleOwnerError
+from ..core.workflow.schema import TERMINAL_SENTINELS
 from ..core.workflow.store_protocol import (
     DEFAULT_TENANT,
     AgentRow,
@@ -761,6 +762,22 @@ class PostgresWorkflowStore:
         )
         if current is None or int(current) != epoch:
             await self._fence(pool, run_id, epoch)
+
+    async def stranded_fire_targets(self, run_id: str) -> set[str]:
+        pool = await self._pool()
+        rows = await pool.fetch(
+            "SELECT DISTINCT ef.to_node_id FROM edge_fires ef"
+            " WHERE ef.run_id = $1"
+            " AND ef.to_node_id != ALL($2::text[])"
+            " AND NOT EXISTS ("
+            "   SELECT 1 FROM node_executions ne"
+            "   WHERE ne.run_id = ef.run_id AND ne.node_id = ef.to_node_id"
+            "     AND ne.seq > ef.from_execution_seq"
+            " )",
+            run_id,
+            list(TERMINAL_SENTINELS),
+        )
+        return {r["to_node_id"] for r in rows}
 
     async def list_executions(
         self, run_id: str, *, limit: int | None = None

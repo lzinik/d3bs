@@ -314,13 +314,19 @@ class _RunState:
     # entry can never survive to be misread by a LATER execution of the
     # same node id (e.g. a cycle re-entering it).
     node_by_task: dict[asyncio.Task[None], str] = field(default_factory=dict)
-    # node id -> exec seq, present for exactly as long as that node's
-    # CURRENT action attempt has an outstanding journal `pending` row —
-    # set the instant `journal_begin` succeeds in `_execute_action`,
-    # cleared the instant that same call reaches its own
-    # `journal_complete` (any status). `_finalize`/`_settle_siblings`
-    # reads this to tell an issued sibling (must not be cancelled
-    # outright — see M13/H7) from one that has not yet done anything.
+    # node id -> exec seq, present for as long as that node's action has
+    # been issued at least once THIS execution and that execution's own
+    # row is not yet durably complete — set the instant `journal_begin`
+    # succeeds in `_execute_action`, cleared once `_run_node`'s own
+    # `complete_execution` write for THIS seq lands (or, for a sibling
+    # `_settle_siblings` times out on, by `_escalate_cancelled_sibling`).
+    # NOT cleared by `_execute_action`'s own `journal_complete` — a
+    # sibling with a done journal but no execution row yet is still
+    # "issued" (fix/phase2-engine-replay-settle-regressions: the earlier
+    # instant-of-journal-complete pop left exactly that window
+    # misclassified as not-issued). `_finalize`/`_settle_siblings` reads
+    # this to tell an issued sibling (must not be cancelled outright —
+    # see M13/H7) from one that has not yet done anything.
     issued_actions: dict[str, int] = field(default_factory=dict)
     open_timers: int = 0
     terminal: tuple[str, str | None] | None = None  # (status, reason)
@@ -519,8 +525,40 @@ class WorkflowEngine:
             )
         log_event(_log, logging.INFO, "run.resumed", run_id=run_id, force=force)
 
+        # fix/phase2-engine-replay-settle-regressions: H8's residual crash
+        # window — a fire row committed durably, but a crash landed before
+        # the target's OWN begin_execution did (`_fire_edges` calls
+        # `_schedule` synchronously, before the source node's own
+        # `complete_execution` persists the fire row that makes it
+        # durable) — so the target was never scheduled AND, once durable,
+        # never will be: `_replay_unfired_edges`'s per-node loop below
+        # only reconsiders a node's UNFIRED edges (an edge with a fire row
+        # already reads as "handled", not "handled and its consequence
+        # verified"). `stranded_fire_targets` finds these directly and
+        # structurally (fire row exists, no execution row of the target's
+        # own ever followed it) so they can simply be (re-)scheduled — not
+        # re-fired, the edge_fires row already exists.
+        #
+        # Deliberately FIRST, before the frontier loop or the per-node
+        # replay loop create any tasks of their own: every fire either of
+        # those goes on to make is followed immediately (same synchronous
+        # block, no intervening await) by its own `_schedule` call, so it
+        # can never show up here — only a fire row already sitting in the
+        # store from a PREVIOUS process's crash ever qualifies, and that
+        # answer cannot change no matter when in this call it is asked.
+        # Asking first (rather than after those loops, which was tried and
+        # reverted) keeps this purely-additive await from perturbing the
+        # relative scheduling order between OTHER, unrelated branches
+        # racing each other to a terminal sentinel — see
+        # `test_resume_replays_edges_when_sibling_in_flight`, which
+        # depends on exactly that ordering and went flaky when this same
+        # check ran after the per-node loop instead.
+        stranded_any = False
+        for target in await self._store.stranded_fire_targets(run_id):
+            stranded_any |= self._schedule(rs, target)
+
         frontier = await self._store.frontier(run_id)
-        scheduled_any = False
+        scheduled_any = stranded_any
         # Nodes _resume_frontier_row completed IN-LINE this call (a
         # due timer, or an action adopted `done` from its journal) —
         # their edges were already fired live, correctly, just now.
@@ -837,23 +875,27 @@ class WorkflowEngine:
         ``rs.terminal`` is set, not once every task has finished.
 
         A sibling that has not yet ISSUED its action's side effect (no
-        journal ``pending`` row written — ``rs.issued_actions`` has
-        nothing for it) is safe to cancel outright: nothing happened
-        yet. One that HAS issued must not be cut off between the side
-        effect and its durable write — that is exactly the gap between
-        a ``kill9`` and a resumable ``pending`` row, except this run is
-        about to go terminal and will never be resumed to notice it
-        (``resume()`` refuses any non-running/parked run). So it is
-        given the chance to finish on its own — its own ``_run_node``
-        path then writes the journal/execution rows exactly as it
-        would have outside this whole situation, and ``_complete_node``
-        already no-ops its edge routing once ``rs.terminal`` is set.
-        Only past a bound (that node's own ``timeout_seconds``, else
-        the config default) do we give up and treat it like M13's
-        timeout-after-issue: journal ``failed``, execution
-        ``escalated`` — and the RUN's own terminal status is
-        overridden to ``escalated`` too, since a real side effect's
-        outcome is now genuinely unknown.
+        entry in ``rs.issued_actions``) is safe to cancel outright:
+        nothing happened yet. One that HAS issued must not be cut off
+        before ITS OWN execution row is durably completed — that window
+        (side effect issued, journal maybe even done, but this node's
+        own ``complete_execution`` not yet landed) is exactly the gap
+        between a ``kill9`` and a resumable ``pending``/``started`` row,
+        except this run is about to go terminal and will never be
+        resumed to notice it (``resume()`` refuses any non-running/
+        parked run). So it is given the chance to finish on its own —
+        its own ``_run_node`` path then writes the journal/execution
+        rows exactly as it would have outside this whole situation
+        (``_complete_node`` already no-ops its edge routing once
+        ``rs.terminal`` is set), and ONLY THEN does ``rs.issued_actions``
+        drop its entry (see ``_run_node``'s post-``complete_execution``
+        pop) — a sibling that finished its journal but not yet that
+        write is still, correctly, "issued". Only past a bound (that
+        node's own ``timeout_seconds``, else the config default) do we
+        give up and treat it like M13's timeout-after-issue: journal
+        ``failed``, execution ``escalated`` — and the RUN's own terminal
+        status is overridden to ``escalated`` too, since a real side
+        effect's outcome is now genuinely unknown.
         """
         if not rs.tasks:
             return status, reason
@@ -1115,6 +1157,20 @@ class WorkflowEngine:
                     outputs=outputs, error=error, token_usage=usage,
                     fires=fires, epoch=rs.epoch,
                 )
+                # fix/phase2-engine-replay-settle-regressions: this
+                # execution's own durable write just landed — clear the
+                # issued-actions marker HERE, not the instant the action's
+                # journal row went done/failed inside `_execute_action`.
+                # `_settle_siblings` reads this dict to tell an issued
+                # sibling (must be given a bounded wait, never cancelled
+                # outright) from one that never did anything; popping it
+                # early left a window — side effect issued, journal done,
+                # but THIS write not yet landed — where a sibling that had
+                # already durably finished its work was misclassified
+                # not-issued and cut off. A no-op if this node never
+                # issued an action (timer/agent nodes, or an action that
+                # never got as far as `journal_begin`).
+                rs.issued_actions.pop(node.id, None)
         except asyncio.CancelledError:
             raise
         finally:
@@ -1356,12 +1412,20 @@ class WorkflowEngine:
         # CancelledError aborts this coroutine without ever reaching a
         # `return` that could carry the flag back to the caller.
         issued.value = True
-        # fix/phase2-fanout-sibling-exactly-once: mirror the same fact on
+        # fix/phase2-fanout-sibling-exactly-once (+ 2nd-window fix found
+        # by PR #65's kill9 property tests): mirror the same fact on
         # `rs`, keyed by node id, so `_finalize` can see it for a task it
         # never runs code inside of — the `_IssueTracker` out-parameter
         # only reaches the caller of THIS coroutine (`_execute_once`),
-        # which a cancellation never returns to. Cleared on every path
-        # below the instant the journal row stops being `pending`.
+        # which a cancellation never returns to. NOT cleared here on the
+        # journal-done/failed paths below (that was the bug: a sibling
+        # that had fully issued its side effect AND journaled it, but
+        # whose own `_run_node` had not yet reached ITS `complete_
+        # execution` write, was wrongly classified "not issued" and cut
+        # off outright). The entry lives until `_run_node` durably
+        # completes this execution (cleared right after that write) or,
+        # for a sibling `_settle_siblings` gives up on, until `_escalate_
+        # cancelled_sibling` reads and clears it explicitly.
         rs.issued_actions[node.id] = seq
         try:
             # H7: a CancelledError here is deliberately NOT caught —
@@ -1390,25 +1454,24 @@ class WorkflowEngine:
             await self._store.journal_complete(
                 run_id=rs.run.run_id, idem_key=idem_key, status="failed", epoch=rs.epoch
             )
-            rs.issued_actions.pop(node.id, None)
+            # `rs.issued_actions[node.id]` stays set here on purpose — see
+            # its assignment above. `_run_node` clears it once this
+            # execution's own `complete_execution` durably lands.
             return "escalated", {}, str(e), None
         except ActionError as e:
             await self._store.journal_complete(
                 run_id=rs.run.run_id, idem_key=idem_key, status="failed", epoch=rs.epoch
             )
-            rs.issued_actions.pop(node.id, None)
             return "failed", {}, str(e), None
         except Exception as e:
             await self._store.journal_complete(
                 run_id=rs.run.run_id, idem_key=idem_key, status="failed", epoch=rs.epoch
             )
-            rs.issued_actions.pop(node.id, None)
             return "failed", {}, f"action raised: {e}", None
         await self._store.journal_complete(
             run_id=rs.run.run_id, idem_key=idem_key, status="done", result=result,
             epoch=rs.epoch,
         )
-        rs.issued_actions.pop(node.id, None)
         return "ok", result, None, None
 
     # ------------------------------------------------------------------
@@ -1632,6 +1695,18 @@ class WorkflowEngine:
         reprocessing them here would double their outgoing edges'
         ``edge_fires`` count even though the coalescing guard keeps the
         actual re-execution from happening twice.
+
+        This loop only reconsiders a node's UNFIRED edges —
+        ``fired_edge_indices`` says an edge already has a fire row and
+        the loop skips it outright (a ``first``-mode node with ANY fire
+        row is skipped wholesale). That is correct for deciding whether
+        to fire AGAIN, but it means this loop alone can never recover the
+        window where the fire genuinely happened (the row is durably
+        there) and only its SCHEDULING consequence — the successor's own
+        ``begin_execution`` — was lost to a crash between the two writes.
+        ``resume()`` covers that separately, structurally, via
+        ``stranded_fire_targets`` — see its own call site's docstring for
+        why that runs BEFORE this method rather than after it.
         """
         skip = skip_nodes or set()
         stored = await self._store.channels(rs.run.run_id)

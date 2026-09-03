@@ -393,6 +393,21 @@ class WorkflowStore(Protocol):
         exec-row write to bundle these with, unlike `complete_execution`).
         A no-op for an empty ``fires``."""
         ...
+    async def stranded_fire_targets(self, run_id: str) -> set[str]:
+        """``to_node_id``s with a durable fire row but no execution row
+        of their own at a later seq — H8's residual crash window (found
+        by PR #65's kill9 property tests): ``_fire_edges`` stages a
+        fire and calls ``_schedule`` (creating the successor's task)
+        BEFORE the source node's own ``complete_execution`` persists
+        that fire row, so a crash between "fire row committed" and
+        "successor's begin_execution committed" leaves a fire row whose
+        consequence was never carried out. Structural, like
+        ``fired_edge_indices``: one row lookup, not a heuristic over
+        sibling timing. Terminal sentinels (``done``/``failed``/
+        ``escalated``) never have execution rows and are excluded —
+        their fire is resolved by the run's own terminal status write,
+        not by scheduling anything."""
+        ...
 
     # -- action journal ------------------------------------------------
     async def journal_begin(
