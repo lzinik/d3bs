@@ -115,6 +115,12 @@ jobs:
   phase5-exit:
     name: phase5 exit harness (hosted multi-tenant)
     runs-on: ubuntu-latest
+    # The harness itself targets well under 4 minutes (C1-C6 plus the
+    # Phase 2 durability section: C3 lease-outlive, H8 mid-fan-out
+    # SIGKILL, H9 heartbeat DB outage, each with its own worker
+    # start/stop churn); this is a generous outer bound for a loaded
+    # runner, not the expected runtime.
+    timeout-minutes: 10
     services:
       postgres:
         image: postgres:17

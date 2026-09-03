@@ -616,27 +616,62 @@ reconciles).
 | LISTEN/NOTIFY relay | Redis pub/sub or SNS fan-out |
 | Postgres itself | RDS |
 
-## Exit criterion (verified 2026-08-26)
+## Exit criterion (verified 2026-08-26; Phase 2 durability section added 2026-09-03)
 
 `scripts/phase5_exit.py` (also `tests/e2e/test_phase5_exit.py`,
 nightly): two tenants provisioned via the admin CLI, **1 serve + 2 real
-worker processes** on a scratch database, then 19 checks — same-named
-tenant-scoped workflows; 8 interleaved HMAC-signed webhook deliveries;
-the dedup matrix (intra-tenant duplicate 409, the same delivery id
-running once per tenant, cross-signed 401, missing-secret 401 with an
-audited miss and no HMAC computed); all runs done with both workers in
-the claim history; **zero audit rows pairing a tenant with another
-tenant's run** and every recorded provider call using its own tenant's
-sentinel token; exactly-one-attempt queue accounting; two concurrent
-resumes producing exactly one drive; cross-tenant 404s everywhere;
-scoped stats; and worker-driven SSE frames arriving through the relay
-with no sentinel token in the raw bytes.
+worker processes** on a scratch database, then the C1-C6 checks —
+same-named tenant-scoped workflows; 8 interleaved HMAC-signed webhook
+deliveries; the dedup matrix (intra-tenant duplicate 409, the same
+delivery id running once per tenant, cross-signed 401, missing-secret
+401 with an audited miss and no HMAC computed); all runs done with both
+workers in the claim history; **zero audit rows pairing a tenant with
+another tenant's run** and every recorded provider call using its own
+tenant's sentinel token; exactly-one-attempt queue accounting; two
+concurrent resumes producing exactly one drive; cross-tenant 404s
+everywhere; scoped stats; and worker-driven SSE frames arriving through
+the relay with no sentinel token in the raw bytes.
+
+A third tenant (`kappa`) and a second, dedicated pair of workers
+then pin the Phase 2 exit criteria — the Phase 0 fixes for C3/H8/H9 —
+at the real-process level (`--skip-phase2` opts out for a quick local
+pass; the nightly job and the pytest wrapper always run it):
+
+- **C3 (lease outlive):** a webhook-triggered run whose agent node
+  runs for ~3x the queue/run lease still dispatches exactly once — the
+  queue event is acked, with its `run_id`, before the run finishes
+  (observed live: acked `done` while the run itself is still
+  `running`), so it can never be re-claimed and re-driven as a
+  duplicate.
+- **H8 (mid-fan-out SIGKILL):** `A->{B,C}`, B fast, C a deliberately
+  slow agent turn; the worker driving C is SIGKILLed while C is
+  in-flight and B has already completed, a replacement worker takes
+  over, and the run completes `done` with D and E (B's and C's
+  respective successors) each executed exactly once — C's own
+  `node_executions` row reaches a terminal status exactly once too,
+  proving the killed worker never got to write its completion. Where
+  the `owner_epoch` column exists (PR 2.1), the check additionally
+  asserts the epoch changed across the kill and reclaim.
+- **H9 (heartbeat DB outage):** one worker's Postgres connections are
+  starved via `pg_terminate_backend` (targeted with `application_name`,
+  set per worker through the DSN) for longer than 3 heartbeat
+  intervals; the worker fail-stops (non-zero exit) within the grace
+  window, the run it was driving is reaped and completed by the other
+  worker exactly once, and the harness's own supervisor restarts a
+  worker so the pool is back to 2.
+
+The C3/H8/H9 nodes reach their delay purely through `scripts/fake_llm.py`
+(a `delay_marker`/`delay_seconds` hook on the fake OpenAI-compatible
+endpoint) — no product-code change was needed to make a node run far
+longer than a lease.
 
 **Adaptation, stated honestly:** synthetic signed payloads + injected
 recording provider fakes + the local `credential_access_audit` table
 stand in for real Jira/GitLab traffic and AWS Secrets Manager access
 auditing. The mechanics of Iter-2 are proven on the local substrate;
-cloud-service isolation is not claimed.
+cloud-service isolation is not claimed. The Phase 2 section's SIGKILL
+and connection-starvation are real (an actual OS process kill, an
+actual Postgres `pg_terminate_backend`), not simulated.
 
 ## Legacy daemon
 
