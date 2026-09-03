@@ -1250,6 +1250,47 @@ def tenant_key_revoke(
     asyncio.run(_run())
 
 
+def _tenant_set_status(tenant_id: str, db_url: str | None, status: str) -> None:
+    async def _run() -> None:
+        from .hosted import tenants as hosted_tenants
+
+        pool = await _tenant_pool(db_url)()
+        try:
+            ok = await hosted_tenants.set_status(pool, tenant_id, status)
+        finally:
+            await pool.close()
+        if not ok:
+            typer.secho(f"no tenant {tenant_id!r}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1)
+        typer.secho(f"tenant {tenant_id} {status}", fg=typer.colors.GREEN)
+
+    asyncio.run(_run())
+
+
+@tenant_app.command("activate")
+def tenant_activate(
+    tenant_id: str = typer.Argument(..., help="Tenant slug, e.g. 'default'."),
+    db_url: str | None = typer.Option(None, "--db-url"),
+) -> None:
+    """Activate a suspended tenant.
+
+    The seeded ``default`` tenant is created suspended with a random
+    webhook token (M7) — run this once to use it for local dogfood.
+    """
+    _tenant_set_status(tenant_id, db_url, "active")
+
+
+@tenant_app.command("suspend")
+def tenant_suspend(
+    tenant_id: str = typer.Argument(...),
+    db_url: str | None = typer.Option(None, "--db-url"),
+) -> None:
+    """Suspend a tenant — blocks its webhook ingress and API-key auth
+    immediately (subject to the ~30s principal-cache SLA on already
+    warm processes; see docs/hosted.md)."""
+    _tenant_set_status(tenant_id, db_url, "suspended")
+
+
 @tenant_app.command("cred-set")
 def tenant_cred_set(
     tenant_id: str = typer.Argument(...),

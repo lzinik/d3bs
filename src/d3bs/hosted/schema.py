@@ -211,10 +211,28 @@ CREATE TABLE IF NOT EXISTS webhook_bindings (
 ALTER TABLE queue_events ADD COLUMN IF NOT EXISTS run_id TEXT;
 """
 
+#: M7: the seeded ``default`` tenant used to ship active with a fixed,
+#: public ``webhook_token='default-local'`` — a valid webhook URL any
+#: reader of this file (or the docs) already knows, live in every fresh
+#: hosted DB. It now seeds ``suspended`` with a random token generated
+#: at init time ($1, from ``secrets.token_urlsafe`` in ``pg.py``) so a
+#: fresh install exposes no usable endpoint until an operator opts in
+#: with ``d3bs tenant activate default`` (or ``create``s a real tenant).
 DEFAULT_TENANT_SEED = """
-INSERT INTO tenants (tenant_id, display_name, webhook_token)
-VALUES ('default', 'Default', 'default-local')
+INSERT INTO tenants (tenant_id, display_name, webhook_token, status)
+VALUES ('default', 'Default', $1, 'suspended')
 ON CONFLICT (tenant_id) DO NOTHING;
+"""
+
+#: Idempotent remediation for a DB seeded before the M7 fix: any
+#: ``default`` tenant still holding the literal ``'default-local'``
+#: token — which only ever got there from the old insecure seed, never
+#: from a real operator action — is rotated to a fresh random token
+#: ($1) and suspended. A no-op once applied (the WHERE clause stops
+#: matching), safe to re-run on every ``init_pg``.
+ROTATE_INSECURE_DEFAULT_TOKEN = """
+UPDATE tenants SET webhook_token = $1, status = 'suspended'
+WHERE tenant_id = 'default' AND webhook_token = 'default-local';
 """
 
 #: Applied by init_pg ONLY when `CREATE EXTENSION vector` succeeded —

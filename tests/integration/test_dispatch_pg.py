@@ -206,8 +206,12 @@ async def test_poison_event_dead_letters(stack: dict[str, Any]) -> None:
             events[0].event_seq, retry_in=timedelta(0), error="map failure"
         )
     assert await queue.claim(owner="w", limit=1, lease=timedelta(seconds=60)) == []
+    # M6: the idempotency key is sha256(raw_body):{workflow_name}, not
+    # the delivery-id header — this fresh scratch DB has exactly one
+    # queued event, so match on tenant instead of the (now absent)
+    # "delivery-poison" substring.
     status = await stack["pool"].fetchval(
-        "SELECT status FROM queue_events WHERE event_id LIKE 'delivery-poison%'"
+        "SELECT status FROM queue_events WHERE tenant_id = 'acme'"
     )
     assert status == "dead"
 
@@ -269,7 +273,12 @@ async def test_platform_fallback_flags_dispatched_run(
     async with httpx.AsyncClient(
         transport=ASGITransport(app=app), base_url="http://t"
     ) as client:
-        raw, headers = _signed(body, "delivery-byo")
+        # M6: the idempotency key is sha256(raw_body) — a byte-identical
+        # replay of `body` (even under a fresh delivery header) now
+        # correctly dedups instead of creating a second run, so this
+        # second delivery needs its own distinct body.
+        body2 = {**body, "pull_request": {"number": 8}}
+        raw, headers = _signed(body2, "delivery-byo")
         resp = await client.post(
             f"/webhooks/github/{stack['webhook_token']}", content=raw, headers=headers
         )
@@ -347,9 +356,12 @@ async def test_slow_run_outlives_queue_lease_without_duplicating(
         again = await queue.claim(owner="w-other", limit=5, lease=timedelta(seconds=60))
         assert again == [], "event was re-claimed while still driving (C3 regression)"
 
+        # M6: event_id is sha256(raw_body):{workflow_name}, not the
+        # delivery-id header — key on tenant_id instead (one row in
+        # this fresh scratch DB).
         row = await stack["pool"].fetchrow(
             "SELECT status, run_id, attempts FROM queue_events"
-            " WHERE event_id LIKE 'delivery-slow%'"
+            " WHERE tenant_id = 'acme'"
         )
         assert row is not None
         assert row["status"] == "done"  # acked well before the drive finished
@@ -404,9 +416,11 @@ async def test_redelivery_with_run_id_adopts_without_duplicating(
     # Simulate redelivery of the already-acked, run_id-bearing row (the
     # module docstring's "something reopened it" case) rather than
     # going through nack, which refuses this on purpose.
+    # M6: event_id is sha256(raw_body):{workflow_name}, not the
+    # delivery-id header — key on tenant_id instead (one row here).
     await stack["pool"].execute(
         "UPDATE queue_events SET status = 'ready', visible_at = now()"
-        " WHERE event_id LIKE 'delivery-redeliver%'"
+        " WHERE tenant_id = 'acme'"
     )
     redelivered = await queue.claim(owner="w2", limit=1, lease=timedelta(seconds=60))
     assert len(redelivered) == 1
@@ -428,6 +442,102 @@ async def test_redelivery_with_run_id_adopts_without_duplicating(
     assert len(runs) == 1
     execs = await app.state.base_store.scoped("acme").list_executions(first.run_id)
     assert [(e.node_id, e.status) for e in execs] == [("check", "ok")]
+
+
+async def test_fresh_db_default_tenant_seeded_suspended(pg_dsn: str) -> None:
+    """M7: a fresh hosted DB must not expose a usable 'default' webhook
+    endpoint — the old seed was active with the fixed, public literal
+    token 'default-local'."""
+    from d3bs.hosted.pg import create_pool, init_pg
+
+    pool = await create_pool(pg_dsn)
+    try:
+        await init_pg(pool)
+        row = await pool.fetchrow(
+            "SELECT status, webhook_token FROM tenants WHERE tenant_id = 'default'"
+        )
+    finally:
+        await pool.close()
+    assert row is not None
+    assert row["status"] == "suspended"
+    assert row["webhook_token"] != "default-local"
+    assert len(row["webhook_token"]) >= 16
+
+
+async def test_replay_with_different_delivery_header_dedups(
+    stack: dict[str, Any]
+) -> None:
+    """M6: the idempotency key is sha256(raw_body), not the (unsigned)
+    delivery-id header — a captured valid delivery replayed with a
+    fresh header value must dedup, not create a second run."""
+    app = stack["app"]
+    auth = {"Authorization": f"Bearer {stack['token']}"}
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://t"
+    ) as client:
+        resp = await client.put(
+            "/api/workflows/pr_triage", headers=auth, json={"yaml": WF_YAML}
+        )
+        assert resp.status_code == 200
+        body = {"action": "opened", "pull_request": {"number": 17},
+                "repository": {"full_name": "acme/web"}}
+        raw, headers1 = _signed(body, "delivery-original")
+        first = await client.post(
+            f"/webhooks/github/{stack['webhook_token']}", content=raw, headers=headers1
+        )
+        assert first.status_code == 200
+
+        # Same body, "redelivered" with a DIFFERENT delivery id — the
+        # kind of thing a provider does on its own retry, and exactly
+        # what an attacker replaying a captured delivery would send.
+        _, headers2 = _signed(body, "delivery-replayed")
+        second = await client.post(
+            f"/webhooks/github/{stack['webhook_token']}", content=raw, headers=headers2
+        )
+        assert second.status_code == 409
+
+    rows = await stack["pool"].fetch(
+        "SELECT event_id FROM queue_events WHERE tenant_id = 'acme'"
+    )
+    assert len(rows) == 1
+
+
+async def test_webhook_secret_audit_only_on_verified_success(
+    stack: dict[str, Any]
+) -> None:
+    """M7: the signature-secret lookup itself must not write an audit
+    row (hit or miss) — only a successfully-verified delivery does,
+    exactly once, via ``audit_verified``."""
+    app = stack["app"]
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://t"
+    ) as client:
+        body = {"action": "opened", "pull_request": {"number": 3},
+                "repository": {"full_name": "acme/web"}}
+        raw, bad_headers = _signed(body, "delivery-bad")
+        bad_headers["X-Hub-Signature-256"] = "sha256=" + "0" * 64
+        bad = await client.post(
+            f"/webhooks/github/{stack['webhook_token']}", content=raw, headers=bad_headers
+        )
+        assert bad.status_code == 401
+
+        good_raw, good_headers = _signed(body, "delivery-good")
+        good = await client.post(
+            f"/webhooks/github/{stack['webhook_token']}",
+            content=good_raw,
+            headers=good_headers,
+        )
+        assert good.status_code == 200
+
+    # Two POSTs (one rejected, one verified) against this route must
+    # leave exactly one audit row for it — from the successful one.
+    audit = await stack["pool"].fetch(
+        "SELECT found FROM credential_access_audit"
+        " WHERE tenant_id = 'acme' AND key = 'webhook.github.secret'"
+        " AND accessor = 'webhook'"
+    )
+    assert len(audit) == 1
+    assert audit[0]["found"] is True
 
 
 SECRET_WF_YAML = """\

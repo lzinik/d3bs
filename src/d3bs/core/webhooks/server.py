@@ -10,11 +10,13 @@ Creates a testable FastAPI app that:
 from __future__ import annotations
 
 import hmac
+import json
 import logging
 import os
 from typing import Any
 
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 
 from ..config import DevflowConfig
 from ..idempotency import IdempotencyStore
@@ -24,11 +26,13 @@ from .gitlab_handler import (
     GitLabTokenError,
     GitLabWebhookError,
     parse_gitlab_webhook,
+    verify_gitlab_token,
 )
 from .jira_handler import (
     JiraSignatureError,
     JiraWebhookError,
     parse_jira_webhook,
+    verify_jira_signature,
 )
 
 _log = logging.getLogger(__name__)
@@ -178,19 +182,26 @@ def create_webhook_app(
     @app.post("/webhooks/jira")
     async def webhook_jira(request: Request) -> Response:
         raw_body = await request.body()
-        payload: dict = {}
-        try:
-            import json
-            payload = json.loads(raw_body)
-        except Exception:
-            return Response(
-                content='{"error": "invalid JSON"}',
-                status_code=400,
-                media_type="application/json",
-            )
-
         jira_cfg = app.state.config.providers.get("jira")
         secret = (jira_cfg.webhook_secret if jira_cfg else None) or ""
+        signature_header = request.headers.get("X-Hub-Signature-256", "")
+
+        # L4: verify the signature against the RAW bytes BEFORE parsing
+        # any JSON out of an unauthenticated body — an attacker who
+        # can't produce a valid signature should never learn anything
+        # about how their payload was (mis)parsed.
+        try:
+            verify_jira_signature(raw_body, signature_header, secret)
+        except JiraSignatureError as e:
+            _log.warning("Jira signature error: %s", e)
+            return JSONResponse(
+                {"error": "unauthorized", "detail": str(e)}, status_code=401
+            )
+
+        try:
+            payload: dict = json.loads(raw_body)
+        except Exception:
+            return JSONResponse({"error": "invalid JSON"}, status_code=400)
 
         # Derive repo info from gitlab config
         gitlab_cfg = app.state.config.providers.get("gitlab")
@@ -205,25 +216,22 @@ def create_webhook_app(
             event = parse_jira_webhook(
                 payload,
                 webhook_secret=secret,
-                signature_header=request.headers.get("X-Hub-Signature-256", ""),
+                signature_header=signature_header,
                 payload_bytes=raw_body,
                 event_id_header=request.headers.get("X-Atlassian-Webhook-Identifier"),
                 repo_path=repo_path,
                 repo_host=repo_host,
             )
         except JiraSignatureError as e:
+            # Already verified above; kept for defense-in-depth only.
             _log.warning("Jira signature error: %s", e)
-            return Response(
-                content=f'{{"error": "unauthorized", "detail": "{e}"}}',
-                status_code=401,
-                media_type="application/json",
+            return JSONResponse(
+                {"error": "unauthorized", "detail": str(e)}, status_code=401
             )
         except JiraWebhookError as e:
             _log.info("Jira webhook parse/filter: %s", e)
-            return Response(
-                content=f'{{"error": "bad_request", "detail": "{e}"}}',
-                status_code=400,
-                media_type="application/json",
+            return JSONResponse(
+                {"error": "bad_request", "detail": str(e)}, status_code=400
             )
 
         return await _dedup_and_enqueue(event, app.state.queue, app.state.idempotency)
@@ -233,40 +241,41 @@ def create_webhook_app(
     @app.post("/webhooks/gitlab")
     async def webhook_gitlab(request: Request) -> Response:
         raw_body = await request.body()
-        payload: dict = {}
-        try:
-            import json
-            payload = json.loads(raw_body)
-        except Exception:
-            return Response(
-                content='{"error": "invalid JSON"}',
-                status_code=400,
-                media_type="application/json",
-            )
-
         gitlab_cfg = app.state.config.providers.get("gitlab")
         secret = (gitlab_cfg.webhook_secret if gitlab_cfg else None) or ""
+        token_header = request.headers.get("X-Gitlab-Token", "")
+
+        # L4: verify BEFORE parsing JSON — same reasoning as Jira above.
+        try:
+            verify_gitlab_token(token_header, secret)
+        except GitLabTokenError as e:
+            _log.warning("GitLab token error: %s", e)
+            return JSONResponse(
+                {"error": "unauthorized", "detail": str(e)}, status_code=401
+            )
+
+        try:
+            payload: dict = json.loads(raw_body)
+        except Exception:
+            return JSONResponse({"error": "invalid JSON"}, status_code=400)
 
         try:
             event = parse_gitlab_webhook(
                 payload,
                 webhook_secret=secret,
-                token_header=request.headers.get("X-Gitlab-Token", ""),
+                token_header=token_header,
                 event_id_header=request.headers.get("X-Gitlab-Event-UUID"),
             )
         except GitLabTokenError as e:
+            # Already verified above; kept for defense-in-depth only.
             _log.warning("GitLab token error: %s", e)
-            return Response(
-                content=f'{{"error": "unauthorized", "detail": "{e}"}}',
-                status_code=401,
-                media_type="application/json",
+            return JSONResponse(
+                {"error": "unauthorized", "detail": str(e)}, status_code=401
             )
         except GitLabWebhookError as e:
             _log.info("GitLab webhook parse/filter: %s", e)
-            return Response(
-                content=f'{{"error": "bad_request", "detail": "{e}"}}',
-                status_code=400,
-                media_type="application/json",
+            return JSONResponse(
+                {"error": "bad_request", "detail": str(e)}, status_code=400
             )
 
         return await _dedup_and_enqueue(event, app.state.queue, app.state.idempotency)
@@ -280,23 +289,13 @@ async def _dedup_and_enqueue(
     idempotency: IdempotencyStore,
 ) -> Response:
     """Check idempotency, enqueue if new, return appropriate HTTP response."""
-    import json
-
     is_new = await idempotency.check_and_mark(event.event_id)
     if not is_new:
         _log.info("Duplicate event %s; ignoring.", event.event_id)
-        return Response(
-            content=json.dumps(
-                {"status": "duplicate", "event_id": event.event_id}
-            ),
-            status_code=409,
-            media_type="application/json",
+        return JSONResponse(
+            {"status": "duplicate", "event_id": event.event_id}, status_code=409
         )
 
     await queue.put(event)
     _log.info("Queued event %s (%s)", event.event_id, event.event_type)
-    return Response(
-        content=json.dumps({"status": "queued", "event_id": event.event_id}),
-        status_code=200,
-        media_type="application/json",
-    )
+    return JSONResponse({"status": "queued", "event_id": event.event_id}, status_code=200)

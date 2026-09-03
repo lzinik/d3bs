@@ -118,6 +118,25 @@ async def revoke_key(pool: asyncpg.Pool, key_id: str) -> bool:
     return row is not None
 
 
+async def set_status(pool: asyncpg.Pool, tenant_id: str, status: str) -> bool:
+    """Activate or suspend a tenant.
+
+    Used by ``d3bs tenant activate|suspend`` — notably to bring the
+    seeded ``default`` tenant (created ``status='suspended'`` since the
+    M7 fix — see ``schema.py``) into use for local dogfood, or to pull
+    a tenant's webhook ingress + API-key auth immediately (both fail
+    closed on any status other than ``'active'``).
+    """
+    if status not in ("active", "suspended"):
+        raise ValueError(f"status must be 'active' or 'suspended', got {status!r}")
+    row = await pool.fetchval(
+        "UPDATE tenants SET status = $1 WHERE tenant_id = $2 RETURNING tenant_id",
+        status,
+        tenant_id,
+    )
+    return row is not None
+
+
 @dataclass(frozen=True)
 class VerifiedKey:
     tenant_id: str

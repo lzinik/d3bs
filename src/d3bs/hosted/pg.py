@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import logging
+import secrets
 
 import asyncpg
 
-from .schema import DEFAULT_TENANT_SEED, SCHEMA, SCHEMA_VERSION, VECTOR_SCHEMA
+from .schema import (
+    DEFAULT_TENANT_SEED,
+    ROTATE_INSECURE_DEFAULT_TOKEN,
+    SCHEMA,
+    SCHEMA_VERSION,
+    VECTOR_SCHEMA,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -43,7 +50,13 @@ async def init_pg(pool: asyncpg.Pool) -> None:
                 await conn.execute(
                     "INSERT INTO schema_version (version) VALUES ($1)", SCHEMA_VERSION
                 )
-            await conn.execute(DEFAULT_TENANT_SEED)
+            # M7: a fresh DB gets a suspended `default` tenant with a
+            # random token (never active/predictable); a DB seeded
+            # before this fix, still holding the old public literal,
+            # gets rotated + suspended the same way. Both are no-ops
+            # once applied.
+            await conn.execute(DEFAULT_TENANT_SEED, secrets.token_urlsafe(24))
+            await conn.execute(ROTATE_INSECURE_DEFAULT_TOKEN, secrets.token_urlsafe(24))
             # pgvector is optional: without it the context store stays
             # lexical (retrieval degrades transparently).
             try:

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Request
+from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 
 from ..agents import BUILTIN_AGENTS
 from ..core.log import log_event
@@ -29,6 +30,57 @@ from .auth import Principal, load_or_create_token, require_token
 from .events import EventBus, install_handler, remove_handler
 
 _log = logging.getLogger(__name__)
+
+#: M7: `request.body()` had no cap anywhere — a POST with a
+#: multi-gigabyte body was read fully into memory before any handler
+#: (webhook signature check included) got a chance to reject it.
+#: `/webhooks/*` is unauthenticated until the signature check passes,
+#: so it gets the tighter cap; `/api/*` gets a larger, operator-tunable
+#: default (workflow YAML documents can be sizeable). Both are enforced
+#: BEFORE a route reads the body — via Content-Length up front, and by
+#: counting bytes as they stream in for chunked/lying requests.
+_DEFAULT_MAX_BODY_BYTES = int(os.environ.get("D3BS_MAX_BODY_BYTES", 4 * 1024 * 1024))
+_WEBHOOK_MAX_BODY_BYTES = int(
+    os.environ.get("D3BS_WEBHOOK_MAX_BODY_BYTES", 2 * 1024 * 1024)
+)
+
+
+class _PathAwareBodyLimitMiddleware:
+    """Per-path-prefix body-size cap, built on Starlette's own
+    ``RequestBodyLimitMiddleware``.
+
+    FastAPI's constructor does not forward ``max_body_size`` to
+    Starlette (it lands unused in ``self.extra``), and a single
+    app-wide limit can't give ``/webhooks/*`` a tighter cap than
+    ``/api/*`` anyway. This wraps the same inner ASGI app twice — once
+    per limit — and picks by ``scope["path"]`` at request time. Each
+    ``RequestBodyLimitMiddleware`` instance is stateless between calls
+    (its per-request bookkeeping lives in a fresh internal responder),
+    so reusing the two wrapped instances across concurrent requests is
+    safe.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        default_limit: int,
+        path_limits: tuple[tuple[str, int], ...] = (),
+    ) -> None:
+        self._default = RequestBodyLimitMiddleware(app, max_body_size=default_limit)
+        self._overrides = [
+            (prefix, RequestBodyLimitMiddleware(app, max_body_size=limit))
+            for prefix, limit in path_limits
+        ]
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            for prefix, wrapped in self._overrides:
+                if path.startswith(prefix):
+                    await wrapped(scope, receive, send)
+                    return
+        await self._default(scope, receive, send)
 
 
 def _version() -> str:
@@ -211,7 +263,20 @@ def create_app(
             await asyncio.gather(relay_task, return_exceptions=True)
             await base_store.close()
 
-    app = FastAPI(title="d3bs", version=_version(), lifespan=lifespan)
+    # L5: OpenAPI/Swagger/ReDoc were unauthenticated in both modes. Serve
+    # mode is the multi-tenant hosted one — the full route/schema map is
+    # real reconnaissance value to an anonymous caller — so it's off
+    # there by default. Web mode keeps docs on: it's single-tenant,
+    # loopback-bound by default (`d3bs web`'s own contract), and the
+    # docs are useful during local/self-hosted development; unlike
+    # `serve`, disabling it would be a surprising regression for the
+    # audience that actually uses them.
+    docs_kwargs: dict[str, Any] = (
+        {"docs_url": None, "redoc_url": None, "openapi_url": None}
+        if mode == "serve"
+        else {}
+    )
+    app = FastAPI(title="d3bs", version=_version(), lifespan=lifespan, **docs_kwargs)
     app.state.mode = mode
 
     allow_origin = os.environ.get("D3BS_WEB_ALLOW_ORIGIN")
@@ -226,6 +291,15 @@ def create_app(
             allow_methods=["*"],
             allow_headers=["Authorization", "Content-Type"],
         )
+
+    # Added last so it wraps everything else (CORS included) — a
+    # malicious body should never even reach a route or another
+    # middleware's logic. Applies in both modes.
+    app.add_middleware(
+        _PathAwareBodyLimitMiddleware,
+        default_limit=_DEFAULT_MAX_BODY_BYTES,
+        path_limits=(("/webhooks/", _WEBHOOK_MAX_BODY_BYTES),),
+    )
 
     @app.get("/api/health")
     async def health(request: Request) -> dict[str, str]:

@@ -25,7 +25,17 @@ flowing through the same code paths.
 - **API keys**: `d3bs_<key_id>_<secret>`. Lookup by public `key_id`,
   sha256(secret) compared constant-time; revocation and tenant
   suspension fail closed. Verified principals are cached ~30s
-  in-process (revocation is eventually consistent within that window).
+  in-process, keyed by `sha256(token)` (not the plaintext bearer
+  token). `d3bs tenant key-revoke`/`suspend` run out-of-process (the
+  CLI, against a separate `d3bs serve`) and never see a warm process's
+  cache, so **that 30s window is the revocation SLA** on every pod
+  serving traffic at revocation time — not a bug, and not shrinkable
+  without a shared invalidation channel (out of scope here). A
+  same-process caller that does hold the plaintext token can drop its
+  cache entry immediately via `api.auth.invalidate_principal_cache`.
+- `d3bs tenant activate|suspend <tenant_id>` flip a tenant's status
+  directly (see "Webhook ingress" below for why `activate` matters on
+  a fresh install).
 - **Scoped stores**: every request's store view is
   `base_store.scoped(principal.tenant_id)` — a foreign `run_id` probe
   returns nothing, so cross-tenant access surfaces as 404 through the
@@ -52,9 +62,14 @@ scope** and loss makes stored credentials unreadable). Recognized keys:
 
 **Every** `set`/`resolve`/`delete` — including misses — writes a row to
 `credential_access_audit` (tenant, key, accessor, run_id when driving,
-found). That table is the local stand-in for "audit Secrets Manager
-access" in the Phase 5 exit criterion: the proof that each run resolved
-only its own tenant's credentials.
+found), with one deliberate exception: the webhook route resolves the
+per-provider signing secret with `audit=False` (it runs on every
+unauthenticated POST, so auditing it unconditionally would let anyone
+with a tenant's webhook URL fill the table for free) and instead writes
+one row itself, via `audit_verified`, only once a signature actually
+checks out. That table is the local stand-in for "audit Secrets Manager
+access" in the Phase 5 exit criterion: the proof that each run — or
+verified webhook delivery — resolved only its own tenant's credentials.
 
 Per-run runtimes (`tenant_runtime.py`) are built fresh for each drive —
 deliberately not cached — so the audit trail is truthful per run.
@@ -146,6 +161,59 @@ PR that introduced this section for the exact reason (a shared
 construction factory used by both the trusted self-hosted CLI path and
 the untrusted per-tenant path, with no existing seam to distinguish
 them without changing files outside this PR's scope).
+
+## Webhook ingress
+
+`POST /webhooks/{provider}/{tenant_token}` (`github`, `gitlab`, `jira`)
+authenticates by the URL token, not an API key, so the ingress path
+gets its own hardening on top of the shared credential-store and
+tenant-status checks:
+
+- **Body size**: capped at 2 MB (`D3BS_WEBHOOK_MAX_BODY_BYTES`) by a
+  global middleware in `api/app.py`, enforced before any handler reads
+  a byte — from `Content-Length` up front, and by counting bytes as
+  they arrive for chunked/lying requests. `/api/*` gets a separate,
+  larger default (4 MB, `D3BS_MAX_BODY_BYTES`).
+- **Order of operations**: resolve tenant by URL token → check
+  `status='active'` → check the per-token rate limit → resolve the
+  provider secret (unaudited) → verify the signature/token → **only
+  then** write the one audit row for this route, and read/parse the
+  body's JSON.
+- **Rate limiting**: failed signature attempts increment an in-memory,
+  per-token counter (`D3BS_WEBHOOK_RATE_LIMIT`, default 30/min,
+  `D3BS_WEBHOOK_RATE_LIMIT_WINDOW_SECONDS` default 60) → 429 once
+  tripped. Per-process only — a fleet of API pods each enforce this
+  independently, so the effective ceiling scales with pod count.
+- **Replay/idempotency**: the queue's dedup key is
+  `sha256(raw_body):{workflow_name}`, not the provider's delivery-id
+  header — GitHub's and Jira's HMAC covers only the body and GitLab's
+  token covers nothing at all, so a captured valid delivery replayed
+  with a fresh header value used to create a new run every time. The
+  header is now stored as advisory metadata on the queued event only.
+  Jira additionally carries a signed `timestamp` in the body; deliveries
+  older than `D3BS_JIRA_WEBHOOK_MAX_AGE_SECONDS` (default 300s) are
+  rejected as stale. GitHub and GitLab send nothing equivalent the
+  signature covers — not implemented for those two, documented here
+  instead.
+- **Default tenant**: the seeded `default` tenant is created
+  `status='suspended'` with a random `webhook_token` generated at
+  `init_pg` time (previously: active, with the fixed, public token
+  `'default-local'` — a valid webhook URL anyone reading this repo
+  already knew, live in every fresh hosted DB). A DB seeded before this
+  fix has its `default` tenant rotated + suspended the same way,
+  idempotently, on the next `init_pg`. Run `d3bs tenant activate
+  default` to use it for local dogfood, or `d3bs tenant create` a real
+  tenant instead.
+
+## OpenAPI / Swagger
+
+`docs_url`/`redoc_url`/`openapi_url` are all `None` under `d3bs serve`
+— the full route/schema map is real reconnaissance value to an
+anonymous caller against a multi-tenant hosted instance. `d3bs web`
+keeps them on (default FastAPI paths): it's single-tenant, loopback-
+bound by default, and the docs are useful during local development —
+turning them off there would be a surprising regression for the
+audience that actually uses them.
 
 ## Managed inference (metering, billing + platform fallback)
 

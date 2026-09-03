@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import stat
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -12,7 +13,13 @@ import pytest
 from httpx import ASGITransport
 
 from d3bs.api import create_app
-from d3bs.api.auth import load_or_create_token, token_path
+from d3bs.api.auth import (
+    Principal,
+    _cache_key,
+    invalidate_principal_cache,
+    load_or_create_token,
+    token_path,
+)
 from d3bs.core.config import DevflowConfig
 from d3bs.core.workflow.actions import ActionRegistry
 from d3bs.workflow_runtime import build_runtime
@@ -89,3 +96,83 @@ async def test_token_falls_back_to_state_file(tmp_path: Path) -> None:
                 "/api/me", headers={"Authorization": f"Bearer {stored}"}
             )
             assert resp.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# L6: serve-mode principal cache — keyed by sha256(token), invalidatable
+# in-process. Exercised directly against the cache dict + helpers rather
+# than through `_verify_serve_token` (which lazily imports
+# `d3bs.hosted.tenants` — tests/unit must not pull that in; CI's unit leg
+# has no postgres extra). See tests/integration for the end-to-end path.
+# ---------------------------------------------------------------------------
+
+def test_principal_cache_keyed_by_hash_not_plaintext() -> None:
+    token = "d3bs_abc123_supersecrettoken"  # gitleaks:allow — fixture value
+    principal = Principal(tenant_id="acme", tenant_name="Acme", key_id="abc123")
+    cache: dict[str, tuple[Principal, float]] = {
+        _cache_key(token): (principal, time.monotonic() + 30)
+    }
+
+    assert token not in cache  # the plaintext token is never a key
+    assert _cache_key(token) in cache
+    assert cache[_cache_key(token)][0] == principal
+
+
+def test_invalidate_principal_cache_drops_entry() -> None:
+    class _State:
+        pass
+
+    token = "d3bs_abc123_supersecrettoken"  # gitleaks:allow — fixture value
+    principal = Principal(tenant_id="acme", tenant_name="Acme", key_id="abc123")
+    state = _State()
+    state.principal_cache = {_cache_key(token): (principal, time.monotonic() + 30)}  # type: ignore[attr-defined]
+
+    invalidate_principal_cache(state, token)
+
+    assert state.principal_cache == {}  # type: ignore[attr-defined]
+
+
+def test_invalidate_principal_cache_leaves_other_entries(tmp_path: Path) -> None:
+    class _State:
+        pass
+
+    keep_token, drop_token = "keep-me-0123456789", "drop-me-0123456789"
+    principal = Principal(tenant_id="acme", tenant_name="Acme", key_id="k")
+    state = _State()
+    state.principal_cache = {  # type: ignore[attr-defined]
+        _cache_key(keep_token): (principal, time.monotonic() + 30),
+        _cache_key(drop_token): (principal, time.monotonic() + 30),
+    }
+
+    invalidate_principal_cache(state, drop_token)
+
+    assert set(state.principal_cache) == {_cache_key(keep_token)}  # type: ignore[attr-defined]
+
+
+def test_invalidate_principal_cache_noop_without_cache_attr() -> None:
+    class _State:
+        pass
+
+    invalidate_principal_cache(_State(), "whatever")  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# L5: OpenAPI/Swagger/ReDoc — off by default in serve mode, unchanged
+# (on) in web mode. `create_app(mode="serve", ...)` builds fine without a
+# real Postgres connection as long as the lifespan is never entered —
+# these routes are static schema/doc pages, resolved before any DB call.
+# ---------------------------------------------------------------------------
+
+async def test_openapi_disabled_in_serve_mode() -> None:
+    app = create_app(mode="serve", db_url="postgresql://unused/db")
+    async with make_client(app) as client:
+        assert (await client.get("/openapi.json")).status_code == 404
+        assert (await client.get("/docs")).status_code == 404
+        assert (await client.get("/redoc")).status_code == 404
+
+
+async def test_openapi_enabled_in_web_mode(tmp_path: Path) -> None:
+    app = create_app(runtime_builder=make_runtime_builder(tmp_path), token=TOKEN)
+    async with make_client(app) as client:
+        resp = await client.get("/openapi.json")
+    assert resp.status_code == 200

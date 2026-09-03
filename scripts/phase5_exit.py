@@ -347,16 +347,20 @@ async def main() -> int:
                 f"/webhooks/github/{hooks['globex']}", content=raw, headers=headers)
             check("cross-signed delivery rejected 401", cross.status_code == 401)
 
-            # provider with no stored secret → 401 + audited miss, no HMAC
+            # provider with no stored secret → 401, fail-secure, no HMAC —
+            # and, since Phase 1 (M7), NO audit row: the signature-secret
+            # lookup on this route runs unaudited on every unauthenticated
+            # POST (hit or miss) precisely so a miss storm can't fill
+            # credential_access_audit for free. Only a verified success
+            # writes one (see the C3 section below).
             raw, headers = sign(shared_body, "irrelevant", "dl-nosecret")
             nosec = await client.post(
                 f"/webhooks/gitlab/{hooks['acme']}", content=raw, headers=headers)
-            miss = await pool.fetchval(
+            unaudited_miss = await pool.fetchval(
                 "SELECT COUNT(*) FROM credential_access_audit"
-                " WHERE tenant_id='acme' AND key='webhook.gitlab.secret'"
-                " AND event='resolve' AND found=false")
-            check("missing secret: 401 + audited miss (fail-secure, no HMAC)",
-                  nosec.status_code == 401 and int(miss) >= 1)
+                " WHERE tenant_id='acme' AND key='webhook.gitlab.secret'")
+            check("missing secret: 401, fail-secure, no HMAC, no audit row (M7)",
+                  nosec.status_code == 401 and int(unaudited_miss) == 0)
 
             # ---- C3: all runs done across BOTH workers; audit isolation
             print("== C3: drive to done; credential isolation ==")

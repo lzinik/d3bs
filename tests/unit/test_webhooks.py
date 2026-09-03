@@ -346,9 +346,36 @@ class TestWebhookServer:
         assert resp.status_code == 401
 
     def test_jira_invalid_json_400(self, client):
+        """Invalid JSON is still surfaced as 400 — but only once the
+        signature has already checked out (L4: verify-before-parse)."""
+        body = b"not json {{{"
+        secret = "jira-secret"
+        resp = client.post(
+            "/webhooks/jira",
+            content=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Hub-Signature-256": _jira_sig(body, secret),
+            },
+        )
+        assert resp.status_code == 400
+
+    def test_jira_unsigned_invalid_json_401_not_400(self, client):
+        """L4: verify BEFORE parse — an unsigned/unauthenticated
+        request must 401 even when its body isn't valid JSON. No JSON
+        parse ever happens for a caller that can't produce a valid
+        signature."""
         resp = client.post(
             "/webhooks/jira",
             content=b"not json {{{",
             headers={"Content-Type": "application/json"},
         )
-        assert resp.status_code == 400
+        assert resp.status_code == 401
+
+    def test_gitlab_unsigned_invalid_json_401_not_400(self, client):
+        resp = client.post(
+            "/webhooks/gitlab",
+            content=b"not json {{{",
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 401
