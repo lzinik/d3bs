@@ -118,7 +118,7 @@ async def test_relay_reconnect_snapshot_marks_terminal_runs(
     await pg_store.create_run(
         run_id="r-done", workflow_name="wf", doc_json="{}", trigger={}
     )
-    await pg_store.set_run_status("r-done", "done")
+    await pg_store.set_run_status("r-done", "done", epoch=0)
     bus = EventBus()
     queue = bus.subscribe("r-done")
     relay = NotifyRelay(pg_dsn, bus, store=pg_store)

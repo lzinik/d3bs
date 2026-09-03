@@ -83,11 +83,50 @@ async def test_heartbeat_renews_only_own_runs(pg_store, pool) -> None:  # type: 
     theirs = await claim_due_runs(pool, owner="w-2", limit=1)
     assert len(mine) == 1 and len(theirs) == 1
 
+    # epoch=0: these runs were only ever created (_park_due -> _mk_run)
+    # and lease-claimed — nothing has called engine.resume() to acquire
+    # (bump) owner_epoch, so 0 is their only possible current value.
     renewed = await heartbeat(
-        pool, owner="w-1", run_ids=[mine[0].run_id, theirs[0].run_id]
+        pool, owner="w-1", runs={mine[0].run_id: 0, theirs[0].run_id: 0}
     )
     # only the run w-1 owns renews; the other id signals lost ownership
     assert renewed == {mine[0].run_id}
+
+
+async def test_heartbeat_refuses_renewal_when_epoch_has_moved_on(
+    pg_store, pool
+) -> None:  # type: ignore[no-untyped-def]
+    """Phase 2.1: a reaped worker's heartbeat must not resurrect its
+    lease. ``owner_id`` alone is not enough — the reaper clears it, but
+    a worker whose heartbeat is merely slow (not dead) can still hold a
+    stale local belief about which epoch it acquired. If some later
+    ``acquire_run`` bumped ``owner_epoch`` since (a new owner's
+    ``engine.resume()``), the renewal must exclude that run — exactly
+    like an ordinary ownership loss — even if ``owner_id`` still
+    happens to read back as this worker's (e.g. reaped, then reclaimed
+    by ANOTHER worker who has not yet driven far enough to change
+    owner_id... the epoch is the authoritative signal, not owner_id
+    alone)."""
+    await _park_due(pg_store, pool, "acquired")
+    claimed = await claim_due_runs(pool, owner="w-1", limit=1)
+    assert len(claimed) == 1
+    # Simulate this worker's engine having acquired epoch 0 -> 1 at the
+    # start of its drive (what the `on_acquired` callback captures)...
+    await pool.execute(
+        "UPDATE workflow_runs SET owner_epoch = 1 WHERE run_id = 'acquired'"
+    )
+    # ...then a reap + reclaim bumps it again, to 2, while this
+    # worker's heartbeat still believes it holds epoch 1.
+    await pool.execute(
+        "UPDATE workflow_runs SET owner_epoch = 2, owner_id = 'w-1'"
+        " WHERE run_id = 'acquired'"
+    )
+    renewed = await heartbeat(pool, owner="w-1", runs={"acquired": 1})
+    assert renewed == set()  # excluded — epoch mismatch, not just owner_id
+    # the CURRENT epoch renews fine (proving the row itself is healthy;
+    # only the STALE epoch's renewal is refused).
+    renewed = await heartbeat(pool, owner="w-1", runs={"acquired": 2})
+    assert renewed == {"acquired"}
 
 
 async def test_release_and_reclaim(pg_store, pool) -> None:  # type: ignore[no-untyped-def]

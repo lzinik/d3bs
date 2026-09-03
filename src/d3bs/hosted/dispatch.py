@@ -135,6 +135,11 @@ async def dispatch_event(
     owner: str,
     lease: timedelta = DEFAULT_LEASE,
     on_run_started: Callable[[str, object], Awaitable[None]] | None = None,
+    #: Phase 2.1: forwarded straight to `engine.resume()`'s own
+    #: `on_acquired` — fires the instant the drive below acquires this
+    #: run's owner_epoch, so the caller (the worker) can start
+    #: heartbeat-renewing it without waiting for the whole drive.
+    on_acquired: Callable[[int], None] | None = None,
 ) -> DispatchResult:
     """``on_run_started(run_id, runtime)`` fires after the run row is
     created, leased, and the event acked — the worker's hook for
@@ -225,8 +230,13 @@ async def dispatch_event(
             detail = await billing.quota_error_if_exhausted(event.tenant_id)
             if detail is not None:
                 now = datetime.now(UTC)
+                # epoch=0: this row was just INSERTed by create_leased_run
+                # above (fresh run_id, invisible to anything else until
+                # queue.ack just ran) and has not been through
+                # engine.resume()'s acquire yet — 0 is its only possible
+                # current owner_epoch.
                 await base_store.park_run(
-                    run_id, wake_at=next_reset(now), reason=quota_reason(now)
+                    run_id, wake_at=next_reset(now), reason=quota_reason(now), epoch=0
                 )
                 log_event(
                     _log, logging.INFO, "dispatch.run_quota_parked",
@@ -240,7 +250,7 @@ async def dispatch_event(
         # on it) — resume() picks that up via the same crash-window-zero
         # path a reaped/reclaimed run uses, i.e. exactly how the worker
         # drives every OTHER claimed run.
-        handle = await runtime.engine.resume(run_id)
+        handle = await runtime.engine.resume(run_id, on_acquired=on_acquired)
         return DispatchResult(run_id=run_id, status=handle.status)
     finally:
         await runtime.aclose()

@@ -387,7 +387,11 @@ async def test_sse_heartbeat_rechecks_status_and_ends_stream(
                 await asyncio.wait_for(_read_frames(lines_iter, until="heartbeat"), 5)
                 # No `workflow.complete` event is ever published for this
                 # transition — the fallback must not depend on the bus.
-                await app.state.runtime.store.set_run_status(run_id, "done")
+                # epoch=1: engine.execute() above acquired (bumped 0->1)
+                # before parking, so 1 is the run's current owner_epoch.
+                await app.state.runtime.store.set_run_status(
+                    run_id, "done", epoch=1
+                )
                 frames = await asyncio.wait_for(
                     _read_frames(lines_iter, until="done"), 5
                 )

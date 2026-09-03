@@ -214,10 +214,13 @@ async def test_read_path_redacts_non_pattern_tenant_token(
     await scoped.create_run(
         run_id=run_id, workflow_name="wf", doc_json="{}", trigger={}
     )
-    seq = await scoped.begin_execution(run_id=run_id, node_id="check", node_kind="action")
+    seq = await scoped.begin_execution(
+        run_id=run_id, node_id="check", node_kind="action", epoch=0
+    )
     await scoped.complete_execution(
         run_id, seq, status="failed",
         error=f"401 from jira: token {SECRET} rejected",
+        epoch=0,
     )
     # The run row itself has its own status, separate from the
     # execution's — `complete_execution` only touches `node_executions`.
@@ -230,7 +233,7 @@ async def test_read_path_redacts_non_pattern_tenant_token(
     # response that never finishes. Mark the run terminal so the SSE
     # generator's `if run.status in TERMINAL_STATUSES: ...; return`
     # fires right after the snapshot frame.
-    await scoped.set_run_status(run_id, "failed", reason="test")
+    await scoped.set_run_status(run_id, "failed", reason="test", epoch=0)
 
     async with _client(serve_app) as client:
         resp = await client.get(
@@ -260,10 +263,11 @@ async def test_read_path_redacts_non_pattern_tenant_token(
         run_id=g_run_id, workflow_name="wf", doc_json="{}", trigger={}
     )
     g_seq = await globex_scoped.begin_execution(
-        run_id=g_run_id, node_id="check", node_kind="action"
+        run_id=g_run_id, node_id="check", node_kind="action", epoch=0
     )
     await globex_scoped.complete_execution(
-        g_run_id, g_seq, status="failed", error=f"leaked {SECRET} unexpectedly"
+        g_run_id, g_seq, status="failed", error=f"leaked {SECRET} unexpectedly",
+        epoch=0,
     )
     async with _client(serve_app) as client:
         resp = await client.get(

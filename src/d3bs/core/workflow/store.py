@@ -11,13 +11,24 @@ Design rules (see the Phase 1 plan):
 - ``workflow_runs.doc_json`` snapshots the full document — resume never
   re-reads doc files.
 - Channels, frontier, and limit counters are **derived** from
-  ``node_executions``; only ``edge_fires_json`` and ``runs.wake_at`` are
-  denormalized (``wake_at`` = MIN over open timer rows, maintained by
-  :meth:`WorkflowStore.refresh_run_wake`).
+  ``node_executions``; ``edge_fires`` are rows too (the ``edge_fires``
+  table — see ``store_protocol.EdgeFire``), derived the same way. Only
+  ``runs.wake_at`` is denormalized (MIN over open timer rows,
+  maintained by :meth:`WorkflowStore.refresh_run_wake`). The legacy
+  ``edge_fires_json`` column stays in the schema for one release (PR
+  2.6 drops it) but this store no longer writes to it.
 - Exactly-once: a ``started`` execution row is persisted *before* any
   work; action nodes additionally journal ``pending`` before invocation
   and ``done`` + result after, keyed by ``idem_key = "<node_id>:<seq>"``
   which stays stable across crash-resume (resume reuses the seq).
+- Owner-epoch fencing (Phase 2.1): every run-keyed write takes an
+  ``epoch`` kwarg and is a no-op — 0 rows affected, ``StaleOwnerError``
+  — unless it still matches the run's CURRENT ``owner_epoch``. SQLite
+  has only one process/connection, so this mostly guards against two
+  ``WorkflowEngine`` instances (or two concurrent ``execute``/``resume``
+  calls on the same engine) racing the same run — see
+  ``store_protocol.py``'s module docstring for the full invariant,
+  which is identical across both backends.
 """
 
 from __future__ import annotations
@@ -28,17 +39,24 @@ import json
 import logging
 import os
 import sqlite3
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 _log = logging.getLogger(__name__)
 
+# StaleOwnerError lives on the engine (a WorkflowEngineError subclass —
+# see engine.py's docstring for why); the store raises it, the engine
+# defines/catches it. No cycle: engine.py never imports this module.
+from .engine import StaleOwnerError  # noqa: E402
+
 # Row types + status Literals live in store_protocol (shared with the
 # Postgres backend); re-exported here for compatibility.
 from .store_protocol import (  # noqa: E402
     DEFAULT_TENANT,
     AgentRow,
+    EdgeFire,
     ExecRow,
     ExecStatus,
     JournalRow,
@@ -75,8 +93,15 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     trigger_json    TEXT NOT NULL DEFAULT '{}',
     status          TEXT NOT NULL DEFAULT 'running',
     status_reason   TEXT,
+    -- v4/2.1: DEPRECATED — fires are rows now (the edge_fires table
+    -- below); this store no longer writes here. Kept for one release
+    -- (PR 2.6 drops it in a migration) so a reader mid-rollout doesn't 404.
     edge_fires_json TEXT NOT NULL DEFAULT '{}',
     wake_at         TEXT,
+    -- v4/2.1: bumped by acquire_run every time a drive starts/resumes;
+    -- every run-keyed write below is fenced against it (see the module
+    -- docstring and store_protocol.py).
+    owner_epoch     INTEGER NOT NULL DEFAULT 0,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL,
     cancel_requested INTEGER NOT NULL DEFAULT 0
@@ -140,6 +165,21 @@ CREATE TABLE IF NOT EXISTS agents (
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
+
+-- v4/2.1: edge fires as rows — one per (run_id, from_execution_seq,
+-- edge_index). max_fires and "did this completed execution's edges
+-- already fire" are both derived from this table (see
+-- store_protocol.EdgeFire / edge_fire_counts / fired_edge_indices).
+-- The unique key makes a replayed re-fire a harmless no-op insert.
+CREATE TABLE IF NOT EXISTS edge_fires (
+    run_id             TEXT NOT NULL,
+    from_execution_seq INTEGER NOT NULL,
+    edge_index         INTEGER NOT NULL,
+    to_node_id         TEXT NOT NULL,
+    fired_at           TEXT NOT NULL,
+    epoch              INTEGER NOT NULL,
+    PRIMARY KEY (run_id, from_execution_seq, edge_index)
+);
 """
 
 _MIGRATION_V2 = """
@@ -170,17 +210,19 @@ CREATE TABLE IF NOT EXISTS agents (
 );
 """
 
-_MIGRATION_V4 = """
--- v4: run cancel/stop (PR 2.3). Durable flag checked cooperatively by
--- the engine (top of `_schedule`, after each node completion, resume
--- start) and, in hosted mode, by the worker's heartbeat loop.
--- SQLite's ALTER TABLE has no ADD COLUMN IF NOT EXISTS (unlike
--- Postgres) — applied conditionally in `init()`'s `_do()` instead, via
--- a `PRAGMA table_info` check, so a `workflow_runs` created fresh (via
--- the CURRENT `_SCHEMA`, which already declares this column) but whose
--- `user_version` was left/forced below 4 does not fail this step.
-ALTER TABLE workflow_runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0;
-"""
+# v4 (PR 2.3 + Phase 2.1/2.2, merged): run cancel/stop
+# (`cancel_requested`, checked cooperatively by the engine and, in
+# hosted mode, the worker's heartbeat loop) + owner-epoch fencing
+# (`owner_epoch`) + fires-as-rows (the `edge_fires` table, already
+# declared in `_SCHEMA` above via `CREATE TABLE IF NOT EXISTS`, so a
+# fresh install needs no separate migration step for it). Unlike
+# `_MIGRATION_V2`/`_MIGRATION_V3`, this step has no `executescript`
+# constant: SQLite's `ALTER TABLE` has no `ADD COLUMN IF NOT EXISTS`
+# (unlike Postgres), so both new columns are added conditionally in
+# `init()`'s `_do()` instead, via a `PRAGMA table_info` check — see
+# there for why (a `workflow_runs` created fresh via the CURRENT
+# `_SCHEMA`, which already declares both columns, must not fail this
+# step just because `user_version` was left/forced below 4).
 
 
 def default_db_path() -> Path:
@@ -219,6 +261,7 @@ def _run_from_row(row: sqlite3.Row) -> RunRow:
         wake_at=_dt(row["wake_at"]),
         created_at=created,
         updated_at=updated,
+        owner_epoch=row["owner_epoch"],
     )
 
 
@@ -249,6 +292,26 @@ def _workflow_from_row(row: sqlite3.Row) -> WorkflowRow:
         created_at=datetime.fromisoformat(row["created_at"]),
         updated_at=datetime.fromisoformat(row["updated_at"]),
     )
+
+
+def _check_epoch(conn: sqlite3.Connection, run_id: str, epoch: int) -> None:
+    """Fencing precondition for a run-keyed write (Phase 2.1): raise
+    StaleOwnerError unless ``run_id`` currently exists with EXACTLY
+    ``owner_epoch == epoch``. Called at the top of each fenced write's
+    ``_do()`` — SQLite has one connection guarded by the store's
+    ``asyncio.Lock``, so this check-then-write is atomic with respect
+    to every other coroutine using this store."""
+    row = conn.execute(
+        "SELECT owner_epoch FROM workflow_runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if row is None:
+        raise StaleOwnerError(f"run {run_id!r} does not exist")
+    current = int(row["owner_epoch"])
+    if current != epoch:
+        raise StaleOwnerError(
+            f"run {run_id!r}: stale owner_epoch {epoch} (current {current}) "
+            "— a later acquirer already took over this run"
+        )
 
 
 def _agent_from_row(row: sqlite3.Row) -> AgentRow:
@@ -372,11 +435,21 @@ class SqliteWorkflowStore:
                     if version < 3:
                         conn.executescript(_MIGRATION_V3)
                     if version < 4:
-                        # SQLite has no ADD COLUMN IF NOT EXISTS: guard
-                        # explicitly — a workflow_runs table created
-                        # fresh via the CURRENT _SCHEMA (which already
-                        # declares cancel_requested) already has it even
-                        # though user_version was left/forced below 4.
+                        # v4 = run cancel/stop (PR 2.3) + owner-epoch
+                        # fencing/fires-as-rows (Phase 2.1/2.2), merged
+                        # into one step. edge_fires is a NEW table — the
+                        # unconditional `_SCHEMA` script above (CREATE
+                        # TABLE IF NOT EXISTS) already created it this
+                        # call, same as v2/v3's tables. cancel_requested
+                        # and owner_epoch are new COLUMNS on the
+                        # EXISTING workflow_runs table, which "IF NOT
+                        # EXISTS" cannot add and SQLite has no `ADD
+                        # COLUMN IF NOT EXISTS` for — guard each via
+                        # `PRAGMA table_info` instead: a workflow_runs
+                        # table created fresh via the CURRENT _SCHEMA
+                        # (which already declares both) already has
+                        # them even though user_version was left/forced
+                        # below 4.
                         cols = {
                             row["name"]
                             for row in conn.execute(
@@ -384,7 +457,15 @@ class SqliteWorkflowStore:
                             ).fetchall()
                         }
                         if "cancel_requested" not in cols:
-                            conn.executescript(_MIGRATION_V4)
+                            conn.execute(
+                                "ALTER TABLE workflow_runs ADD COLUMN"
+                                " cancel_requested INTEGER NOT NULL DEFAULT 0"
+                            )
+                        if "owner_epoch" not in cols:
+                            conn.execute(
+                                "ALTER TABLE workflow_runs ADD COLUMN"
+                                " owner_epoch INTEGER NOT NULL DEFAULT 0"
+                            )
                     conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
                 elif version > _SCHEMA_VERSION:
                     raise RuntimeError(
@@ -465,16 +546,44 @@ class SqliteWorkflowStore:
 
         return await self._run_locked(_do)
 
+    async def acquire_run(
+        self,
+        run_id: str,
+        *,
+        expected_epoch: int,
+        allowed_statuses: Sequence[RunStatus],
+    ) -> int | None:
+        def _do() -> int | None:
+            conn = self._ensure_conn()
+            placeholders = ",".join("?" for _ in allowed_statuses)
+            cur = conn.execute(
+                "UPDATE workflow_runs SET owner_epoch = owner_epoch + 1,"
+                " status = 'running', updated_at = ?"
+                f" WHERE run_id = ? AND owner_epoch = ? AND status IN ({placeholders})",
+                (_now(), run_id, expected_epoch, *allowed_statuses),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT owner_epoch FROM workflow_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return int(row["owner_epoch"])
+
+        return await self._run_locked(_do)
+
     async def set_run_status(
         self,
         run_id: str,
         status: RunStatus,
         *,
         reason: str | None = None,
+        epoch: int,
     ) -> None:
         def _do() -> None:
+            conn = self._ensure_conn()
+            _check_epoch(conn, run_id, epoch)
             # Invariant: wake_at is only meaningful while parked.
-            self._ensure_conn().execute(
+            conn.execute(
                 "UPDATE workflow_runs SET status = ?, status_reason = ?,"
                 " updated_at = ?,"
                 " wake_at = CASE WHEN ? = 'parked' THEN wake_at ELSE NULL END"
@@ -484,21 +593,12 @@ class SqliteWorkflowStore:
 
         await self._run_locked(_do)
 
-    async def set_edge_fires(self, run_id: str, fires: dict[str, int]) -> None:
-        def _do() -> None:
-            self._ensure_conn().execute(
-                "UPDATE workflow_runs SET edge_fires_json = ?, updated_at = ?"
-                " WHERE run_id = ?",
-                (json.dumps(fires), _now(), run_id),
-            )
-
-        await self._run_locked(_do)
-
-    async def refresh_run_wake(self, run_id: str) -> datetime | None:
+    async def refresh_run_wake(self, run_id: str, *, epoch: int) -> datetime | None:
         """Recompute ``runs.wake_at`` = MIN(open timer wake_at). Invariant home."""
 
         def _do() -> datetime | None:
             conn = self._ensure_conn()
+            _check_epoch(conn, run_id, epoch)
             row = conn.execute(
                 "SELECT MIN(wake_at) AS w FROM node_executions"
                 " WHERE run_id = ? AND status = 'started' AND wake_at IS NOT NULL",
@@ -643,6 +743,7 @@ class SqliteWorkflowStore:
         node_kind: NodeKind,
         attempt: int = 1,
         wake_at: datetime | None = None,
+        epoch: int,
     ) -> int:
         """Persist a ``started`` row BEFORE any work; returns its seq.
 
@@ -652,6 +753,7 @@ class SqliteWorkflowStore:
 
         def _do() -> int:
             conn = self._ensure_conn()
+            _check_epoch(conn, run_id, epoch)
             row = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) + 1 AS s FROM node_executions"
                 " WHERE run_id = ?",
@@ -676,9 +778,13 @@ class SqliteWorkflowStore:
 
         return await self._run_locked(_do)
 
-    async def update_execution_attempt(self, run_id: str, seq: int, attempt: int) -> None:
+    async def update_execution_attempt(
+        self, run_id: str, seq: int, attempt: int, *, epoch: int
+    ) -> None:
         def _do() -> None:
-            self._ensure_conn().execute(
+            conn = self._ensure_conn()
+            _check_epoch(conn, run_id, epoch)
+            conn.execute(
                 "UPDATE node_executions SET attempt = ? WHERE run_id = ? AND seq = ?",
                 (attempt, run_id, seq),
             )
@@ -694,10 +800,12 @@ class SqliteWorkflowStore:
         outputs: dict[str, Any] | None = None,
         error: str | None = None,
         token_usage: dict[str, Any] | None = None,
-        edge_fires: dict[str, int] | None = None,
+        fires: Sequence[EdgeFire] | None = None,
+        epoch: int,
     ) -> None:
         def _do() -> None:
             conn = self._ensure_conn()
+            _check_epoch(conn, run_id, epoch)
             now = _now()
             conn.execute(
                 "UPDATE node_executions SET status = ?, outputs_json = ?,"
@@ -713,14 +821,70 @@ class SqliteWorkflowStore:
                     seq,
                 ),
             )
-            if edge_fires is not None:
-                # M10: same lock/thread dispatch as the row update above —
-                # one durable checkpoint, not a second round trip.
-                conn.execute(
-                    "UPDATE workflow_runs SET edge_fires_json = ?, updated_at = ?"
-                    " WHERE run_id = ?",
-                    (json.dumps(edge_fires), now, run_id),
+            if fires:
+                # 2.2: same lock/thread dispatch as the row update above —
+                # one durable checkpoint, not a second round trip. Unique
+                # key makes a re-derived fire (replay) a harmless no-op.
+                conn.executemany(
+                    "INSERT OR IGNORE INTO edge_fires"
+                    " (run_id, from_execution_seq, edge_index, to_node_id,"
+                    "  fired_at, epoch) VALUES (?, ?, ?, ?, ?, ?)",
+                    [
+                        (run_id, seq, f.edge_index, f.to_node_id, now, epoch)
+                        for f in fires
+                    ],
                 )
+
+        await self._run_locked(_do)
+
+    async def edge_fire_counts(self, run_id: str) -> dict[str, int]:
+        def _do() -> dict[str, int]:
+            rows = self._ensure_conn().execute(
+                "SELECT ne.node_id AS from_node, ef.edge_index, ef.to_node_id,"
+                " COUNT(*) AS n"
+                " FROM edge_fires ef JOIN node_executions ne"
+                "   ON ef.run_id = ne.run_id AND ef.from_execution_seq = ne.seq"
+                " WHERE ef.run_id = ?"
+                " GROUP BY ne.node_id, ef.edge_index, ef.to_node_id",
+                (run_id,),
+            ).fetchall()
+            return {
+                f"{r['from_node']}->{r['to_node_id']}[{r['edge_index']}]": int(r["n"])
+                for r in rows
+            }
+
+        return await self._run_locked(_do)
+
+    async def fired_edge_indices(self, run_id: str, seq: int) -> set[int]:
+        def _do() -> set[int]:
+            rows = self._ensure_conn().execute(
+                "SELECT edge_index FROM edge_fires"
+                " WHERE run_id = ? AND from_execution_seq = ?",
+                (run_id, seq),
+            ).fetchall()
+            return {int(r["edge_index"]) for r in rows}
+
+        return await self._run_locked(_do)
+
+    async def record_edge_fires(
+        self, run_id: str, from_execution_seq: int, fires: Sequence[EdgeFire], *, epoch: int
+    ) -> None:
+        if not fires:
+            return
+
+        def _do() -> None:
+            conn = self._ensure_conn()
+            _check_epoch(conn, run_id, epoch)
+            now = _now()
+            conn.executemany(
+                "INSERT OR IGNORE INTO edge_fires"
+                " (run_id, from_execution_seq, edge_index, to_node_id,"
+                "  fired_at, epoch) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (run_id, from_execution_seq, f.edge_index, f.to_node_id, now, epoch)
+                    for f in fires
+                ],
+            )
 
         await self._run_locked(_do)
 
@@ -797,12 +961,14 @@ class SqliteWorkflowStore:
     # ------------------------------------------------------------------
 
     async def journal_begin(
-        self, *, run_id: str, idem_key: str, exec_seq: int, action: str
+        self, *, run_id: str, idem_key: str, exec_seq: int, action: str, epoch: int
     ) -> None:
         """Record ``pending`` before invoking the action. Retries overwrite."""
 
         def _do() -> None:
-            self._ensure_conn().execute(
+            conn = self._ensure_conn()
+            _check_epoch(conn, run_id, epoch)
+            conn.execute(
                 "INSERT OR REPLACE INTO action_journal"
                 " (run_id, idem_key, exec_seq, action, status, result_json,"
                 "  created_at, finished_at)"
@@ -819,9 +985,12 @@ class SqliteWorkflowStore:
         idem_key: str,
         status: Literal["done", "failed"],
         result: dict[str, Any] | None = None,
+        epoch: int,
     ) -> None:
         def _do() -> None:
-            self._ensure_conn().execute(
+            conn = self._ensure_conn()
+            _check_epoch(conn, run_id, epoch)
+            conn.execute(
                 "UPDATE action_journal SET status = ?, result_json = ?,"
                 " finished_at = ? WHERE run_id = ? AND idem_key = ?",
                 (

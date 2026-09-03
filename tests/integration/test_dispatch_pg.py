@@ -248,7 +248,9 @@ async def test_platform_fallback_flags_dispatched_run(
     # mirror the worker's on_run_started stamping
     async def on_run_started(run_id: str, runtime: Any) -> None:
         if runtime.llm_managed:
-            await app.state.base_store.mark_llm_managed(run_id)
+            # epoch=0: mirrors hosted/worker.py's on_run_started, which
+            # fires before engine.resume() ever acquires this fresh run.
+            await app.state.base_store.mark_llm_managed(run_id, epoch=0)
 
     result = await dispatch_event(
         events[0],

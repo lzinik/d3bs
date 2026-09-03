@@ -39,13 +39,16 @@ class _FakeStore:
         outputs: dict[str, Any] | None = None,
         error: str | None = None,
         token_usage: dict[str, Any] | None = None,
-        edge_fires: dict[str, int] | None = None,
+        fires: Any = None,
+        epoch: int = 0,
     ) -> None:
         self.completed.append(
             {"run_id": run_id, "seq": seq, "status": status, "outputs": outputs, "error": error}
         )
 
-    async def set_run_status(self, run_id: str, status: str, *, reason: str | None = None) -> None:
+    async def set_run_status(
+        self, run_id: str, status: str, *, reason: str | None = None, epoch: int = 0
+    ) -> None:
         self.statuses.append({"run_id": run_id, "status": status, "reason": reason})
 
     async def journal_complete(
@@ -55,6 +58,7 @@ class _FakeStore:
         idem_key: str,
         status: str,
         result: dict[str, Any] | None = None,
+        epoch: int = 0,
     ) -> None:
         self.journals.append(
             {"run_id": run_id, "idem_key": idem_key, "status": status, "result": result}
@@ -94,12 +98,14 @@ async def test_scrub_store_writes_redacts_outputs_error_status_reason_and_journa
         status="failed",
         outputs={"text": "value is super-secret-value-0123456789"},
         error="leaked super-secret-value-0123456789 in error",
+        epoch=0,
     )
     assert "super-secret-value-0123456789" not in str(store.completed[0]["outputs"])
     assert "super-secret-value-0123456789" not in store.completed[0]["error"]
 
     await store.set_run_status(
-        "r1", "failed", reason="quota exceeded for super-secret-value-0123456789"
+        "r1", "failed", reason="quota exceeded for super-secret-value-0123456789",
+        epoch=0,
     )
     assert "super-secret-value-0123456789" not in store.statuses[0]["reason"]
 
@@ -108,6 +114,7 @@ async def test_scrub_store_writes_redacts_outputs_error_status_reason_and_journa
         idem_key="k1",
         status="done",
         result={"body": "super-secret-value-0123456789"},
+        epoch=0,
     )
     assert "super-secret-value-0123456789" not in str(store.journals[0]["result"])
 
@@ -116,7 +123,7 @@ async def test_scrub_store_writes_passes_through_clean_values() -> None:
     """No secrets → nothing rewritten, no crash on None outputs/error."""
     store = _FakeStore()
     _scrub_store_writes(store, SecretRedactor(["unrelated-secret-0123456789"]))
-    await store.complete_execution("r1", 1, status="ok", outputs=None, error=None)
+    await store.complete_execution("r1", 1, status="ok", outputs=None, error=None, epoch=0)
     assert store.completed[0] == {
         "run_id": "r1", "seq": 1, "status": "ok", "outputs": None, "error": None
     }
@@ -147,6 +154,7 @@ async def test_register_redactor_wraps_store_and_includes_extra_resolved_literal
     # The runtime's store is now wrapped — a write scrubs before it
     # "reaches" the store, regardless of what the caller passed in.
     await runtime.store.complete_execution(
-        "r1", 1, status="failed", error="token fake-jira-token-0123456789 rejected"
+        "r1", 1, status="failed", error="token fake-jira-token-0123456789 rejected",
+        epoch=0,
     )
     assert "fake-jira-token-0123456789" not in runtime.store.completed[0]["error"]

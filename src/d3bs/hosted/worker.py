@@ -94,7 +94,8 @@ def _scrub_store_writes(store: Any, redactor: SecretRedactor) -> None:
         outputs: dict[str, Any] | None = None,
         error: str | None = None,
         token_usage: dict[str, Any] | None = None,
-        edge_fires: dict[str, int] | None = None,
+        fires: Any = None,
+        epoch: int,
     ) -> None:
         if outputs is not None:
             outputs, _ = redactor.scrub_payload(outputs)
@@ -107,13 +108,16 @@ def _scrub_store_writes(store: Any, redactor: SecretRedactor) -> None:
             outputs=outputs,
             error=error,
             token_usage=token_usage,
-            edge_fires=edge_fires,
+            fires=fires,
+            epoch=epoch,
         )
 
-    async def set_run_status(run_id: str, status: str, *, reason: str | None = None) -> None:
+    async def set_run_status(
+        run_id: str, status: str, *, reason: str | None = None, epoch: int
+    ) -> None:
         if reason is not None:
             reason = redactor.scrub(reason).text
-        await original_set_status(run_id, status, reason=reason)
+        await original_set_status(run_id, status, reason=reason, epoch=epoch)
 
     async def journal_complete(
         *,
@@ -121,11 +125,12 @@ def _scrub_store_writes(store: Any, redactor: SecretRedactor) -> None:
         idem_key: str,
         status: str,
         result: dict[str, Any] | None = None,
+        epoch: int,
     ) -> None:
         if result is not None:
             result, _ = redactor.scrub_payload(result)
         await original_journal(
-            run_id=run_id, idem_key=idem_key, status=status, result=result
+            run_id=run_id, idem_key=idem_key, status=status, result=result, epoch=epoch
         )
 
     store.complete_execution = complete_execution
@@ -158,6 +163,15 @@ class HostedWorker:
         self._hb_max_failures = heartbeat_max_failures
         self.owner = f"{socket.gethostname()}:{os.getpid()}:{pysecrets.token_hex(2)}"
         self._active: dict[str, asyncio.Task[Any]] = {}
+        # Phase 2.1: the owner_epoch this worker's engine acquired for
+        # each in-flight run — populated by the `on_acquired` callback
+        # threaded into `engine.resume()` (see `_drive_resume`/
+        # `_drive_event`) the moment the acquire succeeds, i.e. before
+        # any node runs. The heartbeat only renews a lease whose row
+        # STILL carries this exact epoch (see `lease.heartbeat`'s
+        # docstring) — a run reaped and reclaimed by another worker
+        # shows up here as an epoch mismatch, not just a missing row.
+        self._active_epochs: dict[str, int] = {}
         self._tenant_redactors: dict[str, Any] = {}
         self._stopping = False
         self._healthy = True
@@ -228,6 +242,7 @@ class HostedWorker:
 
     def _cancel_active(self, run_id: str, *, reason: str) -> None:
         task = self._active.pop(run_id, None)
+        self._active_epochs.pop(run_id, None)
         if task is not None and not task.done():
             log_event(
                 _log, logging.WARNING, "worker.lease_lost",
@@ -257,12 +272,25 @@ class HostedWorker:
         async def on_run_started(run_id: str, runtime: Any) -> None:
             # dispatch_event already created this run leased-and-acked
             # in one insert (H11/C3) — nothing left to stamp here.
+            # owner_epoch is still 0 (this row was just INSERTed and
+            # has not been through `acquire_run` yet — that happens
+            # inside dispatch_event's own `engine.resume()` call, right
+            # after this callback returns; see `on_acquired` below).
             run_id_holder.append(run_id)
             current_run_id.set(run_id)
             self._register_redactor(event.tenant_id, runtime, extra=resolved)
             if getattr(runtime, "llm_managed", False):
-                await self._store.mark_llm_managed(run_id)
+                await self._store.mark_llm_managed(run_id, epoch=0)
             self._active[run_id] = asyncio.current_task()  # type: ignore[assignment]
+
+        def on_acquired(epoch: int) -> None:
+            # Phase 2.1: fires once `engine.resume()` (inside
+            # dispatch_event, below) acquires this run — capture the
+            # epoch the heartbeat must renew against. `run_id_holder`
+            # already has the run id by this point (on_run_started ran
+            # first).
+            if run_id_holder:
+                self._active_epochs[run_id_holder[-1]] = epoch
 
         try:
             result = await dispatch_event(
@@ -273,6 +301,7 @@ class HostedWorker:
                 owner=self.owner,
                 lease=self._lease,
                 on_run_started=on_run_started,
+                on_acquired=on_acquired,
             )
             log_event(
                 _log, logging.INFO, "worker.event_done",
@@ -310,6 +339,7 @@ class HostedWorker:
             self._cred_store.unwatch(event.tenant_id)
             for run_id in run_id_holder:
                 self._active.pop(run_id, None)
+                self._active_epochs.pop(run_id, None)
                 await release_run(self._pool, run_id, owner=self.owner)
             current_run_id.reset(run_token)
             current_tenant_id.reset(tenant_token)
@@ -324,6 +354,13 @@ class HostedWorker:
         # resume actually resolves, for the run's write-time redactor.
         resolved: list[str] = []
         self._cred_store.watch(claimed.tenant_id, resolved.append)
+
+        def on_acquired(epoch: int) -> None:
+            # Phase 2.1: fires the instant `engine.resume()` (below)
+            # acquires this run — the heartbeat renews leases only
+            # against this exact epoch (see `lease.heartbeat`).
+            self._active_epochs[claimed.run_id] = epoch
+
         try:
             runtime = await build_tenant_runtime(
                 claimed.tenant_id,
@@ -348,20 +385,31 @@ class HostedWorker:
                 from .billing import BillingService, next_reset, quota_reason
 
                 billing = BillingService(self._pool)
+                # These two writes happen BEFORE `engine.resume()` (below)
+                # ever acquires this run, so there is no `rs.epoch` to
+                # fence with yet — fetch the row's CURRENT owner_epoch
+                # fresh instead. Nothing else legitimately bumps it
+                # between claim_due_runs (which only stamps the DB
+                # lease, not owner_epoch) and this worker's own resume.
+                current = await self._store.get_run(claimed.run_id)
+                current_epoch = current.owner_epoch if current is not None else 0
                 if await billing.quota_error_if_exhausted(claimed.tenant_id):
                     now = datetime.now(UTC)
                     await self._store.park_run(
                         claimed.run_id,
                         wake_at=next_reset(now),
                         reason=quota_reason(now),
+                        epoch=current_epoch,
                     )
                     log_event(
                         _log, logging.INFO, "worker.resume_quota_parked",
                         run_id=claimed.run_id, owner=self.owner,
                     )
                     return
-                await self._store.mark_llm_managed(claimed.run_id)
-            handle = await runtime.engine.resume(claimed.run_id, force=claimed.force)
+                await self._store.mark_llm_managed(claimed.run_id, epoch=current_epoch)
+            handle = await runtime.engine.resume(
+                claimed.run_id, force=claimed.force, on_acquired=on_acquired
+            )
             log_event(
                 _log, logging.INFO, "worker.resume_done",
                 run_id=claimed.run_id, status=handle.status, owner=self.owner,
@@ -373,6 +421,7 @@ class HostedWorker:
         finally:
             self._cred_store.unwatch(claimed.tenant_id)
             self._active.pop(claimed.run_id, None)
+            self._active_epochs.pop(claimed.run_id, None)
             await release_run(self._pool, claimed.run_id, owner=self.owner)
             if runtime is not None:
                 await runtime.aclose()
@@ -416,12 +465,23 @@ class HostedWorker:
         consecutive_failures = 0
         while True:
             await asyncio.sleep(self._hb_seconds)
-            in_flight = list(self._active.keys())
+            # Phase 2.1: every active run is still heartbeat-renewed
+            # (preserving "run_forever must not ignore the heartbeat
+            # task" even for one whose epoch isn't known yet) — but a
+            # run between claim and its engine's `on_acquired` firing
+            # has no CONFIRMED epoch, so it defaults to 0 (a fresh
+            # run's actual starting epoch; its initial DB lease already
+            # covers this brief window regardless). See
+            # `lease.heartbeat`'s docstring for why the epoch is part
+            # of the renewal condition, not just `owner_id`.
+            in_flight = {
+                run_id: self._active_epochs.get(run_id, 0) for run_id in self._active
+            }
             if not in_flight:
                 continue
             try:
                 renewed = await heartbeat(
-                    self._pool, owner=self.owner, run_ids=in_flight, lease=self._lease
+                    self._pool, owner=self.owner, runs=in_flight, lease=self._lease
                 )
             except asyncio.CancelledError:
                 raise

@@ -233,6 +233,12 @@ async def test_v1_db_migrates_to_current(tmp_path: Path) -> None:
     )
     run = await store2.get_run("r1")
     assert run is not None  # existing data intact
+    assert run.owner_epoch == 0  # v4 column, backfilled by ALTER TABLE
+    # v4's edge_fires table exists and is usable post-migration.
+    acquired = await store2.acquire_run(
+        "r1", expected_epoch=0, allowed_statuses=("running",)
+    )
+    assert acquired == 1
     await store2.close()
     conn = sqlite3.connect(db)
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 4

@@ -17,12 +17,13 @@ async def test_usage_endpoint_and_validation(tmp_path: Path) -> None:
             run_id="u1", workflow_name="wf", doc_json="{}", trigger={}
         )
         seq = await store.begin_execution(
-            run_id="u1", node_id="a", node_kind="agent"
+            run_id="u1", node_id="a", node_kind="agent", epoch=0
         )
         await store.complete_execution(
             "u1", seq, status="ok",
             token_usage={"input_tokens": 11, "output_tokens": 4,
                          "cache_read_input_tokens": 1},
+            epoch=0,
         )
 
         body = (await client.get("/api/usage", headers=AUTH)).json()

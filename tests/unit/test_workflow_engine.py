@@ -17,11 +17,14 @@ from d3bs.core.workflow.engine import (
     _BIND_REF_RE,
     Clock,
     RunBusyError,
+    RunHandle,
     SecretResolutionError,
     SecretResolver,
+    StaleOwnerError,
     WorkflowEngine,
     WorkflowEngineError,
 )
+from d3bs.core.workflow.scheduler import WakeScheduler
 from d3bs.core.workflow.schema import SECRET_REF, load_workflow_doc
 from d3bs.core.workflow.store import WorkflowStore
 
@@ -1345,11 +1348,11 @@ async def test_resume_replays_edges_when_sibling_in_flight() -> None:
     # Craft the crash snapshot directly: A and B completed (B's edge to D
     # never fired — the crash window this finding is about), C left
     # `started` in the frontier.
-    seq_a = await store.begin_execution(run_id=run_id, node_id="a", node_kind="action")
-    await store.complete_execution(run_id, seq_a, status="ok", outputs={})
-    seq_b = await store.begin_execution(run_id=run_id, node_id="b", node_kind="action")
-    await store.complete_execution(run_id, seq_b, status="ok", outputs={})
-    await store.begin_execution(run_id=run_id, node_id="c", node_kind="action")
+    seq_a = await store.begin_execution(run_id=run_id, node_id="a", node_kind="action", epoch=0)
+    await store.complete_execution(run_id, seq_a, status="ok", outputs={}, epoch=0)
+    seq_b = await store.begin_execution(run_id=run_id, node_id="b", node_kind="action", epoch=0)
+    await store.complete_execution(run_id, seq_b, status="ok", outputs={}, epoch=0)
+    await store.begin_execution(run_id=run_id, node_id="c", node_kind="action", epoch=0)
 
     handle = await engine.resume(run_id)
     assert handle.status == "done"
@@ -1386,15 +1389,15 @@ async def test_resume_replays_edges_with_open_timer_elsewhere() -> None:
         }
     )
     run_id = await engine.start_run(doc, {})
-    seq_a = await store.begin_execution(run_id=run_id, node_id="a", node_kind="action")
-    await store.complete_execution(run_id, seq_a, status="ok", outputs={})
-    seq_b = await store.begin_execution(run_id=run_id, node_id="b", node_kind="action")
-    await store.complete_execution(run_id, seq_b, status="ok", outputs={})
+    seq_a = await store.begin_execution(run_id=run_id, node_id="a", node_kind="action", epoch=0)
+    await store.complete_execution(run_id, seq_a, status="ok", outputs={}, epoch=0)
+    seq_b = await store.begin_execution(run_id=run_id, node_id="b", node_kind="action", epoch=0)
+    await store.complete_execution(run_id, seq_b, status="ok", outputs={}, epoch=0)
     # 't' still open, far from due — resume() must not treat that as a
     # reason to skip replaying b's unfired edge to d.
     await store.begin_execution(
         run_id=run_id, node_id="t", node_kind="timer",
-        wake_at=clock.now() + timedelta(hours=1),
+        wake_at=clock.now() + timedelta(hours=1), epoch=0,
     )
 
     handle = await engine.resume(run_id)
@@ -1408,7 +1411,7 @@ async def test_resume_replays_edges_with_open_timer_elsewhere() -> None:
 
 
 # ---------------------------------------------------------------------------
-#  M10: edge_fires (max_fires cycle cap) must be durable per-completion
+#  M10/2.2: edge fires (max_fires cycle cap) must be durable per-completion
 # ---------------------------------------------------------------------------
 
 
@@ -1416,7 +1419,9 @@ async def test_edge_fires_survive_a_crash_before_any_park_or_finalize() -> None:
     """Before this fix, edge_fires synced to the store only at
     park/finalize — a crash mid-drive (neither reached) lost every fire
     recorded since the last one, resetting a feedback edge's max_fires
-    cap to zero on resume. Now every node completion persists the map."""
+    cap to zero on resume. Now every node completion inserts fire ROWS
+    (2.2) in the SAME call — trivially durable, since there is no
+    separate map to lose."""
     store = WorkflowStore(":memory:")
     registry = ActionRegistry()
     gate = asyncio.Event()
@@ -1459,9 +1464,8 @@ async def test_edge_fires_survive_a_crash_before_any_park_or_finalize() -> None:
         await drive_task
     gate.set()  # let the (now-cancelled) hung action's closure go, harmless
 
-    run = await store.get_run(run_id)
-    assert run is not None
-    assert run.edge_fires.get("a->b[0]") == 1  # NOT lost by the crash
+    fires = await store.edge_fire_counts(run_id)
+    assert fires.get("a->b[0]") == 1  # NOT lost by the crash
 
     # Fresh engine ("new process"), same store: resume must not reset
     # a->b's cap back to zero.
@@ -1474,9 +1478,8 @@ async def test_edge_fires_survive_a_crash_before_any_park_or_finalize() -> None:
     # fired again instead.
     assert handle.status == "failed"
     assert handle.reason is not None and "stalled" in handle.reason
-    run = await store.get_run(run_id)
-    assert run is not None
-    assert run.edge_fires.get("a->b[0]") == 1
+    fires = await store.edge_fire_counts(run_id)
+    assert fires.get("a->b[0]") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1591,41 +1594,137 @@ async def test_fan_out_overshoot_end_to_end_max_node_executions() -> None:
 
 
 # ---------------------------------------------------------------------------
-#  H10(b): a second concurrent drive of the same run, one process
+#  Phase 2.1: owner-epoch fencing (replaces the old in-process "one
+#  active run per engine instance" guard — see RunBusyError/
+#  StaleOwnerError's docstrings in engine.py for the two-mechanism
+#  split this section pins).
 # ---------------------------------------------------------------------------
 
 
-async def test_concurrent_resume_same_process_rejected() -> None:
-    """A second concurrent execute()/resume() of the SAME run on the
-    SAME engine instance must be rejected — otherwise a UI resume racing
-    the wake scheduler (or two racing UI clicks) drives one run with two
-    drivers in one process (H10)."""
-    engine, store, registry, _, _ = _engine()
+async def test_second_acquirer_fences_the_first_which_stops_cleanly() -> None:
+    """Two ``WorkflowEngine`` instances sharing one SQLite store: the
+    second acquires (via `resume()`) while the first is still mid-drive
+    (H7/H10, by construction). The FIRST driver is not prevented from
+    starting a second lap of the SAME node — it is fenced the instant
+    it tries to WRITE with its now-stale epoch: that write raises
+    StaleOwnerError, the driver cancels its own remaining tasks and
+    stops without writing a terminal status (the second driver already
+    did), and the run reaches `done` exactly once."""
+    store = WorkflowStore(":memory:")
+    registry = ActionRegistry()
     gate = asyncio.Event()
     started = asyncio.Event()
+    calls = 0
 
     async def slow(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
-        started.set()
-        await gate.wait()
-        return {}
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await gate.wait()  # the FIRST (engine1) invocation hangs here
+            return {}
+        return {}  # the SECOND (engine2's resume) invocation completes at once
 
     registry.register("slow", slow, idempotent=True)
     doc = load_workflow_doc(
         {
-            "workflow": "busy",
+            "workflow": "fenced",
             "nodes": [{"id": "a", "type": "action", "action": "slow"}],
             "edges": [{"from": "a", "to": "done"}],
             "limits": _limits(),
         }
     )
-    run_id = await engine.start_run(doc, {})
-    drive_task = asyncio.create_task(engine.execute(run_id))
+    engine1, *_ = _engine(store=store, registry=registry)
+    engine2, *_ = _engine(store=store, registry=registry)
+    run_id = await engine1.start_run(doc, {})
+    drive1 = asyncio.create_task(engine1.execute(run_id))
     await asyncio.wait_for(started.wait(), timeout=5)
-    with pytest.raises(RunBusyError):
-        await engine.resume(run_id)
+
+    # engine2 acquires (epoch 1 -> 2) and re-drives node "a" (its
+    # journal is `pending`, `slow` is registered idempotent) as a
+    # SEPARATE task under its OWN _RunState — the second `slow` call
+    # returns immediately, fires a->done, and engine2 finalizes.
+    handle2 = await engine2.resume(run_id)
+    assert handle2.status == "done"
+
+    # NOW release engine1's stuck task. Its completion write carries
+    # epoch=1 (what it acquired), but the store's current epoch is 2 —
+    # StaleOwnerError, not a silent double-write of the terminal status.
     gate.set()
-    handle = await drive_task
-    assert handle.status == "done"
+    with pytest.raises(StaleOwnerError):
+        await drive1
+
+    run = await store.get_run(run_id)
+    assert run is not None and run.status == "done"  # written exactly once
+    rows = await store.list_executions(run_id)
+    assert [r.node_id for r in rows] == ["a"]  # same seq reused, not duplicated
+    assert rows[0].status == "ok"
+
+
+async def test_scheduler_tick_vs_direct_resume_exactly_one_drives() -> None:
+    """H10: a scheduler tick and a direct `resume()` call (standing in
+    for a concurrent API resume) both racing the SAME parked, due run —
+    exactly one wins the acquire (RunBusyError for the other); the run
+    is driven exactly once. Forces a genuine simultaneous read-then-CAS
+    race deterministically (both callers' `_load()` must complete,
+    reading the SAME owner_epoch, before EITHER reaches the acquire) —
+    real scheduling would make this only an occasional flake."""
+    engine, store, _, _, clock = _engine()
+    # A bare timer -> done: parks immediately on execute(), and once due
+    # completes the run in a single in-line step on whichever racer's
+    # resume() reaches `_resume_frontier_row` — no action/registry
+    # involved, so which racer "wins" the acquire has no bearing on
+    # whether the run reaches `done` (only on WHICH RunHandle carries
+    # that status back to its own caller).
+    doc = load_workflow_doc(
+        {
+            "workflow": "race",
+            "nodes": [{"id": "nap", "type": "timer", "duration": "5m"}],
+            "edges": [{"from": "nap", "to": "done"}],
+            "limits": _limits(),
+        }
+    )
+    run_id = await engine.start_run(doc, {})
+    await engine.execute(run_id)  # parks on the nap timer
+    clock.advance(301)  # now due
+
+    original_get_run = store.get_run
+    release = asyncio.Event()
+    calls = 0
+
+    async def gated_get_run(rid: str) -> Any:
+        nonlocal calls
+        row = await original_get_run(rid)
+        calls += 1
+        if calls == 1:
+            await release.wait()  # first reader: wait for the second
+        else:
+            release.set()  # second reader: unblock the first, then race on
+        return row
+
+    store.get_run = gated_get_run  # type: ignore[method-assign]
+
+    scheduler = WakeScheduler(store=store, engine=engine)
+    results = await asyncio.gather(
+        scheduler.tick(), engine.resume(run_id), return_exceptions=True
+    )
+    store.get_run = original_get_run  # type: ignore[method-assign]
+
+    # scheduler.tick() swallows WorkflowEngineError internally (logs
+    # `scheduler.skip`) and returns an int; the direct resume() either
+    # returns a RunHandle or raises RunBusyError. Exactly one of the
+    # two actually drove the run to completion.
+    tick_result, resume_result = results
+    direct_won = not isinstance(resume_result, Exception)
+    if direct_won:
+        assert isinstance(resume_result, RunHandle) and resume_result.status == "done"
+        assert tick_result == 0  # the scheduler's own resume lost the race
+    else:
+        assert isinstance(resume_result, RunBusyError)
+        assert tick_result == 1  # the scheduler's resume won instead
+
+    run = await store.get_run(run_id)
+    assert run is not None and run.status == "done"
 
 
 # ---------------------------------------------------------------------------

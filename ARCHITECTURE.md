@@ -233,7 +233,40 @@ checkpoints:
   `cancel_requested` store flag (`POST /api/runs/{id}/cancel`, `d3bs
   workflow cancel`) checked at every scheduling decision; a parked run
   is cancelled immediately, a running run's own driver finalizes it at
-  its next checkpoint (terminal status `cancelled`).
+  its next checkpoint (terminal status `cancelled`). `request_cancel`
+  is deliberately NOT epoch-fenced (it is a control-plane write from
+  the API, which never acquired an epoch) — see the owner-epoch bullet
+  below for how the two mechanisms compose safely regardless.
+- **Owner-epoch fencing (at most one epoch writes)** — every run row
+  carries an `owner_epoch` counter. `execute()`/`resume()` (web/CLI) and a
+  hosted worker's post-claim `resume()` all funnel through one CAS,
+  `store.acquire_run(run_id, expected_epoch, allowed_statuses)`: iff the
+  run's current status/epoch still match what was just read, it bumps
+  `owner_epoch` and returns the new value in one statement; a losing
+  concurrent acquirer gets `RunBusyError`. From then on, **every**
+  run-keyed write the engine makes (`begin_execution`,
+  `update_execution_attempt`, `complete_execution`, `journal_*`,
+  `record_edge_fires`, `set_run_status`, `refresh_run_wake`, and hosted's
+  `park_run`/`mark_llm_managed`) carries that epoch and is rejected — 0
+  rows affected, `StaleOwnerError` — the instant a *later* acquirer bumps
+  the counter again. The engine does not try to prevent a second
+  acquirer from starting while a first drive is still live (that would
+  need a second, independent mutual-exclusion mechanism); it only
+  guarantees that whichever driver's epoch is no longer current gets
+  fenced at its next write, cancels its own in-flight node tasks, tears
+  down its workspace, and returns without writing a terminal status —
+  the run reaches a terminal status exactly once, from whichever driver
+  actually held the current epoch. Reads are never fenced. This closes
+  H7/H10 *by construction*: a reaped hosted worker whose heartbeat
+  resumes writing, or a scheduler tick racing an API resume in one
+  process, can no longer corrupt run state — only stall out cleanly.
+  Hosted heartbeat renewal (`hosted/lease.py`) additionally carries each
+  run's acquired epoch so a reaped worker's heartbeat cannot resurrect a
+  lease a new owner already holds. `acquire_run`'s `allowed_statuses`
+  never include `cancelled`, so a parked run that `request_cancel`
+  already transitioned straight to `cancelled` cannot be silently
+  overwritten back to `running` by a racing `resume()` — the CAS just
+  refuses to match (`RunBusyError`, not corruption).
 
 The run row snapshots the full document (`doc_json`) — resume never
 re-reads doc files, so an edited workflow never changes a run mid-flight.
@@ -266,7 +299,18 @@ One contract, two backends, one shared test suite.
   endpoint changes.
 
 Channels, frontier, and limit counters are **derived** from
-`node_executions`; only `edge_fires` and `wake_at` are denormalized.
+`node_executions`; edge fires are rows too — one per `(run_id,
+from_execution_seq, edge_index)`, unique, inserted in the SAME store call
+that completes the source execution (`complete_execution(..., fires=
+[...])`), or standalone during replay (`record_edge_fires`) when the
+source execution was already completed in a previous process. A cyclic
+edge's `max_fires` cap is `COUNT(*)` over its rows
+(`edge_fire_counts`); "did this completed execution's edges already
+fire" (crash-resume replay) is `fired_edge_indices(run_id, seq)` — an
+exact row lookup, not a heuristic over sibling execution timing. Only
+`wake_at` is denormalized (MIN over open timer rows). The legacy
+`edge_fires_json` column on the run row is kept for one release (a
+migration in a later PR drops it) but is no longer written.
 
 ---
 
