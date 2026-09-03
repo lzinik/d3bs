@@ -39,6 +39,32 @@ _ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DURATION_RE = re.compile(r"^(\d+)(s|m|h|d)$")
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
+# ----------------------------------------------------------------------
+#  Numeric ceilings (Phase 1.5 / M2)
+#
+# `LimitsSpec`/`NodeRetry`/`NodeSpec`/`EdgeSpec` previously accepted any
+# integer or float: `max_duration: 99999999999999d` raised `OverflowError`
+# out of `timedelta` deep inside `engine._limit_breach`/`_RunState.deadline`
+# (a run left stuck `running` under its lease); `retry.max`/`backoff` had no
+# ceiling (`retry.max=10**9, backoff=0` hot-loops inside ONE
+# `_execute_with_retry` call; `backoff=1e9` parks a worker slot for
+# decades). These are generous-but-hard ceilings, not defaults — every
+# value at or below one is legal, nothing above it is. The copilot
+# (`builder_chat.py`) and the AI-builder compiler (`builder.py`) import
+# these same constants so an out-of-range value is rejected/clamped with a
+# matching message wherever it originates.
+# ----------------------------------------------------------------------
+MAX_DURATION_CAP_DAYS = 90
+TIMER_DURATION_CAP_DAYS = 30
+RETRY_MAX_CAP = 10
+BACKOFF_SECONDS_CAP = 3600.0
+NODE_TIMEOUT_SECONDS_CAP = 86_400.0
+AGENT_TIMEOUT_SECONDS_CAP = 3_600.0
+MAX_NODE_EXECUTIONS_CAP = 10_000
+MAX_LLM_CALLS_CAP = 1_000
+MAX_FIRES_CAP = 10_000
+CONDITION_MAX_LEN = 1024
+
 #: `$nodes.<id>.outputs.<key>` occurrences inside edge conditions (the
 #: `$`-sugar form conditions are written in; see conditions.normalize).
 _OUTPUT_KEY_REF_RE = re.compile(r"\$nodes\.([a-z][a-z0-9_]*)\.outputs\.([A-Za-z][A-Za-z0-9_]*)")
@@ -125,6 +151,20 @@ def parse_duration(text: str) -> float:
     return float(int(m.group(1)) * _DURATION_UNITS[m.group(2)])
 
 
+def _check_duration_cap(text: str, *, cap_days: int) -> float:
+    """``parse_duration`` plus a hard ceiling (M2): a duration below the
+    cap can never overflow the ``timedelta`` the engine builds from it.
+    Callers wrap the raised ``ValueError`` with their own field context,
+    matching ``parse_duration``'s own convention."""
+    seconds = parse_duration(text)
+    cap_seconds = cap_days * _DURATION_UNITS["d"]
+    if seconds > cap_seconds:
+        raise ValueError(
+            f"{text!r} exceeds the {cap_days}d cap ({seconds:.0f}s > {cap_seconds}s)"
+        )
+    return seconds
+
+
 class NodeRetry(BaseModel):
     """Per-node retry policy.
 
@@ -136,8 +176,14 @@ class NodeRetry(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    max: int = Field(default=0, ge=0)
-    backoff_seconds: float = Field(default=0.0, ge=0.0)
+    max: int = Field(
+        default=0, ge=0, le=RETRY_MAX_CAP,
+        description=f"Extra attempts after the first, up to {RETRY_MAX_CAP}.",
+    )
+    backoff_seconds: float = Field(
+        default=0.0, ge=0.0, le=BACKOFF_SECONDS_CAP,
+        description=f"Real sleep between attempts, up to {BACKOFF_SECONDS_CAP:.0f}s.",
+    )
 
 
 NodeType = Literal["agent", "action", "timer"]
@@ -166,7 +212,14 @@ class NodeSpec(BaseModel):
     # informational, pipeline convention: missing declared outputs only warn.
     outputs: list[str] = Field(default_factory=list)
     retry: NodeRetry = Field(default_factory=NodeRetry)
-    timeout_seconds: float | None = Field(default=None, gt=0)
+    timeout_seconds: float | None = Field(
+        default=None, gt=0, le=NODE_TIMEOUT_SECONDS_CAP,
+        description=(
+            f"Wall-clock cap per attempt, up to {NODE_TIMEOUT_SECONDS_CAP:.0f}s "
+            f"({NODE_TIMEOUT_SECONDS_CAP / 3600:.0f}h); agent nodes are further "
+            f"capped at {AGENT_TIMEOUT_SECONDS_CAP:.0f}s per attempt."
+        ),
+    )
     needs_workspace: bool = False
     # "all": every true edge fires (concurrent fan-out).
     # "first": switch semantics — first true edge in doc order wins.
@@ -192,6 +245,12 @@ class NodeSpec(BaseModel):
                     f"agent node {self.id!r}: model: requires agent: "
                     "(runner nodes have no model)"
                 )
+            if self.timeout_seconds is not None and self.timeout_seconds > AGENT_TIMEOUT_SECONDS_CAP:
+                raise ValueError(
+                    f"agent node {self.id!r}: timeout_seconds "
+                    f"{self.timeout_seconds!r} exceeds the "
+                    f"{AGENT_TIMEOUT_SECONDS_CAP:.0f}s per-attempt cap for agent nodes"
+                )
         elif self.type == "action":
             if not self.action:
                 raise ValueError(f"action node {self.id!r} needs action:")
@@ -204,7 +263,7 @@ class NodeSpec(BaseModel):
             if not self.duration:
                 raise ValueError(f"timer node {self.id!r} needs duration:")
             try:
-                parse_duration(self.duration)
+                _check_duration_cap(self.duration, cap_days=TIMER_DURATION_CAP_DAYS)
             except ValueError as e:
                 raise ValueError(f"timer node {self.id!r}: {e}") from e
             if (
@@ -226,12 +285,20 @@ class EdgeSpec(BaseModel):
 
     from_: str = Field(alias="from")
     to: str
-    # Native expression over trigger/nodes/run ($-sugar allowed).
-    # None = unconditional.
-    if_: str | None = Field(default=None, alias="if")
+    # Native expression over trigger/nodes/run ($-sugar allowed). None =
+    # unconditional. Length-capped (M1): the condition sandbox already
+    # bounds what an expression can DO at evaluation time; this bounds how
+    # much of it there can be to parse/compile/re-parse each drive.
+    if_: str | None = Field(
+        default=None, alias="if", max_length=CONDITION_MAX_LEN,
+        description=f"Native condition expression, up to {CONDITION_MAX_LEN} chars.",
+    )
     # Durable per-run fire cap — the feedback-loop iteration bound.
     # An exhausted edge evaluates false.
-    max_fires: int | None = Field(default=None, ge=1)
+    max_fires: int | None = Field(
+        default=None, ge=1, le=MAX_FIRES_CAP,
+        description=f"Per-run fire cap for this edge, up to {MAX_FIRES_CAP}.",
+    )
 
 
 class TriggerSpec(BaseModel):
@@ -303,16 +370,24 @@ class LimitsSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    max_node_executions: int = Field(gt=0)
-    max_duration: str
+    max_node_executions: int = Field(
+        gt=0, le=MAX_NODE_EXECUTIONS_CAP,
+        description=f"Total node executions (incl. retries), up to {MAX_NODE_EXECUTIONS_CAP}.",
+    )
+    max_duration: str = Field(
+        description=f"Run wall-clock budget, up to {MAX_DURATION_CAP_DAYS}d.",
+    )
     # Counted per agent-backed ATTEMPT (retries are real calls).
     # runner:-backed nodes are not LLM calls and don't count.
-    max_llm_calls: int = Field(ge=0)
+    max_llm_calls: int = Field(
+        ge=0, le=MAX_LLM_CALLS_CAP,
+        description=f"Agent-backed attempts, up to {MAX_LLM_CALLS_CAP}.",
+    )
 
     @model_validator(mode="after")
     def _check_duration(self) -> LimitsSpec:
         try:
-            parse_duration(self.max_duration)
+            _check_duration_cap(self.max_duration, cap_days=MAX_DURATION_CAP_DAYS)
         except ValueError as e:
             raise ValueError(f"limits.max_duration: {e}") from e
         return self

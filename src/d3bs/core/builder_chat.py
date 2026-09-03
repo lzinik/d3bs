@@ -19,7 +19,7 @@ import logging
 from collections.abc import Callable
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .agent_loader import AgentSpec
 from .builder import (
@@ -34,7 +34,18 @@ from .builder import (
 )
 from .pipeline import StageResult, StageRunner, StageSpec
 from .toolcore import SessionTool, payload_text, validate_tool_args
-from .workflow.schema import TERMINAL_SENTINELS
+from .workflow.schema import (
+    BACKOFF_SECONDS_CAP,
+    CONDITION_MAX_LEN,
+    MAX_DURATION_CAP_DAYS,
+    MAX_FIRES_CAP,
+    MAX_LLM_CALLS_CAP,
+    MAX_NODE_EXECUTIONS_CAP,
+    NODE_TIMEOUT_SECONDS_CAP,
+    RETRY_MAX_CAP,
+    TERMINAL_SENTINELS,
+    parse_duration,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -68,9 +79,14 @@ class UpdateNodeArgs(BaseModel):
     action: str | None = None
     duration: str | None = None
     params: dict[str, str] | None = None
-    retry_max: int | None = Field(default=None, ge=0)
-    retry_backoff_seconds: float | None = Field(default=None, ge=0)
-    timeout_seconds: float | None = Field(default=None, gt=0)
+    retry_max: int | None = Field(default=None, ge=0, le=RETRY_MAX_CAP)
+    retry_backoff_seconds: float | None = Field(default=None, ge=0, le=BACKOFF_SECONDS_CAP)
+    # The tighter per-attempt cap for agent nodes (AGENT_TIMEOUT_SECONDS_CAP)
+    # is type-dependent and this model doesn't know the node's kind yet —
+    # it is enforced when the full document is validated (validate_graph /
+    # _error_count_line), same as every other cross-field node rule here
+    # (e.g. "model: requires agent:").
+    timeout_seconds: float | None = Field(default=None, gt=0, le=NODE_TIMEOUT_SECONDS_CAP)
     edge_mode: Literal["all", "first"] | None = None
     outputs: list[str] | None = None
     #: field names to remove from the node spec entirely.
@@ -89,16 +105,16 @@ class RenameNodeArgs(BaseModel):
 class ConnectEdgeArgs(BaseModel):
     from_: str = Field(..., alias="from")
     to: str
-    if_: str = Field(default="", alias="if")
-    max_fires: int | None = Field(default=None, ge=1)
+    if_: str = Field(default="", alias="if", max_length=CONDITION_MAX_LEN)
+    max_fires: int | None = Field(default=None, ge=1, le=MAX_FIRES_CAP)
 
     model_config = {"populate_by_name": True}
 
 
 class UpdateEdgeArgs(BaseModel):
     index: int = Field(..., ge=0)
-    if_: str | None = Field(default=None, alias="if")
-    max_fires: int | None = Field(default=None, ge=1)
+    if_: str | None = Field(default=None, alias="if", max_length=CONDITION_MAX_LEN)
+    max_fires: int | None = Field(default=None, ge=1, le=MAX_FIRES_CAP)
     clear: list[Literal["if", "max_fires"]] = Field(default_factory=list)
 
     model_config = {"populate_by_name": True}
@@ -116,6 +132,42 @@ class SetWorkflowMetaArgs(BaseModel):
     trigger_events: list[str] | None = None
     trigger_inputs: dict[str, str] | None = None
     trigger_map: dict[str, str] | None = None
+
+    @model_validator(mode="after")
+    def _check_limits_caps(self) -> SetWorkflowMetaArgs:
+        """M2: `limits` merges into the document verbatim (`set_workflow_meta`
+        below) — reject an out-of-range value here, with the same cap and
+        the same wording `LimitsSpec` (workflow/schema.py) would use, so
+        the model gets one consistent repair bounce regardless of whether
+        the doc was caught here or at validate_graph time."""
+        if not self.limits:
+            return self
+        for key, cap in (
+            ("max_node_executions", MAX_NODE_EXECUTIONS_CAP),
+            ("max_llm_calls", MAX_LLM_CALLS_CAP),
+        ):
+            if key not in self.limits:
+                continue
+            value = self.limits[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"limits.{key}: must be a number")
+            if not (0 <= value <= cap):
+                raise ValueError(f"limits.{key}: must be between 0 and {cap}")
+        if "max_duration" in self.limits:
+            value = self.limits["max_duration"]
+            if not isinstance(value, str):
+                raise ValueError("limits.max_duration: must be a duration string like '2h'")
+            try:
+                seconds = parse_duration(value)
+            except ValueError as e:
+                raise ValueError(f"limits.max_duration: {e}") from e
+            cap_seconds = MAX_DURATION_CAP_DAYS * 86400
+            if seconds > cap_seconds:
+                raise ValueError(
+                    f"limits.max_duration: {value!r} exceeds the "
+                    f"{MAX_DURATION_CAP_DAYS}d cap ({seconds:.0f}s > {cap_seconds}s)"
+                )
+        return self
 
 
 class EmptyArgs(BaseModel):

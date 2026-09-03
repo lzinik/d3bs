@@ -9,7 +9,19 @@ from typing import Any
 import pytest
 
 from d3bs.core.workflow.schema import (
+    AGENT_TIMEOUT_SECONDS_CAP,
+    BACKOFF_SECONDS_CAP,
+    CONDITION_MAX_LEN,
+    MAX_DURATION_CAP_DAYS,
+    MAX_FIRES_CAP,
+    MAX_LLM_CALLS_CAP,
+    MAX_NODE_EXECUTIONS_CAP,
+    NODE_TIMEOUT_SECONDS_CAP,
+    RETRY_MAX_CAP,
     SECRET_REF,
+    TIMER_DURATION_CAP_DAYS,
+    EdgeSpec,
+    NodeRetry,
     NodeSpec,
     WorkflowValidationError,
     load_workflow_doc,
@@ -250,6 +262,138 @@ def test_limits_are_required_and_validated() -> None:
     with pytest.raises(WorkflowValidationError, match="max_duration"):
         load_workflow_doc(
             _doc(limits={"max_node_executions": 1, "max_duration": "soonish", "max_llm_calls": 0})
+        )
+
+
+# ---------------------------------------------------------------------------
+#  Numeric ceilings (M2) — one over the cap, one at the cap, for each field
+# ---------------------------------------------------------------------------
+
+
+def test_retry_max_capped() -> None:
+    NodeRetry.model_validate({"max": RETRY_MAX_CAP})
+    with pytest.raises(ValueError, match="less_than_equal|less than or equal"):
+        NodeRetry.model_validate({"max": RETRY_MAX_CAP + 1})
+
+
+def test_retry_backoff_seconds_capped() -> None:
+    NodeRetry.model_validate({"backoff_seconds": BACKOFF_SECONDS_CAP})
+    with pytest.raises(ValueError, match="less_than_equal|less than or equal"):
+        NodeRetry.model_validate({"backoff_seconds": BACKOFF_SECONDS_CAP + 1})
+
+
+def test_node_timeout_seconds_capped() -> None:
+    NodeSpec.model_validate(
+        {"id": "n", "type": "action", "action": "a.b", "timeout_seconds": NODE_TIMEOUT_SECONDS_CAP}
+    )
+    with pytest.raises(ValueError):
+        NodeSpec.model_validate(
+            {
+                "id": "n", "type": "action", "action": "a.b",
+                "timeout_seconds": NODE_TIMEOUT_SECONDS_CAP + 1,
+            }
+        )
+
+
+def test_agent_node_timeout_seconds_has_tighter_cap() -> None:
+    """Agent nodes cap per-attempt timeout tighter than the generic node
+    ceiling (an agent turn is bounded work; a shell action can legitimately
+    run longer)."""
+    NodeSpec.model_validate(
+        {"id": "n", "type": "agent", "agent": "x", "timeout_seconds": AGENT_TIMEOUT_SECONDS_CAP}
+    )
+    with pytest.raises(ValueError, match="per-attempt cap"):
+        NodeSpec.model_validate(
+            {
+                "id": "n", "type": "agent", "agent": "x",
+                "timeout_seconds": AGENT_TIMEOUT_SECONDS_CAP + 1,
+            }
+        )
+    # still within the generic node cap, but over the agent-specific one
+    assert AGENT_TIMEOUT_SECONDS_CAP < NODE_TIMEOUT_SECONDS_CAP
+
+
+def test_timer_duration_capped() -> None:
+    NodeSpec.model_validate({"id": "n", "type": "timer", "duration": f"{TIMER_DURATION_CAP_DAYS}d"})
+    with pytest.raises(ValueError, match="cap"):
+        NodeSpec.model_validate(
+            {"id": "n", "type": "timer", "duration": f"{TIMER_DURATION_CAP_DAYS + 1}d"}
+        )
+
+
+def test_edge_if_length_capped() -> None:
+    EdgeSpec.model_validate({"from": "a", "to": "b", "if": "x" * CONDITION_MAX_LEN})
+    with pytest.raises(ValueError):
+        EdgeSpec.model_validate({"from": "a", "to": "b", "if": "x" * (CONDITION_MAX_LEN + 1)})
+
+
+def test_edge_max_fires_capped() -> None:
+    EdgeSpec.model_validate({"from": "a", "to": "b", "max_fires": MAX_FIRES_CAP})
+    with pytest.raises(ValueError):
+        EdgeSpec.model_validate({"from": "a", "to": "b", "max_fires": MAX_FIRES_CAP + 1})
+
+
+def test_limits_max_node_executions_capped() -> None:
+    load_workflow_doc(
+        _doc(limits={"max_node_executions": MAX_NODE_EXECUTIONS_CAP, "max_duration": "1h", "max_llm_calls": 0})
+    )
+    with pytest.raises(WorkflowValidationError):
+        load_workflow_doc(
+            _doc(
+                limits={
+                    "max_node_executions": MAX_NODE_EXECUTIONS_CAP + 1,
+                    "max_duration": "1h",
+                    "max_llm_calls": 0,
+                }
+            )
+        )
+
+
+def test_limits_max_llm_calls_capped() -> None:
+    load_workflow_doc(
+        _doc(limits={"max_node_executions": 10, "max_duration": "1h", "max_llm_calls": MAX_LLM_CALLS_CAP})
+    )
+    with pytest.raises(WorkflowValidationError):
+        load_workflow_doc(
+            _doc(
+                limits={
+                    "max_node_executions": 10,
+                    "max_duration": "1h",
+                    "max_llm_calls": MAX_LLM_CALLS_CAP + 1,
+                }
+            )
+        )
+
+
+def test_limits_max_duration_capped() -> None:
+    load_workflow_doc(
+        _doc(limits={"max_node_executions": 10, "max_duration": f"{MAX_DURATION_CAP_DAYS}d", "max_llm_calls": 0})
+    )
+    with pytest.raises(WorkflowValidationError, match=f"{MAX_DURATION_CAP_DAYS}d cap"):
+        load_workflow_doc(
+            _doc(
+                limits={
+                    "max_node_executions": 10,
+                    "max_duration": f"{MAX_DURATION_CAP_DAYS + 1}d",
+                    "max_llm_calls": 0,
+                }
+            )
+        )
+
+
+def test_absurd_max_duration_rejected_at_load_not_overflow_at_runtime() -> None:
+    """M2: `max_duration: 99999999999999d` used to raise OverflowError out
+    of `timedelta` deep inside the engine (a run stuck `running` under its
+    lease); now it never gets past load."""
+    with pytest.raises(WorkflowValidationError, match="cap"):
+        load_workflow_doc(
+            _doc(
+                limits={
+                    "max_node_executions": 10,
+                    "max_duration": "99999999999999d",
+                    "max_llm_calls": 0,
+                }
+            )
         )
 
 

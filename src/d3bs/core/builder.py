@@ -44,6 +44,8 @@ from .tools import (
     WorkflowPlanArgs,
 )
 from .workflow.schema import (
+    MAX_LLM_CALLS_CAP,
+    MAX_NODE_EXECUTIONS_CAP,
     TERMINAL_SENTINELS,
     WorkflowValidationError,
     load_workflow_doc,
@@ -198,15 +200,21 @@ def compile_graph(ir: WorkflowGraphArgs) -> tuple[dict[str, Any], list[str]]:
         trigger["inputs"] = dict(ir.trigger_inputs)
 
     # --- limits: defaults when omitted --------------------------------
+    # M2: these defaults scale with the graph (more nodes/agents -> a
+    # bigger budget), so they are clamped to the same ceilings
+    # `LimitsSpec` enforces — a doc this compiler defaults for should
+    # never need a repair round over its OWN generated numbers. Anything
+    # the model set explicitly in `ir.limits` is left for schema
+    # validation to report (the repair loop's job, not the compiler's).
     limits: dict[str, Any] = dict(ir.limits)
     if "max_node_executions" not in limits:
-        limits["max_node_executions"] = max(20, 10 * len(nodes))
+        limits["max_node_executions"] = min(MAX_NODE_EXECUTIONS_CAP, max(20, 10 * len(nodes)))
         warnings.append("limits.max_node_executions defaulted")
     if "max_duration" not in limits:
         limits["max_duration"] = "7d" if timer_count else "2h"
         warnings.append("limits.max_duration defaulted")
     if "max_llm_calls" not in limits:
-        limits["max_llm_calls"] = max(1, 3 * agent_count)
+        limits["max_llm_calls"] = min(MAX_LLM_CALLS_CAP, max(1, 3 * agent_count))
         warnings.append("limits.max_llm_calls defaulted")
 
     doc: dict[str, Any] = {

@@ -91,7 +91,20 @@ Edges carry optional conditions. **Cycles are allowed** and always governed by
 `limits`. State is a set of typed channels; nodes read upstream outputs via
 `$nodes.<id>.<field>` — the direct generalization of today's `$stages.*`
 resolution in [`core/pipeline.py`](../src/d3bs/core/pipeline.py) (same
-sandboxed-Jinja expression discipline as `skip_if`).
+sandboxed-Jinja expression discipline as `skip_if`, hardened further per
+[`core/workflow/conditions.py`](../src/d3bs/core/workflow/conditions.py):
+immutable sandbox, intercepted arithmetic, a capped `range()`, and a
+1024-char cap on `if:` itself).
+
+Every numeric knob in `limits`/`retry`/`timeout_seconds`/`max_fires` has a
+hard ceiling (`core/workflow/schema.py`: `max_duration` ≤ 90d, timer
+`duration` ≤ 30d, `retry.max` ≤ 10, `backoff_seconds` ≤ 3600s,
+`timeout_seconds` ≤ 86400s node / ≤ 3600s per agent attempt,
+`max_node_executions` ≤ 10 000, `max_llm_calls` ≤ 1000, `max_fires` ≤
+10 000) — generous enough for real workflows, tight enough that no value a
+document (or the copilot) can express parks a worker for years or hot-loops
+a retry. The copilot and the AI-builder compiler enforce/clamp to the same
+numbers.
 
 Sketch — the CI babysitter in one screen:
 

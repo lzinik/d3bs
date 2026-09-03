@@ -201,6 +201,136 @@ async def test_conditional_routing_picks_true_edge() -> None:
     assert left == [] and right == [{}]
 
 
+# ---------------------------------------------------------------------------
+#  M1: condition errors (sandbox refusal / timeout) escalate edge
+#  evaluation loudly — never a silent `False` routing decision.
+# ---------------------------------------------------------------------------
+
+
+async def test_condition_sandbox_refusal_fails_run_not_silently_false() -> None:
+    engine, _, registry, _, _ = _engine()
+    _register_recorder(registry, "probe")
+    doc = {
+        "workflow": "cond-refusal",
+        "nodes": [{"id": "probe", "type": "action", "action": "probe"}],
+        "edges": [
+            # a condition the sandbox refuses at evaluation time (not
+            # compile time): oversized `*`, M1.
+            {"from": "probe", "to": "done", "if": "('a' * 10**10) == 'x'"},
+        ],
+        "limits": _limits(),
+    }
+    _, handle = await _run(engine, doc)
+    assert handle.status == "failed"
+    assert handle.reason is not None
+    assert handle.reason.startswith("condition_error:probe->done[0]")
+
+
+async def test_condition_timeout_fails_run_not_silently_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as time_mod
+
+    import d3bs.core.workflow.engine as engine_mod
+
+    # Kept deliberately short: `asyncio.wait_for` only detaches the
+    # AWAIT from the underlying `asyncio.to_thread` job on timeout — it
+    # cannot stop the real OS thread mid-`time.sleep` (Python threads
+    # aren't forcibly cancellable). That thread keeps running in the
+    # background past this test's `await`, so it must finish (and this
+    # test must wait for it) before the test function returns; otherwise
+    # it can still be running when a LATER test's pytest capture closes,
+    # and any attempt to touch stdout/stderr from it then raises
+    # "ValueError: I/O operation on closed file" — seen once in CI from
+    # an earlier version of this test that used a much longer sleep and
+    # never waited it out.
+    _SLEEP = 0.05
+    _TIMEOUT = 0.01
+    assert _TIMEOUT < _SLEEP  # the test is meaningless otherwise
+
+    def _slow_eval(expr: str, *, trigger: Any, nodes: Any, run: Any) -> bool:
+        time_mod.sleep(_SLEEP)
+        return True
+
+    monkeypatch.setattr(engine_mod, "evaluate_condition", _slow_eval)
+    monkeypatch.setattr(engine_mod, "_CONDITION_TIMEOUT_SECONDS", _TIMEOUT)
+
+    engine, _, registry, _, _ = _engine()
+    _register_recorder(registry, "probe")
+    doc = {
+        "workflow": "cond-timeout",
+        "nodes": [{"id": "probe", "type": "action", "action": "probe"}],
+        "edges": [{"from": "probe", "to": "done", "if": "true"}],
+        "limits": _limits(),
+    }
+    _, handle = await _run(engine, doc)
+    assert handle.status == "failed"
+    assert handle.reason is not None
+    assert handle.reason.startswith("condition_error:probe->done[0]")
+    assert "exceeded" in handle.reason
+    # Drain the orphaned worker thread (see comment above) before this
+    # test — and its monkeypatches — go out of scope.
+    await asyncio.sleep(_SLEEP * 3)
+
+
+# ---------------------------------------------------------------------------
+#  M1 regression: a node's own condition evaluation must not create a
+#  window where a cycle's next lap silently coalesces away instead of
+#  running. See _fire_edges' docstring (two-pass: resolve every
+#  condition before scheduling any successor) for the mechanism.
+# ---------------------------------------------------------------------------
+
+
+async def test_condition_await_does_not_let_a_cycle_coalesce_away(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pins the ordering directly: an edge evaluator seam that yields
+    control mid-evaluation (a real ``asyncio.sleep`` inside the worker
+    thread's synchronous call, forcing a genuine thread hop) used to let
+    the OTHER branch of this two-node cycle (``a -> b -> a``) race ahead,
+    complete, and fire ``b -> a`` while ``a``'s own `_fire_edges` call —
+    evaluating its unrelated ``a -> done`` condition — had not returned
+    yet. That found ``a`` still `active` and coalesced the re-entry away,
+    silently stalling the cycle after 2 executions instead of escalating
+    at the configured cap of 7 (`failed: stalled: nothing to run` instead
+    of `escalated: limit_breached:max_node_executions`) — this is the
+    exact CI flake on `test_cycle_hits_max_node_executions_cap`,
+    reproduced deterministically here via the seam instead of relying on
+    real system load."""
+    import time as time_mod
+
+    import d3bs.core.workflow.engine as engine_mod
+
+    _SLEEP = 0.02
+
+    def _yielding_eval(expr: str, *, trigger: Any, nodes: Any, run: Any) -> bool:
+        time_mod.sleep(_SLEEP)  # force a real thread hop, every call
+        return False  # a -> done never fires; only a -> b / b -> a cycle
+
+    monkeypatch.setattr(engine_mod, "evaluate_condition", _yielding_eval)
+
+    engine, store, registry, _, _ = _engine()
+    _register_recorder(registry, "spin")
+    _register_recorder(registry, "spin2")
+    doc = {
+        "workflow": "loop-seam",
+        "nodes": [
+            {"id": "a", "type": "action", "action": "spin"},
+            {"id": "b", "type": "action", "action": "spin2"},
+        ],
+        "edges": [
+            {"from": "a", "to": "b"},
+            {"from": "b", "to": "a"},
+            {"from": "a", "to": "done", "if": "false"},
+        ],
+        "limits": _limits(max_node_executions=7),
+    }
+    run_id, handle = await _run(engine, doc)
+    assert handle.status == "escalated"
+    assert handle.reason == "limit_breached:max_node_executions"
+    assert (await store.counts(run_id))["node_executions"] == 7
+
+
 async def test_fan_out_runs_both_branches_and_or_join_coalesces() -> None:
     engine, store, registry, _, _ = _engine()
     _register_recorder(registry, "split")
@@ -471,6 +601,26 @@ async def test_llm_cap_counts_retries_and_escalates() -> None:
     _, handle = await _run(engine, doc)
     assert handle.status == "escalated"
     assert handle.reason == "limit_breached:max_llm_calls"
+    assert len(runner.calls) == 3  # 4th attempt never reached the runner
+
+
+async def test_retry_attempts_count_toward_max_node_executions() -> None:
+    """M2: a hot-retrying node's later attempts pay into
+    max_node_executions too, not just max_llm_calls — otherwise
+    `retry.max=9` could keep re-invoking a node well past the run's own
+    execution budget within ONE `_execute_with_retry` call."""
+    engine, _, _, runner, _ = _engine()
+    runner.script["chatty"] = [_failed("x")] * 10
+    doc = {
+        "workflow": "execcap",
+        "nodes": [{"id": "chatty", "type": "agent", "agent": "c", "retry": {"max": 9}}],
+        "edges": [{"from": "chatty", "to": "done"}],
+        # max_llm_calls generously high so max_node_executions trips first.
+        "limits": _limits(max_node_executions=3, max_llm_calls=100),
+    }
+    _, handle = await _run(engine, doc)
+    assert handle.status == "escalated"
+    assert handle.reason == "limit_breached:max_node_executions"
     assert len(runner.calls) == 3  # 4th attempt never reached the runner
 
 

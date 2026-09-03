@@ -42,6 +42,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from types import MappingProxyType
 from typing import Any
 
 from ..config import DevflowConfig
@@ -60,6 +61,31 @@ from .schema import (
 from .store_protocol import ExecRow, NodeKind, RunRow, WorkflowStore
 
 _log = logging.getLogger(__name__)
+
+# M1: wall-clock backstop for one condition evaluation, run in a worker
+# thread by `_fire_edges`/`_eval_condition` — a backstop for whatever the
+# sandbox's own binop/range guards (conditions.py) don't anticipate, not
+# the primary defense (cancelling the awaiting task does not stop a
+# wedged OS thread; the guards are what keep it from wedging).
+_CONDITION_TIMEOUT_SECONDS = 2.0
+
+
+def _freeze_for_condition(value: Any) -> Any:
+    """Recursively wrap ``value`` in read-only containers for condition
+    evaluation ONLY (M1). ``ImmutableSandboxedEnvironment`` already blocks
+    known-mutable method calls (``dict.update`` etc.) from inside the
+    template; this is defense in depth in case that allowlist ever has a
+    gap. Deliberately NOT applied to ``_RunState.ctx()`` itself — that
+    context also feeds ``resolve_structure`` (node ``inputs:``/``with:``),
+    which type-checks via ``isinstance(x, dict)``, so a bare
+    ``MappingProxyType``/``tuple`` there would silently break every
+    ``$trigger``/``$nodes``/``$run`` reference in node parameters.
+    """
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze_for_condition(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_for_condition(v) for v in value)
+    return value
 
 
 class WorkflowEngineError(RuntimeError):
@@ -662,6 +688,22 @@ class WorkflowEngine:
                 # _schedule; only genuine retries consume an additional
                 # one here — llm cap counts attempts, so a retrying node
                 # still pays per invocation, just not twice for attempt 1.
+                #
+                # M2: a retry is another execution of the same node, so it
+                # also counts against max_node_executions — otherwise
+                # `retry.max=10, backoff_seconds=0` could hot-loop well
+                # past the run's own execution budget within this ONE
+                # _execute_with_retry call (max_node_executions is now
+                # capped at load time too, but that only bounds how high
+                # the budget can be set, not whether retries pay into it).
+                rs.exec_count += 1
+                if rs.exec_count > rs.doc.limits.max_node_executions:
+                    rs.set_terminal("escalated", "limit_breached:max_node_executions")
+                    log_event(
+                        _log, logging.WARNING, "run.limit_breached",
+                        run_id=rs.run.run_id, node=node.id, limit="max_node_executions",
+                    )
+                    return "failed", {}, "node execution budget exhausted", None
                 await self._store.update_execution_attempt(rs.run.run_id, seq, attempt)
                 if node.type == "agent" and node.agent:
                     rs.llm_calls += 1
@@ -833,18 +875,71 @@ class WorkflowEngine:
         )
         if rs.terminal is not None:
             return  # a terminal signal already stands; no further routing
-        fired = self._fire_edges(rs, node)
+        fired = await self._fire_edges(rs, node)
         if not fired:
             if status in ("failed", "escalated"):
                 rs.unrouted_failure = (node.id, status, error)
             else:
                 rs.stalled_node = node.id
 
-    def _fire_edges(
+    async def _eval_condition(self, rs: _RunState, expr: str) -> bool:
+        """M1: run the (potentially slow/CPU-bound) condition sandbox in a
+        worker thread under a wall-clock timeout, over read-only views of
+        the run context. A timeout raises exactly like a sandbox refusal —
+        :class:`ConditionError` — so the caller never has to special-case
+        it; neither ever evaluates as a silent ``False``.
+        """
+        ctx = rs.ctx()
+        frozen = {k: _freeze_for_condition(v) for k, v in ctx.items()}
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    evaluate_condition,
+                    expr,
+                    trigger=frozen["trigger"],
+                    nodes=frozen["nodes"],
+                    run=frozen["run"],
+                ),
+                timeout=_CONDITION_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as e:
+            raise ConditionError(
+                f"condition {expr!r} exceeded {_CONDITION_TIMEOUT_SECONDS}s"
+            ) from e
+
+    async def _fire_edges(
         self, rs: _RunState, node: NodeSpec, *, skip_targets: set[str] | None = None
     ) -> bool:
-        """Evaluate outgoing edges in doc order; returns True if any fired."""
-        fired_any = False
+        """Evaluate outgoing edges in doc order; returns True if any fired.
+
+        Two passes, deliberately: pass 1 walks edges in doc order exactly
+        as before this had a worker-thread hop (same max_fires/condition
+        checks, same early stop on a terminal-sentinel winner or
+        ``edge_mode="first"``) but does not call ``_schedule`` yet — it
+        only records which edges won. Pass 2 applies every in-memory
+        effect (edge_fires bookkeeping, the terminal set+return,
+        ``_schedule``) back-to-back with NO ``await`` in between.
+
+        Why the split: ``_schedule`` calls ``asyncio.create_task``, and
+        once a successor task exists it can start running the moment
+        this coroutine next yields. Before this split, that yield could
+        happen mid-pass, at a LATER sibling edge's condition await (M1's
+        worker-thread hop) — so a fast successor could race ahead,
+        complete, and fire back into THIS node while THIS node's own
+        ``_fire_edges`` call (and therefore its task) had not returned
+        yet. That finds the node still ``active`` (its task genuinely
+        hasn't finished) and the coalescing guard drops the fire as if
+        it were a concurrent duplicate — silently ending a cycle early
+        instead of escalating on its execution cap (caught as a rare CI
+        flake on ``test_cycle_hits_max_node_executions_cap``: ``escalated``
+        expected, ``failed: stalled: nothing to run`` observed). Deferring
+        every ``_schedule`` call until every condition for this
+        completion is already resolved closes that window: no successor
+        task can exist, let alone run, until this node's edge-firing
+        decision for THIS completion is fully settled — restoring the
+        atomicity ``_fire_edges`` had before any edge could await.
+        """
+        winners: list[tuple[str, str]] = []  # (edge_fires key, target)
         for idx, edge in rs.doc.edges_from(node.id):
             if skip_targets and edge.to in skip_targets:
                 continue
@@ -853,22 +948,26 @@ class WorkflowEngine:
                 continue
             if edge.if_ is not None:
                 try:
-                    ctx = rs.ctx()
-                    if not evaluate_condition(
-                        edge.if_, trigger=ctx["trigger"], nodes=ctx["nodes"], run=ctx["run"]
-                    ):
+                    if not await self._eval_condition(rs, edge.if_):
                         continue
                 except ConditionError as e:
-                    rs.set_terminal("failed", f"edge condition error on {key}: {e}")
+                    # M1: a condition error is a hard failure of edge
+                    # evaluation, not a silent `False` — it never routes
+                    # anywhere, it terminates the run loudly instead.
+                    rs.set_terminal("failed", f"condition_error:{key}: {e}")
                     return True
+            winners.append((key, edge.to))
+            if edge.to in TERMINAL_SENTINELS or node.edge_mode == "first":
+                break
+
+        fired_any = False
+        for key, target in winners:
             rs.edge_fires[key] = rs.edge_fires.get(key, 0) + 1
             fired_any = True
-            if edge.to in TERMINAL_SENTINELS:
-                rs.set_terminal(edge.to, None)
+            if target in TERMINAL_SENTINELS:
+                rs.set_terminal(target, None)
                 return True
-            self._schedule(rs, edge.to)
-            if node.edge_mode == "first":
-                break
+            self._schedule(rs, target)
         return fired_any
 
     # ------------------------------------------------------------------
@@ -970,6 +1069,6 @@ class WorkflowEngine:
             }
             if node.edge_mode == "first" and ran_after:
                 continue  # its single fire already happened
-            self._fire_edges(rs, node, skip_targets=ran_after)
+            await self._fire_edges(rs, node, skip_targets=ran_after)
             if rs.terminal is not None:
                 return
