@@ -3,11 +3,11 @@
 A driver subprocess runs a real engine against a tmp db file. The test
 SIGKILLs it while an action is deliberately sleeping (journal row is
 ``pending``), then resumes in-process with the same action set and
-asserts: completed actions are adopted from the journal (their side
-effect appears exactly once), the interrupted idempotent action re-runs
-(side effect appears exactly once — the crashed attempt never got to
-write), and the run completes. A second test shows the non-idempotent
-variant escalating instead.
+asserts, per M13 / decision #8 idempotency class: RETRY_SAFE and
+REPLAY_SAFE both re-run the interrupted action cleanly on resume (its
+side effect appears exactly once — the crashed attempt never got to
+write); NEVER_RERUN escalates instead, leaving the journal row
+untouched for a human to check.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 
-from d3bs.core.workflow.actions import ActionContext, ActionRegistry
+from d3bs.core.workflow.actions import ActionContext, ActionRegistry, Idempotency
 from d3bs.core.workflow.engine import WorkflowEngine
 from d3bs.core.workflow.store import WorkflowStore
 
@@ -103,7 +103,7 @@ _DRIVER = textwrap.dedent(
 )
 
 
-def _registry(work: Path, *, slow_idempotent: bool) -> ActionRegistry:
+def _registry(work: Path, *, slow_class: Idempotency) -> ActionRegistry:
     reg = ActionRegistry()
     sidefx = work / "sidefx.log"
 
@@ -122,9 +122,9 @@ def _registry(work: Path, *, slow_idempotent: bool) -> ActionRegistry:
             f.write("b\n")
         return {}
 
-    reg.register("sidefx.write", write, idempotent=True)
-    reg.register("sidefx.slow", slow, idempotent=slow_idempotent)
-    reg.register("sidefx.write_b", write_b, idempotent=True)
+    reg.register("sidefx.write", write, idempotency=Idempotency.RETRY_SAFE)
+    reg.register("sidefx.slow", slow, idempotency=slow_class)
+    reg.register("sidefx.write_b", write_b, idempotency=Idempotency.RETRY_SAFE)
     return reg
 
 
@@ -158,11 +158,11 @@ def _crash_driver(work: Path) -> None:
     proc.wait(timeout=10)
 
 
-async def _resume(work: Path, *, slow_idempotent: bool):
+async def _resume(work: Path, *, slow_class: Idempotency):
     store = WorkflowStore(work / "wf.db")
     engine = WorkflowEngine(
         store=store,
-        registry=_registry(work, slow_idempotent=slow_idempotent),
+        registry=_registry(work, slow_class=slow_class),
         stage_runner=None,  # type: ignore[arg-type]
         agent_resolver=lambda n, p: None,
         sandbox_factory=lambda: None,  # type: ignore[arg-type, return-value]
@@ -172,14 +172,22 @@ async def _resume(work: Path, *, slow_idempotent: bool):
     return store, run_id, handle
 
 
-async def test_sigkill_mid_action_resume_exactly_once(tmp_path: Path) -> None:
+@pytest.mark.parametrize("slow_class", [Idempotency.RETRY_SAFE, Idempotency.REPLAY_SAFE])
+async def test_sigkill_mid_action_resume_exactly_once(
+    tmp_path: Path, slow_class: Idempotency
+) -> None:
+    """M13 crash-resume matrix: both RETRY_SAFE and REPLAY_SAFE re-run
+    an interrupted (`pending`) action cleanly on resume — the classes
+    only differ in whether a blind IN-execution retry is allowed
+    (`core/workflow/engine.py::_execute_with_retry`), not in this
+    crash-resume behaviour."""
     await asyncio.to_thread(_crash_driver, tmp_path)
 
     # Crash state: 'a' journaled done + written; 'slow' journaled pending,
     # nothing written; 'b' never started.
     assert (tmp_path / "sidefx.log").read_text() == "a\n"
 
-    store, run_id, handle = await _resume(tmp_path, slow_idempotent=True)
+    store, run_id, handle = await _resume(tmp_path, slow_class=slow_class)
     assert handle.status == "done"
     # exactly-once: 'a' adopted from journal (NOT re-run), slow re-ran once,
     # b ran once.
@@ -197,14 +205,19 @@ async def test_sigkill_mid_action_resume_exactly_once(tmp_path: Path) -> None:
     assert journal_a is not None and journal_a.status == "done"
 
 
-async def test_sigkill_non_idempotent_pending_escalates(tmp_path: Path) -> None:
+async def test_sigkill_never_rerun_pending_escalates(tmp_path: Path) -> None:
     await asyncio.to_thread(_crash_driver, tmp_path)
 
-    store, run_id, handle = await _resume(tmp_path, slow_idempotent=False)
+    store, run_id, handle = await _resume(tmp_path, slow_class=Idempotency.NEVER_RERUN)
     assert handle.status == "escalated"
     assert handle.reason is not None and "non-idempotent" in handle.reason
+    assert "never_rerun" in handle.reason
     assert "sidefx.slow" in handle.reason
     # nothing was re-executed
     assert (tmp_path / "sidefx.log").read_text() == "a\n"
     run = await store.get_run(run_id)
     assert run is not None and run.status == "escalated"
+    # the pending journal row is left exactly as the crash left it — for
+    # a human to check, not silently discarded or completed.
+    journal_slow = await store.journal_get(run_id, "slow:2")
+    assert journal_slow is not None and journal_slow.status == "pending"

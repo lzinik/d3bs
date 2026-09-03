@@ -12,7 +12,7 @@ import pytest
 
 from d3bs.core.config import _ENV_PATTERN
 from d3bs.core.pipeline import StageResult
-from d3bs.core.workflow.actions import ActionContext, ActionError, ActionRegistry
+from d3bs.core.workflow.actions import ActionContext, ActionError, ActionRegistry, Idempotency
 from d3bs.core.workflow.engine import (
     _BIND_REF_RE,
     Clock,
@@ -635,6 +635,297 @@ async def test_runner_backed_nodes_do_not_consume_llm_budget() -> None:
     _, handle = await _run(engine, doc)
     assert handle.status == "done"
     assert len(runner.calls) == 1
+
+
+# ---------------------------------------------------------------------------
+#  M13 / decision #8: idempotency classes govern in-execution retry,
+#  timeout, and crash-resume.
+# ---------------------------------------------------------------------------
+
+
+async def test_retry_safe_action_retries_after_issue() -> None:
+    """RETRY_SAFE keeps today's behaviour: retried regardless of whether
+    the failure happened before or after the action was issued."""
+    engine, _, registry, _, _ = _engine()
+    calls: list[int] = []
+
+    async def flaky(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        calls.append(1)
+        if len(calls) < 3:
+            raise ActionError(f"boom {len(calls)}")
+        return {"ok": True}
+
+    registry.register("check.flaky", flaky, idempotency=Idempotency.RETRY_SAFE)
+    doc = {
+        "workflow": "retry-safe",
+        "nodes": [{"id": "a", "type": "action", "action": "check.flaky",
+                   "retry": {"max": 5}}],
+        "edges": [{"from": "a", "to": "done"}],
+        "limits": _limits(),
+    }
+    _, handle = await _run(engine, doc)
+    assert handle.status == "done"
+    assert len(calls) == 3
+
+
+async def test_replay_safe_action_does_not_retry_after_issue() -> None:
+    """M13: once the journal `pending` row is written (the action was
+    issued), a REPLAY_SAFE action must NOT be blindly retried within the
+    same execution — only a fresh crash-resume attempt (which its
+    external key protects) may re-run it."""
+    engine, store, registry, _, _ = _engine()
+    calls: list[int] = []
+
+    async def flaky(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        calls.append(1)
+        raise ActionError("always fails after issue")
+
+    registry.register("mr.replay", flaky, idempotency=Idempotency.REPLAY_SAFE)
+    doc = {
+        "workflow": "replay-safe-no-retry",
+        "nodes": [{"id": "a", "type": "action", "action": "mr.replay",
+                   "retry": {"max": 5}}],
+        "edges": [
+            {"from": "a", "to": "done", "if": "$nodes.a.status == 'ok'"},
+            {"from": "a", "to": "escalated", "if": "$nodes.a.status == 'failed'"},
+        ],
+        "limits": _limits(),
+    }
+    run_id, handle = await _run(engine, doc)
+    assert handle.status == "escalated"
+    assert len(calls) == 1  # no retry once issued
+    journal = await store.journal_get(run_id, "a:1")
+    assert journal is not None and journal.status == "failed"
+
+
+async def test_never_rerun_action_does_not_retry_after_issue() -> None:
+    engine, store, registry, _, _ = _engine()
+    calls: list[int] = []
+
+    async def flaky(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        calls.append(1)
+        raise ActionError("always fails after issue")
+
+    registry.register("comment.never", flaky, idempotency=Idempotency.NEVER_RERUN)
+    doc = {
+        "workflow": "never-rerun-no-retry",
+        "nodes": [{"id": "a", "type": "action", "action": "comment.never",
+                   "retry": {"max": 5}}],
+        "edges": [
+            {"from": "a", "to": "done", "if": "$nodes.a.status == 'ok'"},
+            {"from": "a", "to": "escalated", "if": "$nodes.a.status == 'failed'"},
+        ],
+        "limits": _limits(),
+    }
+    run_id, handle = await _run(engine, doc)
+    assert handle.status == "escalated"
+    assert len(calls) == 1
+    journal = await store.journal_get(run_id, "a:1")
+    assert journal is not None and journal.status == "failed"
+
+
+async def test_replay_safe_action_pre_issue_failure_still_retries() -> None:
+    """A pre-issue failure — secret resolution fails before
+    `journal_begin` ever runs, so nothing was issued yet — is NOT gated
+    by M13's no-retry-after-issue rule: the ordinary retry loop still
+    applies. The schema itself rejects `retry.max>0` on a NEVER_RERUN
+    node (`_check_retry_vs_idempotency`), so REPLAY_SAFE is the
+    interesting class to prove this for — it's the one whose POST-issue
+    retries are restricted."""
+    calls: list[int] = []
+
+    async def resolver(kind: str, key: str) -> str:
+        calls.append(1)
+        if len(calls) < 2:
+            raise SecretResolutionError("credential not ready yet")
+        return "resolved-value"
+
+    engine, _, registry, _, _ = _engine(secret_resolver=resolver)
+
+    async def act(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True}
+
+    registry.register("mr.replay_preissue", act, idempotency=Idempotency.REPLAY_SAFE)
+    doc = {
+        "workflow": "replay-safe-pre-issue-retry",
+        "nodes": [{"id": "a", "type": "action", "action": "mr.replay_preissue",
+                   "with": {"t": "${secret:X}"}, "retry": {"max": 2}}],
+        "edges": [{"from": "a", "to": "done"}],
+        "limits": _limits(),
+    }
+    _, handle = await _run(engine, doc)
+    assert handle.status == "done"
+    assert len(calls) == 2  # attempt 1's resolution failed pre-issue; retried
+
+
+async def test_replay_safe_action_timeout_after_issue_escalates() -> None:
+    """M13: a timeout that fires AFTER the action was issued must not be
+    treated as an ordinary retryable failure for a REPLAY_SAFE action —
+    the engine cannot tell whether the side effect landed, so it
+    escalates instead of silently re-running (or letting `retry.max`
+    re-invoke) something that might have already happened."""
+    engine, store, registry, _, _ = _engine()
+
+    async def hang(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        await asyncio.sleep(10)
+        return {}  # pragma: no cover — never reached
+
+    registry.register("mr.hang", hang, idempotency=Idempotency.REPLAY_SAFE)
+    doc = {
+        "workflow": "replay-safe-timeout",
+        "nodes": [{"id": "a", "type": "action", "action": "mr.hang",
+                   "timeout_seconds": 0.01, "retry": {"max": 3}}],
+        "edges": [
+            {"from": "a", "to": "done", "if": "$nodes.a.status == 'ok'"},
+            {"from": "a", "to": "escalated", "if": "$nodes.a.status == 'escalated'"},
+        ],
+        "limits": _limits(),
+    }
+    run_id, handle = await _run(engine, doc)
+    assert handle.status == "escalated"
+    # A routed edge into a terminal sentinel always nulls `handle.reason`
+    # (see `_fire_edges`'s `rs.set_terminal(target, None)`) — the node's
+    # OWN error is on its execution row instead.
+    execs = await store.list_executions(run_id)
+    node_a = next(e for e in execs if e.node_id == "a")
+    assert node_a.status == "escalated"
+    assert node_a.error is not None
+    assert "timeout:unknown_side_effect_state" in node_a.error
+    journal = await store.journal_get(run_id, "a:1")
+    assert journal is not None and journal.status == "failed"  # not left pending
+
+
+async def test_retry_safe_action_timeout_retries_as_today() -> None:
+    engine, _, registry, _, _ = _engine()
+    calls: list[int] = []
+
+    async def slow_then_fast(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        calls.append(1)
+        if len(calls) == 1:
+            await asyncio.sleep(10)
+        return {"ok": True}
+
+    registry.register("check.slow", slow_then_fast, idempotency=Idempotency.RETRY_SAFE)
+    doc = {
+        "workflow": "retry-safe-timeout",
+        "nodes": [{"id": "a", "type": "action", "action": "check.slow",
+                   "timeout_seconds": 0.01, "retry": {"max": 2}}],
+        "edges": [{"from": "a", "to": "done"}],
+        "limits": _limits(),
+    }
+    _, handle = await _run(engine, doc)
+    assert handle.status == "done"
+    assert len(calls) == 2
+
+
+async def test_never_rerun_action_timeout_after_issue_journal_marked_failed() -> None:
+    """A `wait_for`-driven timeout reaching `_execute_action` (here, on
+    a NEVER_RERUN action) must mark the journal row it began `failed`
+    rather than leaving it `pending` forever — a `pending` row with no
+    live driver is exactly the state crash-resume exists to clean up,
+    and this node has already resolved (`escalated`), so nothing else
+    would ever revisit it."""
+    engine, store, registry, _, _ = _engine()
+
+    async def hang(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        await asyncio.sleep(10)
+        return {}  # pragma: no cover
+
+    registry.register("hang.action", hang, idempotency=Idempotency.NEVER_RERUN)
+    doc = {
+        "workflow": "cancelled-journal",
+        "nodes": [{"id": "a", "type": "action", "action": "hang.action",
+                   "timeout_seconds": 0.01}],
+        "edges": [
+            {"from": "a", "to": "done", "if": "$nodes.a.status == 'ok'"},
+            {"from": "a", "to": "escalated", "if": "$nodes.a.status == 'escalated'"},
+        ],
+        "limits": _limits(),
+    }
+    run_id, handle = await _run(engine, doc)
+    assert handle.status == "escalated"
+    journal = await store.journal_get(run_id, "a:1")
+    assert journal is not None and journal.status == "failed"
+
+
+async def test_never_rerun_pending_journal_escalates_on_resume() -> None:
+    """M13 crash-resume matrix: a `pending` journal row for a
+    NEVER_RERUN action must escalate rather than be re-run — simulated
+    here by cancelling the drive mid-action (same technique as
+    `test_edge_fires_survive_a_crash_before_any_park_or_finalize`)."""
+    store = WorkflowStore(":memory:")
+    registry = ActionRegistry()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def never(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        started.set()
+        await gate.wait()
+        return {}
+
+    registry.register("post.never", never, idempotency=Idempotency.NEVER_RERUN)
+    doc = load_workflow_doc(
+        {
+            "workflow": "never-rerun-crash",
+            "nodes": [{"id": "a", "type": "action", "action": "post.never"}],
+            "edges": [{"from": "a", "to": "done"}],
+            "limits": _limits(),
+        }
+    )
+    engine1, *_ = _engine(store=store, registry=registry)
+    run_id = await engine1.start_run(doc, {})
+    drive_task = asyncio.create_task(engine1.execute(run_id))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    drive_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await drive_task
+    gate.set()
+
+    engine2, *_ = _engine(store=store, registry=registry)
+    handle = await engine2.resume(run_id)
+    assert handle.status == "escalated"
+    assert handle.reason is not None and "non-idempotent" in handle.reason
+    assert "never_rerun" in handle.reason
+
+
+async def test_replay_safe_pending_journal_reruns_on_resume() -> None:
+    """Same crash shape as above, but REPLAY_SAFE: the resumed run must
+    re-execute the interrupted action rather than escalate."""
+    store = WorkflowStore(":memory:")
+    registry = ActionRegistry()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    calls: list[int] = []
+
+    async def replay(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        calls.append(1)
+        if len(calls) == 1:
+            started.set()
+            await gate.wait()
+        return {}
+
+    registry.register("mr.replay_resume", replay, idempotency=Idempotency.REPLAY_SAFE)
+    doc = load_workflow_doc(
+        {
+            "workflow": "replay-safe-crash",
+            "nodes": [{"id": "a", "type": "action", "action": "mr.replay_resume"}],
+            "edges": [{"from": "a", "to": "done"}],
+            "limits": _limits(),
+        }
+    )
+    engine1, *_ = _engine(store=store, registry=registry)
+    run_id = await engine1.start_run(doc, {})
+    drive_task = asyncio.create_task(engine1.execute(run_id))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    drive_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await drive_task
+    gate.set()
+
+    engine2, *_ = _engine(store=store, registry=registry)
+    handle = await engine2.resume(run_id)
+    assert handle.status == "done"
+    assert len(calls) == 2  # interrupted attempt + the resumed re-run
 
 
 async def test_max_duration_breach_escalates() -> None:

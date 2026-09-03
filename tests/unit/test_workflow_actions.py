@@ -12,6 +12,7 @@ from d3bs.core.workflow.actions import (
     ActionContext,
     ActionError,
     ActionRegistry,
+    Idempotency,
     ProviderRouter,
 )
 
@@ -71,6 +72,49 @@ def test_duplicate_registration_rejected() -> None:
     reg.register("x.y", act, idempotent=True)
     with pytest.raises(ValueError, match="already registered"):
         reg.register("x.y", act, idempotent=False)
+
+
+# ---------------------------------------------------------------------------
+#  M13 / decision #8: Idempotency classes + the legacy bool shim
+# ---------------------------------------------------------------------------
+
+
+async def test_register_with_idempotency_enum() -> None:
+    reg = ActionRegistry()
+
+    async def act(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    reg.register("a.replay", act, idempotency=Idempotency.REPLAY_SAFE)
+    reg.register("a.never", act, idempotency=Idempotency.NEVER_RERUN)
+    assert reg.get("a.replay").idempotency is Idempotency.REPLAY_SAFE
+    assert reg.get("a.replay").idempotent is True
+    assert reg.get("a.never").idempotency is Idempotency.NEVER_RERUN
+    assert reg.get("a.never").idempotent is False
+
+
+def test_register_legacy_bool_shim_maps_to_classes() -> None:
+    reg = ActionRegistry()
+
+    async def act(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    reg.register("legacy.true", act, idempotent=True)
+    reg.register("legacy.false", act, idempotent=False)
+    assert reg.get("legacy.true").idempotency is Idempotency.RETRY_SAFE
+    assert reg.get("legacy.false").idempotency is Idempotency.NEVER_RERUN
+
+
+def test_register_requires_exactly_one_of_idempotency_or_legacy_bool() -> None:
+    reg = ActionRegistry()
+
+    async def act(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    with pytest.raises(TypeError, match="needs idempotency="):
+        reg.register("x", act)
+    with pytest.raises(TypeError, match="got both"):
+        reg.register("y", act, idempotency=Idempotency.RETRY_SAFE, idempotent=True)
 
 
 async def test_unknown_action_raises_action_error() -> None:

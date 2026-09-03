@@ -266,6 +266,93 @@ def test_limits_are_required_and_validated() -> None:
 
 
 # ---------------------------------------------------------------------------
+#  M13 / decision #8: retry.max > 0 on a NEVER_RERUN action is rejected
+#  at load time. `gitlab.post_mr_comment` (NEVER_RERUN) and
+#  `gitlab.create_mr` (REPLAY_SAFE) are real builtin actions so the
+#  check exercises the actual registry, not a stand-in.
+# ---------------------------------------------------------------------------
+
+
+def test_retry_on_never_rerun_action_rejected_at_load() -> None:
+    with pytest.raises(WorkflowValidationError, match="never_rerun") as exc_info:
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {
+                        "id": "a", "type": "action", "action": "gitlab.post_mr_comment",
+                        "retry": {"max": 1},
+                    },
+                    {"id": "b", "type": "action", "action": "x.z"},
+                ],
+            )
+        )
+    assert exc_info.value.structured
+    entry = exc_info.value.structured[0]
+    assert entry["node_id"] == "a"
+    assert entry["field"] == "retry.max"
+    assert entry["loc"] == ["nodes", 0, "retry", "max"]
+
+
+def test_retry_zero_on_never_rerun_action_is_fine() -> None:
+    load_workflow_doc(
+        _doc(
+            nodes=[
+                {"id": "a", "type": "action", "action": "gitlab.post_mr_comment"},
+                {"id": "b", "type": "action", "action": "x.z"},
+            ],
+        )
+    )
+
+
+def test_retry_on_replay_safe_action_is_allowed() -> None:
+    """REPLAY_SAFE keeps its retry.max — the engine restricts what it
+    covers (pre-issue failures only; see core/workflow/engine.py) but
+    the schema does not reject it."""
+    load_workflow_doc(
+        _doc(
+            nodes=[
+                {
+                    "id": "a", "type": "action", "action": "gitlab.create_mr",
+                    "retry": {"max": 2},
+                    "with": {"source_branch": "b", "title": "t", "body": "b"},
+                },
+                {"id": "b", "type": "action", "action": "x.z"},
+            ],
+        )
+    )
+
+
+def test_retry_on_retry_safe_action_is_allowed() -> None:
+    load_workflow_doc(
+        _doc(
+            nodes=[
+                {
+                    "id": "a", "type": "action", "action": "repo.check_mr",
+                    "retry": {"max": 2},
+                    "with": {"repo_host": "h", "repo_path": "ns/n", "mr_id": "1"},
+                },
+                {"id": "b", "type": "action", "action": "x.z"},
+            ],
+        )
+    )
+
+
+def test_retry_on_unregistered_action_is_not_this_checks_job() -> None:
+    """An unknown action name is a separate, pre-existing validation
+    concern (the builder's own action-name check); this rule only fires
+    for actions it can actually classify."""
+    load_workflow_doc(
+        _doc(
+            nodes=[
+                {"id": "a", "type": "action", "action": "totally.unknown",
+                 "retry": {"max": 1}},
+                {"id": "b", "type": "action", "action": "x.z"},
+            ],
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
 #  Numeric ceilings (M2) — one over the cap, one at the cap, for each field
 # ---------------------------------------------------------------------------
 

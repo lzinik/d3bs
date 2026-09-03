@@ -555,6 +555,39 @@ class GitLabClient(RepoProvider):
 
     # ------------------------------------------------------------ MR ops
 
+    async def find_mr_by_source_branch(
+        self, repo: RepoRef, source_branch: str
+    ) -> MR | None:
+        """M13/decision #8: the idempotency key for ``create_mr``.
+
+        GitLab permits at most one *open* MR per source branch per
+        target project, so this lookup is a reliable "did I already do
+        this" check for a create that has no id of its own to retry
+        against — called before every ``create_mr`` (fresh or replayed
+        after an unknown-state crash) so a lost response never produces
+        a duplicate MR. Returns ``None`` when no open MR exists for the
+        branch.
+        """
+        self._check_host(repo)
+        source_branch = validate_branch_name(source_branch)
+        client = self._get_client()
+        path = f"/api/v4/projects/{_project_path(repo)}/merge_requests"
+
+        def _get() -> Any:
+            return client.get(
+                path, params={"source_branch": source_branch, "state": "opened"}
+            )
+
+        resp = await request_with_retry(
+            _get, label=f"gitlab find_mr_by_source_branch {source_branch}"
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, list) or not data:
+            return None
+        first = data[0]
+        return _mr_from_json(first) if isinstance(first, dict) else None
+
     async def create_mr(
         self,
         repo: RepoRef,

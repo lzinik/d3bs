@@ -22,7 +22,7 @@ from typing import Any
 
 from ..outbound_text import sanitize_provider_text
 from ..providers import RepoRef
-from .actions import ActionContext, ActionError, ActionRegistry
+from .actions import ActionContext, ActionError, ActionRegistry, Idempotency
 
 # git_commit_all only: shape check on ctx.run_id (engine/state-assigned,
 # e.g. "exp-<hex>" from the export sidecar or the engine's own run ids).
@@ -231,19 +231,52 @@ async def gitlab_create_mr(ctx: ActionContext, args: dict[str, Any]) -> dict[str
     missing = [k for k in required if not args.get(k)]
     if missing:
         raise ActionError(f"missing required args: {missing}")
-    labels = args.get("labels") or []
+    # L13: `labels` must be a list. A bare string (a workflow author
+    # writing `labels: "urgent"` instead of `labels: ["urgent"]`) used to
+    # pass the `"d3bs" not in labels` substring check and then get
+    # spread character-by-character by `[*labels]` — silently turning
+    # one label into `["d3bs", 'u', 'r', 'g', 'e', 'n', 't']`.
+    raw_labels = args.get("labels")
+    if raw_labels is None:
+        labels: list[str] = []
+    elif isinstance(raw_labels, str):
+        labels = [raw_labels]
+    elif isinstance(raw_labels, list) and all(isinstance(x, str) for x in raw_labels):
+        labels = list(raw_labels)
+    else:
+        raise ActionError(
+            f"labels must be a string or a list of strings, got {raw_labels!r}"
+        )
     if "d3bs" not in labels:
         labels = ["d3bs", *labels]
-    mr = await ctx.provider("gitlab").create_mr(
+    gitlab = ctx.provider("gitlab")
+    source_branch = str(args["source_branch"])
+    # M13/decision #8: `create_mr` has no external idempotency key of its
+    # own (GitLab hands back a new MR id on every POST), so a re-run
+    # after an unknown-state crash (the earlier attempt's response never
+    # made it back, or the process died between the POST and the journal
+    # write) would open a duplicate MR. Look the MR up by source branch
+    # first — GitLab enforces at most one *open* MR per source branch per
+    # target project, so this lookup IS the idempotency key. Only a fresh
+    # POST when none is found.
+    existing = await gitlab.find_mr_by_source_branch(repo, source_branch)
+    if existing is not None:
+        return {
+            "mr_id": existing.id,
+            "mr_url": existing.url,
+            "title": existing.title,
+            "already_created": True,
+        }
+    mr = await gitlab.create_mr(
         repo,
-        source_branch=str(args["source_branch"]),
+        source_branch=source_branch,
         target_branch=str(args.get("target_branch") or repo.default_branch),
         title=str(args["title"]),
         body=str(args["body"]),
         draft=bool(args.get("draft", False)),
         labels=labels,
     )
-    return {"mr_id": mr.id, "mr_url": mr.url, "title": mr.title}
+    return {"mr_id": mr.id, "mr_url": mr.url, "title": mr.title, "already_created": False}
 
 
 async def gitlab_post_mr_comment(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -400,34 +433,101 @@ async def context_search(ctx: ActionContext, args: dict[str, Any]) -> dict[str, 
 
 
 def register_builtin_actions(registry: ActionRegistry) -> None:
+    """M13 / decision #8: every action below is classified with a
+    one-line reason. See `Idempotency` in `.actions` for what each class
+    means to the engine's retry and crash-resume logic. Where the class
+    is `REPLAY_SAFE`, the comment names the external key that makes a
+    replayed invocation notice the side effect already happened."""
     reg = registry.register
-    reg("workspace.setup", workspace_setup, idempotent=True,
+    reg("workspace.setup", workspace_setup, idempotency=Idempotency.REPLAY_SAFE,
         description="sandbox start + warm/cold clone + git identity")
-    reg("workspace.teardown", workspace_teardown, idempotent=True,
+    # REPLAY_SAFE: key = the workspace never survives a crash, so a
+    # resumed run always starts from a fresh sandbox/clone — nothing
+    # stale to duplicate. NOT retry-safe within one live execution
+    # though: a retry after `sandbox.start()` succeeded but a later step
+    # timed out would leak a second live container (the caller has no
+    # way to find/destroy the first one — see H14).
+    reg("workspace.teardown", workspace_teardown, idempotency=Idempotency.RETRY_SAFE,
         description="destroy the live workspace sandbox")
-    reg("git.create_branch", git_create_branch, idempotent=True,
+    # RETRY_SAFE: `Sandbox.destroy()` nulls out its own container handle
+    # after stopping it, and this wrapper pops the handle from run state
+    # before calling it — a second call (same execution or after a
+    # crash, when the handle is gone entirely) finds nothing to destroy
+    # and returns `{"destroyed": False}`. No side effect to duplicate.
+    reg("git.create_branch", git_create_branch, idempotency=Idempotency.REPLAY_SAFE,
         description="git checkout -b in the workspace")
-    reg("git.commit_all", git_commit_all, idempotent=True,
+    # REPLAY_SAFE: key = the workspace itself (see workspace.setup) — a
+    # crash-resumed run replays this against a brand new clone where the
+    # branch doesn't exist yet, so re-running is clean. Within a single
+    # live execution, retrying `checkout -b` against the SAME workspace
+    # after the branch was already created fails loudly (`fatal: a
+    # branch named ... already exists`) — a routable failure, not a
+    # blind retry.
+    reg("git.commit_all", git_commit_all, idempotency=Idempotency.REPLAY_SAFE,
         description="git add -A + commit with D3bs-Run-Id trailer")
-    reg("jira.fetch_ticket", jira_fetch_ticket, idempotent=True,
+    # REPLAY_SAFE: key = the `D3bs-Run-Id: <run_id>` trailer this action
+    # itself stamps on the commit it makes — a re-run checks `git log -1`
+    # for that trailer first and returns `already_committed: True`
+    # instead of re-committing (already implemented above, pre-dating
+    # this classification pass).
+    reg("jira.fetch_ticket", jira_fetch_ticket, idempotency=Idempotency.RETRY_SAFE,
         description="fetch a ticket as JSON")
-    reg("jira.post_comment", jira_post_comment, idempotent=False,
+    # RETRY_SAFE: a read.
+    reg("jira.post_comment", jira_post_comment, idempotency=Idempotency.NEVER_RERUN,
         description="post a ticket comment")
-    reg("jira.link_mr", jira_link_mr, idempotent=False,
+    # NEVER_RERUN: posts a new comment with no dedup key of any kind —
+    # a re-run duplicates the comment.
+    reg("jira.link_mr", jira_link_mr, idempotency=Idempotency.NEVER_RERUN,
         description="post the opened-MR link-back comment on the ticket")
-    reg("gitlab.push_branch", gitlab_push_branch, idempotent=True,
+    # NEVER_RERUN: same shape as jira.post_comment — no dedup key.
+    reg("gitlab.push_branch", gitlab_push_branch, idempotency=Idempotency.REPLAY_SAFE,
         description="host-side git push (PAT never enters the sandbox)")
-    reg("gitlab.create_mr", gitlab_create_mr, idempotent=False,
-        description="open a merge request (forces the d3bs label)")
-    reg("gitlab.post_mr_comment", gitlab_post_mr_comment, idempotent=False,
+    # REPLAY_SAFE: key = the remote branch ref itself — git's own push
+    # protocol is idempotent for a non-force push of the same content
+    # (pushing an already-up-to-date branch is a documented no-op, not
+    # an error). Not RETRY_SAFE: if the branch has since diverged (a
+    # concurrent push, or a retry after amending locally), a non-force
+    # push correctly rejects rather than silently overwriting — so a
+    # blind in-execution retry could paper over a real conflict.
+    reg("gitlab.create_mr", gitlab_create_mr, idempotency=Idempotency.REPLAY_SAFE,
+        description="open a merge request (forces the d3bs label); looks up "
+        "an existing open MR for the source branch first")
+    # REPLAY_SAFE: key = `find_mr_by_source_branch` (GitLab allows at
+    # most one open MR per source branch per target project), called
+    # before every POST — including on a crash-resumed re-run. Not
+    # RETRY_SAFE: the lookup-then-create pair is not atomic, so retrying
+    # blindly within one execution could still race a second POST ahead
+    # of the next lookup.
+    reg("gitlab.post_mr_comment", gitlab_post_mr_comment, idempotency=Idempotency.NEVER_RERUN,
         description="post an MR note (no-op on empty body)")
-    reg("repo.check_mr", repo_check_mr, idempotent=True,
+    # NEVER_RERUN: posts a new note with no dedup key.
+    reg("repo.check_mr", repo_check_mr, idempotency=Idempotency.RETRY_SAFE,
         description="aggregate MR/PR + CI state, provider-routed by host")
-    reg("repo.post_mr_comment", repo_post_mr_comment, idempotent=False,
+    # RETRY_SAFE: a read.
+    reg("repo.post_mr_comment", repo_post_mr_comment, idempotency=Idempotency.NEVER_RERUN,
         description="post an MR/PR comment, provider-routed by host")
-    reg("escalate.post_needs_human", escalate_post_needs_human, idempotent=True,
+    # NEVER_RERUN: same shape as gitlab.post_mr_comment — no dedup key.
+    reg("escalate.post_needs_human", escalate_post_needs_human, idempotency=Idempotency.NEVER_RERUN,
         description="best-effort needs-human comment (never fails the run)")
-    reg("context.add", context_add, idempotent=True,
+    # NEVER_RERUN: posts human-facing comments (Jira + MR) with no dedup
+    # key; it swallows its OWN provider errors (`ctx.log.warning`, by
+    # design — a broken notification must not fail the run) but that is
+    # a different failure mode from the engine re-invoking it wholesale
+    # after a crash, which would duplicate every comment it already
+    # posted. Reclassified from the pre-M13 `idempotent=True` — that
+    # value only ever governed crash-resume-escalate-or-not, and marking
+    # a fire-and-forget comment poster idempotent was wrong under that
+    # rule too; this pass is the first place the distinction matters.
+    reg("context.add", context_add, idempotency=Idempotency.NEVER_RERUN,
         description="upsert a context document (hosted context store)")
-    reg("context.search", context_search, idempotent=True,
+    # NEVER_RERUN: despite the name, this is an upsert keyed by
+    # `doc_id` at the store layer — but the store's own upsert semantics
+    # are not something this action layer verifies, and model-authored
+    # RAG documents persist across runs with no provenance trail (L9).
+    # Treating a doc_id collision as "the same content" would be an
+    # unverified assumption; NEVER_RERUN is the strictly safer choice
+    # until the store contract is nailed down. Reclassified from
+    # `idempotent=True` for the same reason as escalate.post_needs_human.
+    reg("context.search", context_search, idempotency=Idempotency.RETRY_SAFE,
         description="full-text search the tenant's context store")
+    # RETRY_SAFE: a read.
