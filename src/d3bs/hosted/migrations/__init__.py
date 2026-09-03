@@ -49,6 +49,7 @@ from . import (
     _0003_run_cancel,
     _0004_owner_epoch_edge_fires,
     _0005_tenant_limits,
+    _0006_claim_cap_index,
 )
 
 Up = Callable[[asyncpg.Connection], Awaitable[None]]
@@ -72,9 +73,9 @@ class Migration:
 #: `cancel_requested`/`owner_epoch`/`edge_fires` from the old
 #: idempotent-apply model, some may not) — every migration after 1
 #: MUST stay additive/idempotent (`IF NOT EXISTS`) so it's a safe
-#: no-op either way. Each of 0002-0004 is a worked example of "fold a
+#: no-op either way. Each of 0002-0005 is a worked example of "fold a
 #: landed PR's additive schema.py lines into their own numbered
-#: migration"; the next one to land the same way gets 0005.
+#: migration"; the next one to land the same way gets 0007.
 MIGRATIONS: list[Migration] = [
     Migration(version=1, name=_0001_baseline.NAME, up=_0001_baseline.up),
     Migration(version=2, name=_0002_key_rotation.NAME, up=_0002_key_rotation.up),
@@ -84,10 +85,8 @@ MIGRATIONS: list[Migration] = [
         name=_0004_owner_epoch_edge_fires.NAME,
         up=_0004_owner_epoch_edge_fires.up,
     ),
-    # NUMBERING NOTE: see _0005_tenant_limits.py's module docstring —
-    # this slot may need to become 6 at rebase time if PR 4.6 lands
-    # first and claims 0005 for something else.
     Migration(version=5, name=_0005_tenant_limits.NAME, up=_0005_tenant_limits.up),
+    Migration(version=6, name=_0006_claim_cap_index.NAME, up=_0006_claim_cap_index.up),
 ]
 
 assert [m.version for m in MIGRATIONS] == list(range(1, len(MIGRATIONS) + 1)), (
