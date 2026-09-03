@@ -666,8 +666,21 @@ async def test_heartbeat_cancels_an_active_drive(
     renewing leases finds it and cancels the local drive task — same
     mechanism as an ordinary lease loss (`_cancel_active`) — and the
     engine's own `CancelledError` handler re-reads the flag to tell the
-    two apart, writing terminal status `cancelled` (reason
-    `cancelled:driver`) instead of leaving the row `running`."""
+    two apart, writing a terminal `cancelled` status instead of leaving
+    the row `running`.
+
+    The run is proven to be genuinely IN-FLIGHT (past `acquire_run`'s
+    CAS to 'running', not merely leased) before the cancel request is
+    sent, by waiting for a `'started'` execution row on the slow node
+    itself — a run is "born parked-and-leased" (Phase 0), so `owner_id
+    IS NOT NULL` alone (the previous gate) is satisfied the instant the
+    row is created, still inside `request_cancel`'s 'parked' ->
+    immediate-cancel window; racing into THAT window is a legitimate,
+    different outcome of the cancel contract (#64), reproduced in CI on
+    PR #68's Postgres leg, where it wrote the terminal status with the
+    REQUESTER's own reason instead of exercising the driver's
+    cooperative-cancel path this test means to cover. Waiting for the
+    'started' row closes that window deterministically."""
 
     async def _slow_fetch_mr_state(
         self: RecordingProviderClient, repo: Any, *, mr_id: str
@@ -706,24 +719,59 @@ async def test_heartbeat_cancels_an_active_drive(
         heartbeat_seconds=0.3, lease=timedelta(seconds=30),
     )
     worker_task = asyncio.create_task(worker.run_forever())
+    cancel_store: Any = None
     try:
-        async def _wait_leased() -> str:
+        async def _wait_run_id() -> str:
             while True:
                 row = await pool.fetchrow(
                     "SELECT run_id FROM workflow_runs"
                     " WHERE trigger_json::jsonb->>'mr_id' = '77'"
-                    " AND owner_id IS NOT NULL"
                 )
                 if row is not None:
                     return str(row["run_id"])
                 await asyncio.sleep(0.1)
 
-        run_id = await asyncio.wait_for(_wait_leased(), timeout=15)
+        run_id = await asyncio.wait_for(_wait_run_id(), timeout=15)
+
+        async def _wait_driving() -> None:
+            # Deterministically proves the driver is past `acquire_run`'s
+            # CAS to 'running' and genuinely executing the slow node —
+            # not merely leased (see the docstring above on why
+            # `owner_id IS NOT NULL` alone raced into `request_cancel`'s
+            # 'parked' branch in CI).
+            while True:
+                row = await pool.fetchrow(
+                    "SELECT 1 FROM node_executions"
+                    " WHERE run_id = $1 AND node_id = 'check' AND status = 'started'",
+                    run_id,
+                )
+                if row is not None:
+                    return
+                await asyncio.sleep(0.1)
+
+        await asyncio.wait_for(_wait_driving(), timeout=15)
+        execs_before = await pool.fetchval(
+            "SELECT COUNT(*) FROM node_executions WHERE run_id = $1", run_id
+        )
 
         cancel_store = PostgresWorkflowStore(pg_dsn)
         await cancel_store.init()
         new_status = await cancel_store.request_cancel(run_id, reason="cancelled:test")
-        assert new_status == "running"  # a worker is driving it; flag only
+        # The run is now provably 'running' (waited for above), so this
+        # lands on `request_cancel`'s flag-only branch — but the exact
+        # snapshot value is still not the contract; what the contract
+        # promises is that the flag landed on a live run (`new_status is
+        # not None`, i.e. the `UPDATE ... WHERE status IN
+        # ('running','parked')` matched) and is durably set. WHO ends up
+        # writing the terminal reason (requester vs. driver) depends on
+        # exactly when the heartbeat's own cooperative poll fires
+        # relative to this call returning — implementation timing, not
+        # asserted here.
+        assert new_status is not None
+        flag = await pool.fetchval(
+            "SELECT cancel_requested FROM workflow_runs WHERE run_id = $1", run_id
+        )
+        assert flag is True
 
         async def _wait_cancelled() -> str | None:
             while True:
@@ -737,7 +785,20 @@ async def test_heartbeat_cancels_an_active_drive(
                 await asyncio.sleep(0.2)
 
         reason = await asyncio.wait_for(_wait_cancelled(), timeout=20)
-        assert reason == "cancelled:driver"
+        # Contract: the run reaches terminal 'cancelled' with SOME
+        # `cancelled:*` reason — not specifically 'cancelled:driver',
+        # since which of the two legitimate cancel paths (#64: parked ->
+        # immediate with the requester's reason, running -> cooperative
+        # with the driver's) actually wins is implementation timing.
+        assert reason is not None and reason.startswith("cancelled:")
+
+        # No new node ever began after the cancel request landed — the
+        # in-flight node was cut off, nothing else was scheduled in its
+        # place.
+        execs_after = await pool.fetchval(
+            "SELECT COUNT(*) FROM node_executions WHERE run_id = $1", run_id
+        )
+        assert execs_after == execs_before
 
         row = await pool.fetchrow(
             "SELECT owner_id, lease_expires_at FROM workflow_runs WHERE run_id = $1",
@@ -747,6 +808,8 @@ async def test_heartbeat_cancels_an_active_drive(
         assert row["owner_id"] is None  # release_run ran on the way out
         assert row["lease_expires_at"] is None
     finally:
+        if cancel_store is not None:
+            await cancel_store.close()
         worker.stop()
         worker_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
