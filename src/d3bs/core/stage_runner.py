@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 if TYPE_CHECKING:  # SDK types for annotations only — never imported at runtime
     from claude_agent_sdk import Message, ResultMessage
 
+from . import telemetry
 from .agent_loader import AgentSpec
 from .config import (
     DEFAULT_MAX_ITERATIONS,
@@ -494,9 +495,16 @@ class DefaultStageRunner:
         # no wall-clock bound at all.
         sdk_t0 = time.monotonic()
         try:
-            assistant_texts, result_message = await asyncio.wait_for(
-                _drive_query(), timeout=timeout_seconds
+            with telemetry.span(
+                "d3bs.llm.request", provider="anthropic", model=options.model,
+            ):
+                assistant_texts, result_message = await asyncio.wait_for(
+                    _drive_query(), timeout=timeout_seconds
+                )
+            telemetry.histogram("d3bs_llm_request_seconds").record(
+                time.monotonic() - sdk_t0
             )
+            telemetry.counter("d3bs_llm_requests_total").add(1, provider="anthropic")
         except TimeoutError:
             return StageResult(
                 status="failed",

@@ -29,6 +29,14 @@ claude = ["claude-agent-sdk>=0.2.0"]
 # cryptography>=48.0.1 closes a HIGH advisory present in <48.0.1; it is a
 # direct import (Fernet-based credential encryption in hosted/secrets.py).
 postgres = ["asyncpg>=0.30", "cryptography>=48.0.1"]
+# Phase 4 (plan §5, §3.9): OpenTelemetry span/metric export, gated by
+# D3BS_OTEL_ENABLED=1 — core/telemetry.py is a no-op without this extra
+# even when opentelemetry-api happens to be present transitively (the
+# SDK + OTLP exporter packages are what this extra actually adds).
+otel = ["opentelemetry-api", "opentelemetry-sdk", "opentelemetry-exporter-otlp"]
+# GET /metrics in Prometheus text exposition format — core/telemetry.py
+# returns 501 there without this extra.
+metrics = ["prometheus-client"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
