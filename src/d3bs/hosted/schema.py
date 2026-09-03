@@ -215,6 +215,12 @@ ALTER TABLE queue_events ADD COLUMN IF NOT EXISTS run_id TEXT;
 -- from a driver's accumulated-so-far counters after the caller
 -- disconnected mid-turn (M5) from an ordinary completed call.
 ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS partial BOOLEAN NOT NULL DEFAULT false;
+
+-- Run cancel/stop (PR 2.3, idempotent append; no version bump — see the
+-- llm_managed note above). Durable flag checked cooperatively by the
+-- engine and, in hosted mode, polled in batch by the worker's
+-- heartbeat loop for every run it currently drives.
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS cancel_requested BOOLEAN NOT NULL DEFAULT false;
 """
 
 #: M7: the seeded ``default`` tenant used to ship active with a fixed,

@@ -76,7 +76,15 @@ async def test_heartbeat_survives_fewer_than_max_failures(worker: HostedWorker) 
     calls = 0
 
     class _FlakyPool:
-        async def fetch(self, *args: Any, **kwargs: Any) -> list[Any]:
+        async def fetch(self, sql: str, *args: Any, **kwargs: Any) -> list[Any]:
+            # PR 2.3: a successful renewal is now followed by one more
+            # `pool.fetch` — the heartbeat's cancel_requested batch poll
+            # (`hosted.lease.poll_cancel_requested`, a SELECT). Only the
+            # renewal query (an UPDATE) should count toward/clear the
+            # transient-failure budget; the poll must report nothing
+            # requested so this test's "never cancelled" assertion holds.
+            if sql.lstrip().upper().startswith("SELECT"):
+                return []
             nonlocal calls
             calls += 1
             if calls <= 2:  # under the default budget of 3

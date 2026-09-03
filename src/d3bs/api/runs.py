@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from ..core.workflow.store_protocol import RunRow, RunStatus, WorkflowStore
@@ -18,7 +18,10 @@ from .models import Execution, ResumeRequest, RunDetail, RunSummary
 
 router = APIRouter(dependencies=[Depends(require_token)])
 
-TERMINAL_STATUSES = ("done", "failed", "escalated")
+# PR 2.3: 'cancelled' joins the terminal set by construction — this one
+# tuple already gates the SSE stream's terminal frame, the resume
+# endpoint's 409, and (via RunStatus below) query-param validation.
+TERMINAL_STATUSES = ("done", "failed", "escalated", "cancelled")
 HEARTBEAT_SECONDS = 15.0
 
 
@@ -195,6 +198,39 @@ async def resume_run(
     engine = request.app.state.runtime.engine
     spawn_run_task(request.app, run_id, engine.resume(run_id, force=force))
     return {"run_id": run_id, "status": "resuming"}
+
+
+@router.post("/runs/{run_id}/cancel")
+async def cancel_run(request: Request, run_id: str, response: Response) -> dict[str, str]:
+    """Request cancellation (review §3 item 1). A terminal run 409s; a
+    parked run is cancelled immediately (200); a running run only gets
+    the durable flag set here (202) — its own driver (web mode: the
+    task cancelled below; serve mode: the worker's heartbeat poll)
+    finalizes it at the next cooperative checkpoint. See
+    ``WorkflowStore.request_cancel`` for the atomic parked-vs-running
+    split — a race between our read here and that call is safe."""
+    run = await _get_run_or_404(request, run_id)
+    if run.status in TERMINAL_STATUSES:
+        raise HTTPException(
+            status_code=409, detail=f"run is terminal ({run.status}); cannot cancel"
+        )
+    new_status = await _store(request).request_cancel(run_id, reason="cancelled:api")
+    if new_status is None:
+        # Raced to terminal between the check above and this call.
+        raise HTTPException(status_code=409, detail="run is terminal; cannot cancel")
+    if new_status == "cancelled":
+        return {"run_id": run_id, "status": "cancelled"}
+    # Still running: web mode drives it in-process via `run_tasks` —
+    # cancel that task now so the engine notices immediately instead of
+    # waiting on a poll that (in web mode) nothing runs. Serve mode has
+    # no local task to cancel; the worker's heartbeat loop polls the
+    # flag we just durably set on its own cadence.
+    if request.app.state.mode != "serve":
+        task = request.app.state.run_tasks.get(run_id)
+        if task is not None and not task.done():
+            task.cancel()
+    response.status_code = 202
+    return {"run_id": run_id, "status": "cancel_requested"}
 
 
 # ---------------------------------------------------------------------------

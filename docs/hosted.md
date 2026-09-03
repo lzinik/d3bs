@@ -386,6 +386,32 @@ lexical path. Web mode has no context store (the endpoints answer
   claimable normally.
 - Global agent concurrency = workers × per-worker `--concurrency`.
 
+## Cancelling a run
+
+`POST /api/runs/{id}/cancel` (tenant-scoped, same 404-across-tenants
+boundary as every other run endpoint) sets a durable `cancel_requested`
+flag on the run row. A **parked** run has no worker driving it, so the
+same statement that sets the flag also performs the terminal transition
+— 200 `{status: "cancelled"}`, immediately, no worker involved. A
+**running** run only gets the flag set (202 `{status:
+"cancel_requested"}`); the worker currently holding its lease notices
+on its own heartbeat cadence — the heartbeat loop polls
+`cancel_requested` in one batch query for every run it still holds
+after renewing leases, and cancels the local drive task the same way an
+ordinary lease loss does. The engine's `CancelledError` handler
+re-reads the same flag to tell a genuine cancel request apart from an
+unrelated cancellation (lease loss, heartbeat fail-stop) and writes
+terminal status `cancelled` only for the former — a fenced/lease-lost
+driver still leaves the row exactly as before (resumable by whoever
+claims it next). Cancelling in-flight cancels the node tasks, marks any
+action journal row left `pending` `failed` (reason `cancelled`), tears
+down the workspace, and clears the lease on the way out (the ordinary
+`release_run` path). A cancelled run is terminal: `request_resume`
+409s on it, the scheduler/claim loops never pick it up again, and usage
+already recorded against it is still counted. A terminal run 409s on a
+second cancel request. The console's own **Cancel** button is a
+follow-up, not part of this PR.
+
 ## Dispatch: the run is the durable unit, not the event
 
 A claimed `webhook.trigger` event used to be driven to completion

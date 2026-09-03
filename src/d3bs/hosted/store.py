@@ -292,6 +292,38 @@ class PostgresWorkflowStore:
             _now(),
         )
 
+    async def request_cancel(self, run_id: str, *, reason: str) -> RunStatus | None:
+        """See ``WorkflowStore.request_cancel``: sets the flag and, for a
+        currently-parked run, performs the immediate cancelled
+        transition in the SAME statement — the CASE arms all read the
+        row's status as it stood before this UPDATE (Postgres evaluates
+        every SET expression against the pre-update row), so a run
+        that raced to 'running' just before this lands only gets the
+        flag; its own driver (or the worker heartbeat) finalizes it."""
+        pool = await self._pool()
+        row = await pool.fetchrow(
+            "UPDATE workflow_runs SET"
+            " cancel_requested = true,"
+            " status = CASE WHEN status = 'parked' THEN 'cancelled' ELSE status END,"
+            " status_reason = CASE WHEN status = 'parked' THEN $2 ELSE status_reason END,"
+            " wake_at = CASE WHEN status = 'parked' THEN NULL ELSE wake_at END,"
+            " updated_at = now()"
+            " WHERE run_id = $1 AND status IN ('running', 'parked')"
+            " RETURNING status",
+            run_id,
+            reason,
+        )
+        return row["status"] if row is not None else None
+
+    async def cancel_requested(self, run_id: str) -> bool:
+        pool = await self._pool()
+        return bool(
+            await pool.fetchval(
+                "SELECT cancel_requested FROM workflow_runs WHERE run_id = $1",
+                run_id,
+            )
+        )
+
     async def list_runs(
         self,
         *,

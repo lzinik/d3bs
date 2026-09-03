@@ -32,7 +32,7 @@ async def test_init_idempotent_and_user_version(tmp_path: Path) -> None:
     await store.init()
     await store.close()
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     conn.close()
     # reopen: version already set, no error
     store2 = WorkflowStore(db)
@@ -235,7 +235,7 @@ async def test_v1_db_migrates_to_current(tmp_path: Path) -> None:
     assert run is not None  # existing data intact
     await store2.close()
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     conn.close()
 
 # ---------------------------------------------------------------------------

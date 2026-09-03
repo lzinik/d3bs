@@ -24,6 +24,15 @@ Semantics (see the Phase 1 plan and docs/platform-roadmap.md §3-4):
 - **Workspace never survives park or crash** — the live ``Sandbox``
   handle exists only in run-local memory; the engine's ``finally``
   destroys any live workspace at park or terminal.
+- **Cancel is cooperative and durable** (PR 2.3) — a ``cancel_requested``
+  store flag, polled at the top of ``_schedule`` (refuse to schedule),
+  after every node completion in ``_drive``, and at the top of
+  ``resume()`` (a parked-then-cancelled run must not resume). A parked
+  run with no driver is cancelled immediately, in the same statement
+  that sets the flag; a running run's own driver notices at its next
+  checkpoint, cancels in-flight node tasks, fails any journal row left
+  ``pending`` with reason ``cancelled``, tears down the workspace, and
+  writes terminal status ``cancelled``.
 
 Vendor cleanliness: agent nodes execute through the injected
 ``StageRunner`` callable (``core.pipeline`` type). This module must not
@@ -121,6 +130,15 @@ _BIND_REF_RE = re.compile(
     r"\$\{secret:(?P<skey>[A-Za-z0-9_.\-]+)\}"
     r"|\$\{(?P<ename>[A-Za-z_][A-Za-z0-9_]*)(?::-(?P<edefault>[^}]*))?\}"
 )
+
+
+#: PR 2.3: status_reason written when the ENGINE (not the API/CLI
+#: handling the cancel request directly) is the one performing the
+#: terminal transition — i.e. it noticed `cancel_requested` at one of
+#: its own cooperative checkpoints rather than the request landing on
+#: an already-parked run with no driver. See `WorkflowStore.request_cancel`
+#: for the immediate-parked case's own reason text (caller-supplied).
+_CANCEL_REASON_DRIVER = "cancelled:driver"
 
 
 class RunBusyError(WorkflowEngineError):
@@ -233,7 +251,7 @@ class _IssueTracker:
 @dataclass
 class RunHandle:
     run_id: str
-    status: str  # done | failed | escalated | parked
+    status: str  # done | failed | escalated | parked | cancelled
     reason: str | None = None
     wake_at: datetime | None = None
 
@@ -262,6 +280,11 @@ class _RunState:
     # _schedule refuses any further work even from node tasks that are
     # still unwinding when cancellation is being handled.
     cancelled: bool = False
+    # PR 2.3: cached result of the last `cancel_requested` store poll —
+    # `_schedule` reads this (cheap, in-memory) rather than hitting the
+    # store on every one of a fan-out's back-to-back calls; refreshed at
+    # each cooperative checkpoint (`_refresh_cancel_flag`).
+    cancel_requested: bool = False
 
     def set_terminal(self, status: str, reason: str | None) -> None:
         """First terminal wins — later signals never overwrite it."""
@@ -392,6 +415,14 @@ class WorkflowEngine:
                 raise WorkflowEngineError(
                     f"run {run_id} is terminal ({rs.run.status}); nothing to resume"
                 )
+            # PR 2.3: a parked-then-cancelled run must not resume — a
+            # cancel request can land on a 'parked' row and race a
+            # worker's claim (which flips it to 'running' via a bare
+            # UPDATE, bypassing this method) before the request's own
+            # atomic parked->cancelled transition applies. Checking here,
+            # before any real work, catches that race unconditionally.
+            if await self._refresh_cancel_flag(rs):
+                return await self._finalize(rs, "cancelled", _CANCEL_REASON_DRIVER)
             if self._clock.now() > rs.deadline:
                 return await self._finalize(
                     rs, "escalated", "limit_breached:max_duration"
@@ -506,6 +537,32 @@ class WorkflowEngine:
                         # _run_node catches everything it expects; this is a
                         # genuine engine bug — fail the run loudly.
                         rs.set_terminal("failed", f"engine error: {exc!r}")
+            # PR 2.3: cooperative cancel checkpoint. Deliberately placed
+            # HERE — once the loop has genuinely drained `rs.tasks` (or a
+            # natural terminal already stands) — and NOT inside the loop
+            # body between processing one batch and awaiting the next:
+            # a node's own completion synchronously schedules its
+            # successor (`_complete_node` -> `_fire_edges` -> `_schedule`,
+            # all before that node's task is even reported "done" by
+            # `asyncio.wait`), so a successor can already be sitting in
+            # `rs.tasks`, created but never yet awaited by `asyncio.wait`,
+            # the instant this loop's body finishes a batch. Any AWAIT
+            # inserted right there — this store poll included — gives
+            # that not-yet-awaited successor a window to run all the way
+            # to ITS OWN completion (setting `rs.terminal` on its own,
+            # nothing to do with cancellation) without `asyncio.wait`
+            # ever having watched it; the loop would then see
+            # `rs.terminal is not None` and exit with that successor
+            # still (genuinely) mid-flight in `rs.tasks`, and
+            # `_finalize`'s `_cancel_tasks` would cut it off before its
+            # own `complete_execution` write ever lands — silently
+            # losing a node's completed-but-unpersisted result. Polling
+            # only once the loop has ACTUALLY stopped scheduling new
+            # work (`rs.tasks` empty) — or short-circuiting immediately
+            # when a terminal already stands — means this await can
+            # never race a task `asyncio.wait` hasn't adopted yet.
+            if rs.terminal is None and await self._refresh_cancel_flag(rs):
+                rs.set_terminal("cancelled", _CANCEL_REASON_DRIVER)
             if rs.terminal is not None:
                 status, reason = rs.terminal
                 return await self._finalize(rs, status, reason)
@@ -533,6 +590,15 @@ class WorkflowEngine:
             # task, once under whatever re-claims the run).
             rs.cancelled = True
             await self._cancel_tasks(rs)
+            # PR 2.3: distinguish a genuine cancel REQUEST from an
+            # unrelated external cancellation (hosted lease loss, `d3bs
+            # web` shutdown) — both reach this handler as a bare
+            # CancelledError, but only the former should write a
+            # terminal status; the latter must leave the run 'running'
+            # so it stays resumable elsewhere (H7's original contract,
+            # unchanged when no cancel was ever requested).
+            if await self._refresh_cancel_flag(rs):
+                return await self._finalize(rs, "cancelled", _CANCEL_REASON_DRIVER)
             raise
         finally:
             await self._teardown_workspace(rs)
@@ -547,8 +613,43 @@ class WorkflowEngine:
             await asyncio.gather(*rs.tasks, return_exceptions=True)
             rs.tasks.clear()
 
+    async def _refresh_cancel_flag(self, rs: _RunState) -> bool:
+        """PR 2.3: re-read the durable ``cancel_requested`` flag and
+        cache it on ``rs`` — the single point every cooperative
+        checkpoint (top of ``resume``, ``_drive``'s loop, its
+        ``CancelledError`` handler) goes through, so ``_schedule``
+        (called many times back-to-back with no ``await`` in between —
+        see ``_fire_edges``) never has to hit the store itself."""
+        rs.cancel_requested = await self._store.cancel_requested(rs.run.run_id)
+        return rs.cancel_requested
+
+    async def _fail_pending_journal_on_cancel(self, rs: _RunState) -> None:
+        """PR 2.3: an action journal row a cancelled task left `pending`
+        (or one crashed-pending from before this driver started) is
+        marked `failed` — a cancelled run never resumes to consult it
+        via the ordinary post-crash idempotency check (``resume()``
+        refuses outright), so leaving it `pending` forever would
+        misrepresent an action whose outcome is being deliberately
+        abandoned, not merely unknown. PR 2.4 owns the separate
+        retry/timeout journal-on-failure paths; this only ever touches
+        rows still `started` in the frontier at the moment of THIS
+        cancellation, which is exactly the set `_cancel_tasks` (already
+        awaited by the caller) just cut off mid-action."""
+        for row in await self._store.frontier(rs.run.run_id):
+            if row.node_kind != "action":
+                continue
+            idem_key = f"{row.node_id}:{row.seq}"
+            journal = await self._store.journal_get(rs.run.run_id, idem_key)
+            if journal is not None and journal.status == "pending":
+                await self._store.journal_complete(
+                    run_id=rs.run.run_id, idem_key=idem_key,
+                    status="failed", result={"error": "cancelled"},
+                )
+
     async def _finalize(self, rs: _RunState, status: str, reason: str | None) -> RunHandle:
         await self._cancel_tasks(rs)
+        if status == "cancelled":
+            await self._fail_pending_journal_on_cancel(rs)
         await self._teardown_workspace(rs)
         await self._store.set_edge_fires(rs.run.run_id, rs.edge_fires)
         await self._store.set_run_status(rs.run.run_id, status, reason=reason)  # type: ignore[arg-type]
@@ -596,7 +697,11 @@ class WorkflowEngine:
         here makes each subsequent sibling in the same synchronous pass
         see the prior ones' reservations.
         """
-        if rs.terminal is not None or rs.cancelled:
+        # PR 2.3: `rs.cancel_requested` is a per-round CACHE (see
+        # `_refresh_cancel_flag`), not a fresh store read — cheap enough
+        # to check on every one of a fan-out's back-to-back calls, same
+        # as `rs.terminal`/`rs.cancelled` just below.
+        if rs.terminal is not None or rs.cancelled or rs.cancel_requested:
             return False
         if node_id in rs.active:
             log_event(

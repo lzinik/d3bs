@@ -4,7 +4,12 @@ One tick = reap expired leases → claim queue events (webhook triggers)
 → claim due runs (timers + resume requests) → drive each in a bounded
 task pool. A heartbeat task renews leases for everything in flight;
 losing a lease (0-row renew) cancels the local driving task — the run
-was reaped and another worker owns it now.
+was reaped and another worker owns it now. The same heartbeat also
+polls ``cancel_requested`` (PR 2.3) for every run it still holds after
+renewal and cancels those drives too — the engine's own
+``CancelledError`` handler re-reads the flag to tell a genuine cancel
+request apart from an ordinary lease loss and writes the terminal
+``cancelled`` status itself.
 
 ``dispatch_event`` (see ``hosted.dispatch``) creates + leases + acks a
 webhook-triggered run BEFORE driving it, so nothing here ever drives
@@ -47,6 +52,7 @@ from .lease import (
     ClaimedRun,
     claim_due_runs,
     heartbeat,
+    poll_cancel_requested,
     reap_expired,
     release_run,
 )
@@ -435,6 +441,26 @@ class HostedWorker:
             consecutive_failures = 0
             for run_id in set(in_flight) - renewed:
                 self._cancel_active(run_id, reason="lease lost")
+            # PR 2.3: cooperative cancel — one batch query for every run
+            # still actively leased by this worker (leases just lost
+            # above are already being cancelled; no need to poll those
+            # too). A transient failure here is logged and retried next
+            # tick, same posture as an ordinary missed poll — it must
+            # never itself trip the heartbeat's own fail-stop counter,
+            # which exists to protect LEASES, not this best-effort nudge
+            # (a request that lands mid-outage is still durable in the
+            # store; the next successful poll, or `resume()`'s own
+            # start-of-call check, still catches it).
+            if renewed:
+                try:
+                    cancelled = await poll_cancel_requested(self._pool, list(renewed))
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    _log.exception("worker.cancel_poll_failed")
+                    cancelled = set()
+                for run_id in cancelled:
+                    self._cancel_active(run_id, reason="cancel requested")
 
     async def run_forever(self) -> None:
         handler = await self._setup()

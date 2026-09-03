@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol, runtime_checkable
 
-RunStatus = Literal["running", "parked", "done", "failed", "escalated"]
+RunStatus = Literal["running", "parked", "done", "failed", "escalated", "cancelled"]
 ExecStatus = Literal["started", "ok", "failed", "skipped", "escalated"]
 # agent = LLM-backed (counts toward max_llm_calls); runner = non-LLM
 # StageRunner ("builtin:*"); action / timer as in the schema.
@@ -176,6 +176,36 @@ class WorkflowStore(Protocol):
     ) -> None: ...
     async def set_edge_fires(self, run_id: str, fires: dict[str, int]) -> None: ...
     async def refresh_run_wake(self, run_id: str) -> datetime | None: ...
+    async def request_cancel(
+        self, run_id: str, *, reason: str
+    ) -> RunStatus | None:
+        """PR 2.3: idempotently flag ``run_id`` for cooperative
+        cancellation. Allowed while ``running`` or ``parked``; a no-op
+        for a terminal run (returns ``None`` — the caller 404/409s).
+
+        A ``parked`` run has no driver to notice the flag, so this
+        performs the terminal transition itself, atomically, in the
+        SAME statement: ``status`` -> ``cancelled``, ``status_reason``
+        -> ``reason``, ``wake_at`` -> ``NULL``. A ``running`` run only
+        gets ``cancel_requested`` set; its own driver (or, in hosted
+        mode, the worker's heartbeat) notices at its next poll point
+        (``WorkflowEngine._refresh_cancel_flag``) and finalizes it.
+
+        Returns the run's status immediately AFTER this call: usually
+        the status that already stood (``running``) or ``cancelled``
+        for the immediate-parked case; ``None`` if the run was already
+        terminal (nothing changed). Racing a claim between the
+        caller's own status read and this call is safe — the CASE
+        expression evaluates against the row's CURRENT status at
+        write time, not whatever the caller last observed.
+        """
+        ...
+    async def cancel_requested(self, run_id: str) -> bool:
+        """PR 2.3: read-only poll of the durable cancel flag — cheap,
+        used by the engine's cooperative checkpoints and (in hosted
+        mode) the worker's heartbeat loop. ``False`` for an unknown
+        run id."""
+        ...
     async def list_runs(
         self,
         *,
