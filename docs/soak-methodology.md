@@ -308,3 +308,18 @@ in CI — they're the cheapest, fastest signal we have on
 - **Not a substitute for unit tests.** The `tests/unit/` suite catches
   every regression that doesn't require an LLM round trip. Soak tests
   catch regressions that *do* require one — and only those.
+- **Not a substitute for property-based tests, either.** `tests/unit/
+  test_props_*.py` (hypothesis) and the model-based store contract
+  (`tests/unit/test_store_model_based.py` +
+  `tests/integration/test_pg_store_model_based.py`) cover a DIFFERENT
+  axis than either soak or example-based unit tests: instead of fixed
+  inputs, hypothesis generates hundreds of `$`-ref strings, condition
+  expressions, webhook payloads, and workflow documents (and, for the
+  store, whole SEQUENCES of store calls checked against an in-memory
+  model) per run, looking for the one shape a hand-written test case
+  didn't think to try. They are fast and deterministic (CI runs a fixed,
+  derandomized seed — see `tests/unit/conftest.py`) precisely so they run
+  on every PR, unlike soak's LLM-round-trip tiers above; they say nothing
+  about model behavior, only about whether d3bs's own parsers,
+  evaluators, and store invariants hold across the input space soak and
+  example-based tests only sample a few points of.
