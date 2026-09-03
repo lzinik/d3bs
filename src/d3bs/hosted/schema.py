@@ -221,6 +221,27 @@ ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS partial BOOLEAN NOT NULL DEFAU
 -- engine and, in hosted mode, polled in batch by the worker's
 -- heartbeat loop for every run it currently drives.
 ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS cancel_requested BOOLEAN NOT NULL DEFAULT false;
+
+-- Owner-epoch fencing + fires-as-rows (Phase 2.1/2.2; idempotent
+-- append — see the llm_managed note above). owner_epoch is bumped by
+-- `acquire_run` every time some driver starts/resumes a run; every
+-- run-keyed write from that point is fenced against it (0 rows
+-- affected -> StaleOwnerError -- see core.workflow.store_protocol's
+-- module docstring for the full invariant). edge_fires replaces the
+-- denormalized edge_fires_json column (kept for one release, no
+-- longer written — PR 2.6 drops it in a migration) with one row per
+-- fired edge; max_fires and "did this execution's edges already fire"
+-- are both derived by querying it, never a heuristic.
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS owner_epoch BIGINT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS edge_fires (
+    run_id             TEXT NOT NULL,
+    from_execution_seq BIGINT NOT NULL,
+    edge_index         INT NOT NULL,
+    to_node_id         TEXT NOT NULL,
+    fired_at           TIMESTAMPTZ NOT NULL,
+    epoch              BIGINT NOT NULL,
+    PRIMARY KEY (run_id, from_execution_seq, edge_index)
+);
 """
 
 #: M7: the seeded ``default`` tenant used to ship active with a fixed,

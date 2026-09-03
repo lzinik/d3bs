@@ -74,7 +74,16 @@ from .schema import (
     WorkflowDoc,
     parse_duration,
 )
-from .store_protocol import ExecRow, NodeKind, RunRow, WorkflowStore
+from .store_protocol import (
+    ACQUIRE_FROM_FRESH,
+    ACQUIRE_FROM_RESUME,
+    EdgeFire,
+    ExecRow,
+    NodeKind,
+    RunRow,
+    RunStatus,
+    WorkflowStore,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -142,10 +151,30 @@ _CANCEL_REASON_DRIVER = "cancelled:driver"
 
 
 class RunBusyError(WorkflowEngineError):
-    """A second concurrent ``execute``/``resume`` of the same run was
-    rejected by this engine instance (H10): an in-memory per-engine set
-    of active run ids is the guard — sufficient for web mode, where the
-    SQLite backend is single-writer and one process owns the engine."""
+    """Raised when ``store.acquire_run``'s CAS fails: the run's status
+    was not one of the caller's allowed starting statuses, or (H10) a
+    second acquirer already won the exact same race — both callers read
+    the same owner_epoch and only one's conditional UPDATE could match.
+    This is the store-level replacement for the old in-process
+    "one active run per engine instance" set: it also fences a genuine
+    cross-process race (two hosted workers, or a scheduler tick racing
+    an API resume through two different engine instances), which the
+    in-process set never could. It does NOT prevent a second acquirer
+    from succeeding once the FIRST is already well into its drive — see
+    ``StaleOwnerError`` for how that case is handled instead."""
+
+
+class StaleOwnerError(WorkflowEngineError):
+    """Raised by a store write whose ``epoch`` no longer matches the
+    run's CURRENT ``owner_epoch`` — some later ``acquire_run`` call has
+    already moved it on. The engine treats this as "I have been
+    fenced": cancel every in-flight node task, tear down the workspace,
+    write NOTHING further (the new owner will reach its own terminal
+    write), and propagate. Every run-keyed write the engine makes
+    carries the epoch it acquired, so this is the enforcement point for
+    the "at most one epoch's writes land" invariant (ARCHITECTURE.md
+    §4) — ownership is rejected at the store, not merely unlikely to
+    race."""
 
 
 class Clock:
@@ -267,6 +296,12 @@ class _RunState:
     edge_fires: dict[str, int]
     exec_count: int
     llm_calls: int
+    #: The owner_epoch this drive holds — set at `_load()` from the row
+    #: just read, then advanced by `_acquire()`'s CAS before any write
+    #: happens. Every run-keyed store write this drive makes carries
+    #: this value; a store write raises StaleOwnerError the instant it
+    #: no longer matches the run's current epoch (a later acquirer won).
+    epoch: int
     resumed: bool = False
     shared_state: dict[str, Any] = field(default_factory=dict)
     active: set[str] = field(default_factory=set)  # queued-or-running node ids
@@ -285,6 +320,12 @@ class _RunState:
     # store on every one of a fan-out's back-to-back calls; refreshed at
     # each cooperative checkpoint (`_refresh_cancel_flag`).
     cancel_requested: bool = False
+    #: Fires recorded by the most recent `_fire_edges` call, not yet
+    #: persisted — the caller (whoever completed the source execution)
+    #: drains this into the SAME store write that completes it (or, for
+    #: replay, into a standalone `record_edge_fires` call) and resets it
+    #: to `[]`. Scratch space, not run-wide state.
+    pending_fires: list[EdgeFire] = field(default_factory=list)
 
     def set_terminal(self, status: str, reason: str | None) -> None:
         """First terminal wins — later signals never overwrite it."""
@@ -378,10 +419,6 @@ class WorkflowEngine:
         # document that references one anyway fails that node loudly
         # (SecretResolutionError) rather than silently.
         self._secret_resolver = secret_resolver
-        # H10: run ids currently inside execute()/resume() on THIS engine
-        # instance — guards against a second concurrent drive of the same
-        # run in one process (e.g. a UI resume racing the wake scheduler).
-        self._active_runs: set[str] = set()
 
     # ------------------------------------------------------------------
     #  Public API
@@ -390,96 +427,142 @@ class WorkflowEngine:
     async def start_run(self, doc: WorkflowDoc, trigger: dict[str, Any]) -> str:
         return await start_run(self._store, doc, trigger, created_at=self._clock.now())
 
-    async def execute(self, run_id: str) -> RunHandle:
-        """Drive a fresh run until terminal or parked."""
-        self._claim_active(run_id)
-        try:
-            rs = await self._load(run_id)
-            log_event(
-                _log, logging.INFO, "workflow.start",
-                run_id=run_id, workflow=rs.doc.workflow,
+    async def execute(
+        self, run_id: str, *, on_acquired: Callable[[int], None] | None = None
+    ) -> RunHandle:
+        """Drive a fresh run until terminal or parked.
+
+        ``on_acquired`` (optional), if given, is called synchronously
+        with the acquired epoch the instant the CAS succeeds — before
+        any node runs. Hosted's worker uses this to seed the heartbeat's
+        per-run epoch map (see ``hosted/worker.py``) without having to
+        wait for the whole drive to finish first.
+        """
+        rs = await self._load(run_id)
+        await self._acquire(rs, allowed_statuses=ACQUIRE_FROM_FRESH)
+        if on_acquired is not None:
+            on_acquired(rs.epoch)
+        log_event(
+            _log, logging.INFO, "workflow.start",
+            run_id=run_id, workflow=rs.doc.workflow,
+        )
+        assert rs.doc.start is not None
+        self._schedule(rs, rs.doc.start)
+        return await self._drive(rs)
+
+    async def resume(
+        self,
+        run_id: str,
+        *,
+        force: bool = False,
+        on_acquired: Callable[[int], None] | None = None,
+    ) -> RunHandle:
+        """Resume a running/parked run from its durable state.
+
+        ``on_acquired``: see ``execute()``'s docstring — same contract.
+        """
+        rs = await self._load(run_id)
+        rs.resumed = True
+        if rs.run.status not in ("running", "parked"):
+            raise WorkflowEngineError(
+                f"run {run_id} is terminal ({rs.run.status}); nothing to resume"
             )
-            assert rs.doc.start is not None
-            self._schedule(rs, rs.doc.start)
-            return await self._drive(rs)
-        finally:
-            self._release_active(run_id)
+        # Owner-epoch acquire (H10, by construction): a CAS from the
+        # epoch just read, to epoch+1, status='running'. A concurrent
+        # acquirer racing the SAME read loses here (RunBusyError); one
+        # that arrives AFTER this succeeds too (status/epoch it reads
+        # reflect nothing having changed yet) — that is deliberate, not
+        # a gap: see StaleOwnerError, which is what actually fences the
+        # loser once it tries to write with its now-stale epoch.
+        #
+        # PR 2.3 interaction: this CAS's `allowed_statuses` does not
+        # include 'cancelled', so a parked run that `request_cancel`
+        # already atomically transitioned straight to 'cancelled'
+        # cannot be silently overwritten back to 'running' here (the
+        # bug this ordering used to guard against with a pre-acquire
+        # cancel check) — the CAS itself now refuses to match, safely,
+        # by construction. The narrow remaining edge case (the
+        # transition landing in the tiny window between the status
+        # check above and this CAS) surfaces as RunBusyError rather
+        # than a graceful cancelled RunHandle; the run itself is still
+        # correctly left 'cancelled' either way — no corruption, only a
+        # less friendly error on that one racing caller.
+        await self._acquire(rs, allowed_statuses=ACQUIRE_FROM_RESUME)
+        if on_acquired is not None:
+            on_acquired(rs.epoch)
+        # Now that this drive genuinely owns the run (epoch acquired),
+        # check the durable cancel flag before doing any real work —
+        # covers the ordinary case (cancel requested while 'running',
+        # or requested and then this same row got parked and resumed
+        # again without a driver ever having noticed the flag).
+        if await self._refresh_cancel_flag(rs):
+            return await self._finalize(rs, "cancelled", _CANCEL_REASON_DRIVER)
+        if self._clock.now() > rs.deadline:
+            return await self._finalize(
+                rs, "escalated", "limit_breached:max_duration"
+            )
+        log_event(_log, logging.INFO, "run.resumed", run_id=run_id, force=force)
 
-    async def resume(self, run_id: str, *, force: bool = False) -> RunHandle:
-        """Resume a running/parked run from its durable state."""
-        self._claim_active(run_id)
-        try:
-            rs = await self._load(run_id)
-            rs.resumed = True
-            if rs.run.status not in ("running", "parked"):
-                raise WorkflowEngineError(
-                    f"run {run_id} is terminal ({rs.run.status}); nothing to resume"
-                )
-            # PR 2.3: a parked-then-cancelled run must not resume — a
-            # cancel request can land on a 'parked' row and race a
-            # worker's claim (which flips it to 'running' via a bare
-            # UPDATE, bypassing this method) before the request's own
-            # atomic parked->cancelled transition applies. Checking here,
-            # before any real work, catches that race unconditionally.
-            if await self._refresh_cancel_flag(rs):
-                return await self._finalize(rs, "cancelled", _CANCEL_REASON_DRIVER)
-            if self._clock.now() > rs.deadline:
-                return await self._finalize(
-                    rs, "escalated", "limit_breached:max_duration"
-                )
-            await self._store.set_run_status(run_id, "running")
-            log_event(_log, logging.INFO, "run.resumed", run_id=run_id, force=force)
+        frontier = await self._store.frontier(run_id)
+        scheduled_any = False
+        # Nodes _resume_frontier_row completed IN-LINE this call (a
+        # due timer, or an action adopted `done` from its journal) —
+        # their edges were already fired live, correctly, just now.
+        # Replay must not re-examine them: it reads `channels()`
+        # AFTER this loop, so a live-fired node is indistinguishable
+        # from one that crashed unfired in a PREVIOUS process unless
+        # excluded explicitly — reprocessing it would double the
+        # edge_fires count for its outgoing edges (the target itself
+        # stays safe via the `active` coalescing guard, but the
+        # max_fires counter would still inflate).
+        fired_live: set[str] = set()
+        for row in frontier:
+            scheduled_any |= await self._resume_frontier_row(
+                rs, row, force=force, fired_live=fired_live
+            )
+        if not scheduled_any and rs.open_timers == 0 and rs.terminal is None:
+            counts = await self._store.counts(run_id)
+            if counts["node_executions"] == 0:
+                # Crash window zero: the driver died between creating
+                # the run and starting its first node (seen via the
+                # hosted reaper; `d3bs web` can hit it too). Begin from
+                # the top — nothing has happened, so this is exactly
+                # `execute`.
+                assert rs.doc.start is not None
+                self._schedule(rs, rs.doc.start)
+        # H8: always replay, regardless of whether the frontier loop
+        # scheduled anything or timers are still open elsewhere in the
+        # graph — a completed node's successors may never have been
+        # scheduled (crash between complete_execution and
+        # begin_execution). `_replay_unfired_edges` is now structural
+        # (a store row lookup per node, not a heuristic) and a no-op
+        # once nothing more is unfired.
+        if rs.terminal is None:
+            await self._replay_unfired_edges(rs, skip_nodes=fired_live)
+        return await self._drive(rs)
 
-            frontier = await self._store.frontier(run_id)
-            scheduled_any = False
-            # Nodes _resume_frontier_row completed IN-LINE this call (a
-            # due timer, or an action adopted `done` from its journal) —
-            # their edges were already fired live, correctly, just now.
-            # Replay must not re-examine them: it reads `channels()`
-            # AFTER this loop, so a live-fired node is indistinguishable
-            # from one that crashed unfired in a PREVIOUS process unless
-            # excluded explicitly — reprocessing it would double the
-            # edge_fires count for its outgoing edges (the target itself
-            # stays safe via the `active` coalescing guard, but the
-            # max_fires counter would still inflate).
-            fired_live: set[str] = set()
-            for row in frontier:
-                scheduled_any |= await self._resume_frontier_row(
-                    rs, row, force=force, fired_live=fired_live
-                )
-            if not scheduled_any and rs.open_timers == 0 and rs.terminal is None:
-                counts = await self._store.counts(run_id)
-                if counts["node_executions"] == 0:
-                    # Crash window zero: the driver died between creating
-                    # the run and starting its first node (seen via the
-                    # hosted reaper; `d3bs web` can hit it too). Begin from
-                    # the top — nothing has happened, so this is exactly
-                    # `execute`.
-                    assert rs.doc.start is not None
-                    self._schedule(rs, rs.doc.start)
-            # H8: always replay, regardless of whether the frontier loop
-            # scheduled anything or timers are still open elsewhere in the
-            # graph — a completed node's successors may never have been
-            # scheduled (crash between complete_execution and
-            # begin_execution). The seq guard inside
-            # _replay_unfired_edges is what prevents duplicate fires into
-            # a target that already ran, including one still in this
-            # frontier; it is a no-op when nothing has executed yet.
-            if rs.terminal is None:
-                await self._replay_unfired_edges(rs, skip_nodes=fired_live)
-            return await self._drive(rs)
-        finally:
-            self._release_active(run_id)
-
-    def _claim_active(self, run_id: str) -> None:
-        if run_id in self._active_runs:
+    async def _acquire(
+        self, rs: _RunState, *, allowed_statuses: tuple[RunStatus, ...]
+    ) -> None:
+        """CAS `rs.run`'s owner_epoch forward by one, iff its status is
+        still one of `allowed_statuses` and nobody else has already
+        acquired it since `rs` was loaded. Updates `rs.epoch` and
+        `rs.run.status` in place on success; raises RunBusyError
+        otherwise (see the class docstrings on RunBusyError /
+        StaleOwnerError for the two-mechanism split)."""
+        new_epoch = await self._store.acquire_run(
+            rs.run.run_id,
+            expected_epoch=rs.epoch,
+            allowed_statuses=allowed_statuses,
+        )
+        if new_epoch is None:
             raise RunBusyError(
-                f"run {run_id} is already being driven by this process"
+                f"run {rs.run.run_id} could not be acquired: its status or "
+                "owner_epoch changed since it was read (another driver won)"
             )
-        self._active_runs.add(run_id)
-
-    def _release_active(self, run_id: str) -> None:
-        self._active_runs.discard(run_id)
+        rs.epoch = new_epoch
+        rs.run.owner_epoch = new_epoch
+        rs.run.status = "running"
 
     # ------------------------------------------------------------------
     #  Loading
@@ -492,8 +575,15 @@ class WorkflowEngine:
         try:
             doc = WorkflowDoc.model_validate(json.loads(run.doc_json))
         except Exception as e:
+            # Pre-acquire (this run may never even get a _RunState/epoch
+            # of its own) — fence against the epoch just read. If
+            # something else raced an acquire in between, this raises
+            # StaleOwnerError (itself a WorkflowEngineError) instead;
+            # either way the caller correctly learns this run is not
+            # this process's to drive.
             await self._store.set_run_status(
-                run_id, "failed", reason=f"doc invalid on resume: {e}"
+                run_id, "failed", reason=f"doc invalid on resume: {e}",
+                epoch=run.owner_epoch,
             )
             raise WorkflowEngineError(
                 f"run {run_id}: stored document no longer validates: {e}"
@@ -509,14 +599,20 @@ class WorkflowEngine:
                 "error": row.error,
             }
         counts = await self._store.counts(run_id)
+        # Phase 2.1: the max_fires cache is derived from edge_fires ROWS
+        # (COUNT(*) GROUP BY, aggregated to the same "from->to[idx]" key
+        # shape this dict has always used) — `run.edge_fires` (the
+        # legacy JSON column) is no longer read; see RunRow.edge_fires.
+        edge_fire_counts = await self._store.edge_fire_counts(run_id)
         rs = _RunState(
             run=run,
             doc=doc,
             trigger=run.trigger,
             channels=channels,
-            edge_fires=dict(run.edge_fires),
+            edge_fires=edge_fire_counts,
             exec_count=counts["node_executions"],
             llm_calls=counts["llm_calls"],
+            epoch=run.owner_epoch,
         )
         return rs
 
@@ -533,6 +629,14 @@ class WorkflowEngine:
                 rs.tasks -= done
                 for t in done:
                     exc = t.exception()
+                    if isinstance(exc, StaleOwnerError):
+                        # A later acquirer has already bumped owner_epoch
+                        # past what this drive holds — propagate to the
+                        # outer `except StaleOwnerError` below, which
+                        # cancels every other in-flight task and returns
+                        # WITHOUT attempting any further write (the new
+                        # owner reaches its own terminal write).
+                        raise exc
                     if exc is not None and not isinstance(exc, asyncio.CancelledError):
                         # _run_node catches everything it expects; this is a
                         # genuine engine bug — fail the run loudly.
@@ -600,6 +704,21 @@ class WorkflowEngine:
             if await self._refresh_cancel_flag(rs):
                 return await self._finalize(rs, "cancelled", _CANCEL_REASON_DRIVER)
             raise
+        except StaleOwnerError:
+            # H7/H10, by construction: same shape as external
+            # cancellation above, but the reason is a later acquirer
+            # having taken this run — cancel every in-flight task
+            # (their own writes would ALSO raise StaleOwnerError; no
+            # need to let them try), write nothing further (the new
+            # owner drives to a terminal status on its own epoch), and
+            # propagate. Callers already handle WorkflowEngineError
+            # generically (StaleOwnerError is one) — the scheduler logs
+            # `scheduler.skip` and moves on, a hosted worker's broad
+            # `except Exception` logs and releases its (already-stale)
+            # lease.
+            rs.cancelled = True
+            await self._cancel_tasks(rs)
+            raise
         finally:
             await self._teardown_workspace(rs)
 
@@ -644,6 +763,7 @@ class WorkflowEngine:
                 await self._store.journal_complete(
                     run_id=rs.run.run_id, idem_key=idem_key,
                     status="failed", result={"error": "cancelled"},
+                    epoch=rs.epoch,
                 )
 
     async def _finalize(self, rs: _RunState, status: str, reason: str | None) -> RunHandle:
@@ -651,8 +771,15 @@ class WorkflowEngine:
         if status == "cancelled":
             await self._fail_pending_journal_on_cancel(rs)
         await self._teardown_workspace(rs)
-        await self._store.set_edge_fires(rs.run.run_id, rs.edge_fires)
-        await self._store.set_run_status(rs.run.run_id, status, reason=reason)  # type: ignore[arg-type]
+        # Phase 2.1: no `set_edge_fires` call — fires are rows, already
+        # durable as of each node's own `complete_execution`/
+        # `record_edge_fires` write; there is nothing left to sync here.
+        # Fenced: a stale epoch raises StaleOwnerError, which propagates
+        # to `_drive`'s handler instead of writing a terminal status a
+        # later owner may already have written.
+        await self._store.set_run_status(
+            rs.run.run_id, status, reason=reason, epoch=rs.epoch  # type: ignore[arg-type]
+        )
         log_event(
             _log, logging.INFO, "workflow.complete",
             run_id=rs.run.run_id, status=status, reason=reason or "",
@@ -661,9 +788,8 @@ class WorkflowEngine:
 
     async def _park(self, rs: _RunState) -> RunHandle:
         await self._teardown_workspace(rs)
-        await self._store.set_edge_fires(rs.run.run_id, rs.edge_fires)
-        wake = await self._store.refresh_run_wake(rs.run.run_id)
-        await self._store.set_run_status(rs.run.run_id, "parked")
+        wake = await self._store.refresh_run_wake(rs.run.run_id, epoch=rs.epoch)
+        await self._store.set_run_status(rs.run.run_id, "parked", epoch=rs.epoch)
         log_event(
             _log, logging.INFO, "run.parked",
             run_id=rs.run.run_id, wake_at=wake.isoformat() if wake else "",
@@ -769,7 +895,7 @@ class WorkflowEngine:
                     )
                     seq = await self._store.begin_execution(
                         run_id=run_id, node_id=node.id, node_kind=kind,
-                        attempt=start_attempt, wake_at=wake_at,
+                        attempt=start_attempt, wake_at=wake_at, epoch=rs.epoch,
                     )
                 log_event(
                     _log, logging.INFO, "node.start",
@@ -785,19 +911,21 @@ class WorkflowEngine:
                 status, outputs, error, usage = await self._execute_with_retry(
                     rs, node, seq=seq, start_attempt=start_attempt
                 )
-                # M10: fire edges (in-memory only — updates rs.channels
-                # and rs.edge_fires, schedules successor tasks) BEFORE the
-                # durable write, so the resulting edge_fires map can be
-                # persisted in the SAME store call as the completion —
-                # one durable checkpoint per node instead of leaving
-                # max_fires counters to reset to zero on a crash between
-                # this write and the next park/finalize.
+                # M10/2.2: fire edges (in-memory only — updates
+                # rs.channels and rs.edge_fires, schedules successor
+                # tasks, and stages any newly-fired edges in
+                # rs.pending_fires) BEFORE the durable write, so the
+                # resulting fire rows can be persisted in the SAME store
+                # call as the completion — one durable checkpoint per
+                # node ("node completed + its fires" is one write), not
+                # two, and fenced by this drive's epoch.
                 await self._complete_node(rs, node, seq, status, outputs, error)
+                fires, rs.pending_fires = rs.pending_fires, []
                 await self._store.complete_execution(
                     run_id, seq,
                     status=status,  # type: ignore[arg-type]
                     outputs=outputs, error=error, token_usage=usage,
-                    edge_fires=dict(rs.edge_fires),
+                    fires=fires, epoch=rs.epoch,
                 )
         except asyncio.CancelledError:
             raise
@@ -839,7 +967,9 @@ class WorkflowEngine:
                         run_id=rs.run.run_id, node=node.id, limit="max_node_executions",
                     )
                     return "failed", {}, "node execution budget exhausted", None
-                await self._store.update_execution_attempt(rs.run.run_id, seq, attempt)
+                await self._store.update_execution_attempt(
+                    rs.run.run_id, seq, attempt, epoch=rs.epoch
+                )
                 if node.type == "agent" and node.agent:
                     rs.llm_calls += 1
                     if rs.llm_calls > rs.doc.limits.max_llm_calls:
@@ -934,7 +1064,8 @@ class WorkflowEngine:
             cls = self._action_class(node.action)
             if issued.value and cls is not Idempotency.RETRY_SAFE:
                 await self._store.journal_complete(
-                    run_id=rs.run.run_id, idem_key=f"{node.id}:{seq}", status="failed"
+                    run_id=rs.run.run_id, idem_key=f"{node.id}:{seq}", status="failed",
+                    epoch=rs.epoch,
                 )
                 return (
                     "escalated", {},
@@ -1026,7 +1157,8 @@ class WorkflowEngine:
             log=_log,
         )
         await self._store.journal_begin(
-            run_id=rs.run.run_id, idem_key=idem_key, exec_seq=seq, action=node.action
+            run_id=rs.run.run_id, idem_key=idem_key, exec_seq=seq, action=node.action,
+            epoch=rs.epoch,
         )
         # M13: the side effect is ISSUED from this point on — flip the
         # out-parameter BEFORE the (possibly cancelled) call, since a
@@ -1058,21 +1190,22 @@ class WorkflowEngine:
             result = await self._registry.execute(node.action, ctx, args)
         except ActionEscalation as e:
             await self._store.journal_complete(
-                run_id=rs.run.run_id, idem_key=idem_key, status="failed"
+                run_id=rs.run.run_id, idem_key=idem_key, status="failed", epoch=rs.epoch
             )
             return "escalated", {}, str(e), None
         except ActionError as e:
             await self._store.journal_complete(
-                run_id=rs.run.run_id, idem_key=idem_key, status="failed"
+                run_id=rs.run.run_id, idem_key=idem_key, status="failed", epoch=rs.epoch
             )
             return "failed", {}, str(e), None
         except Exception as e:
             await self._store.journal_complete(
-                run_id=rs.run.run_id, idem_key=idem_key, status="failed"
+                run_id=rs.run.run_id, idem_key=idem_key, status="failed", epoch=rs.epoch
             )
             return "failed", {}, f"action raised: {e}", None
         await self._store.journal_complete(
-            run_id=rs.run.run_id, idem_key=idem_key, status="done", result=result
+            run_id=rs.run.run_id, idem_key=idem_key, status="done", result=result,
+            epoch=rs.epoch,
         )
         return "ok", result, None, None
 
@@ -1096,7 +1229,7 @@ class WorkflowEngine:
         )
         if rs.terminal is not None:
             return  # a terminal signal already stands; no further routing
-        fired = await self._fire_edges(rs, node)
+        fired = await self._fire_edges(rs, node, seq)
         if not fired:
             if status in ("failed", "escalated"):
                 rs.unrouted_failure = (node.id, status, error)
@@ -1129,9 +1262,23 @@ class WorkflowEngine:
             ) from e
 
     async def _fire_edges(
-        self, rs: _RunState, node: NodeSpec, *, skip_targets: set[str] | None = None
+        self, rs: _RunState, node: NodeSpec, seq: int, *,
+        replay_skip_idx: set[int] | None = None,
     ) -> bool:
         """Evaluate outgoing edges in doc order; returns True if any fired.
+
+        ``seq`` is the source execution's own seq — every edge that
+        fires here is staged into ``rs.pending_fires`` as an
+        ``EdgeFire(edge_index, to_node_id)``; the caller persists them
+        (keyed by ``seq``) in the same store call that records the
+        completion (fresh fires) or via a standalone
+        ``record_edge_fires`` (replay, where the source execution was
+        already completed in a previous call/process).
+
+        ``replay_skip_idx`` (H8/2.2, replay only): edge indices that
+        already have a fire ROW for this ``seq`` — a structural "this
+        one already happened", not a heuristic. Skipped outright: no
+        re-evaluation, no re-fire, no double count.
 
         Two passes, deliberately: pass 1 walks edges in doc order exactly
         as before this had a worker-thread hop (same max_fires/condition
@@ -1160,9 +1307,10 @@ class WorkflowEngine:
         decision for THIS completion is fully settled — restoring the
         atomicity ``_fire_edges`` had before any edge could await.
         """
-        winners: list[tuple[str, str]] = []  # (edge_fires key, target)
+        skip_idx = replay_skip_idx or set()
+        winners: list[tuple[int, str, str]] = []  # (edge_index, edge_fires key, target)
         for idx, edge in rs.doc.edges_from(node.id):
-            if skip_targets and edge.to in skip_targets:
+            if idx in skip_idx:
                 continue
             key = f"{edge.from_}->{edge.to}[{idx}]"
             if edge.max_fires is not None and rs.edge_fires.get(key, 0) >= edge.max_fires:
@@ -1177,13 +1325,14 @@ class WorkflowEngine:
                     # anywhere, it terminates the run loudly instead.
                     rs.set_terminal("failed", f"condition_error:{key}: {e}")
                     return True
-            winners.append((key, edge.to))
+            winners.append((idx, key, edge.to))
             if edge.to in TERMINAL_SENTINELS or node.edge_mode == "first":
                 break
 
         fired_any = False
-        for key, target in winners:
+        for idx, key, target in winners:
             rs.edge_fires[key] = rs.edge_fires.get(key, 0) + 1
+            rs.pending_fires.append(EdgeFire(edge_index=idx, to_node_id=target))
             fired_any = True
             if target in TERMINAL_SENTINELS:
                 rs.set_terminal(target, None)
@@ -1216,9 +1365,10 @@ class WorkflowEngine:
             fired_at = {"fired_at": self._clock.now().isoformat()}
             await self._complete_node(rs, node, row.seq, "ok", fired_at, None)
             fired_live.add(row.node_id)
+            fires, rs.pending_fires = rs.pending_fires, []
             await self._store.complete_execution(
                 rs.run.run_id, row.seq, status="ok", outputs=fired_at,
-                edge_fires=dict(rs.edge_fires),
+                fires=fires, epoch=rs.epoch,
             )
             return True
         if row.node_kind == "action":
@@ -1230,9 +1380,10 @@ class WorkflowEngine:
                 result = journal.result or {}
                 await self._complete_node(rs, node, row.seq, "ok", result, None)
                 fired_live.add(row.node_id)
+                fires, rs.pending_fires = rs.pending_fires, []
                 await self._store.complete_execution(
                     rs.run.run_id, row.seq, status="ok", outputs=result,
-                    edge_fires=dict(rs.edge_fires),
+                    fires=fires, epoch=rs.epoch,
                 )
                 return True
             if journal is not None and journal.status == "pending":
@@ -1265,11 +1416,14 @@ class WorkflowEngine:
         """Crash window: a node completed but its successors were never
         scheduled (crash between complete_execution and begin_execution).
 
-        For each node's latest completed row, re-evaluate its edges,
-        skipping any target that already has an execution row AFTER the
-        source row — that fire clearly happened. A `first`-mode node whose
-        firing demonstrably happened (any non-sentinel target ran after
-        it) is skipped wholesale, since only one of its edges may fire.
+        2.2: structural, not a heuristic — for each node's latest
+        completed row, ``fired_edge_indices`` says EXACTLY which of its
+        own outgoing edges already have a fire row for that seq (a
+        direct row lookup, not "did something that looks like this
+        edge's target run after it"). Edges without one are unfired by
+        definition and get (re-)evaluated; a `first`-mode node with ANY
+        fire row already recorded is skipped wholesale, since only one
+        of its edges may ever fire.
 
         ``skip_nodes`` excludes nodes this SAME ``resume()`` call already
         fired in-line (see ``_resume_frontier_row``'s ``fired_live``) —
@@ -1279,24 +1433,21 @@ class WorkflowEngine:
         """
         skip = skip_nodes or set()
         stored = await self._store.channels(rs.run.run_id)
-        all_rows = await self._store.list_executions(rs.run.run_id)
-        latest_seq_per_node: dict[str, int] = {}
-        for row in all_rows:
-            latest_seq_per_node[row.node_id] = max(
-                latest_seq_per_node.get(row.node_id, 0), row.seq
-            )
         for node_id, row in stored.items():
             if node_id in skip:
                 continue
             node = rs.doc.node(node_id)
-            ran_after = {
-                edge.to
-                for _idx, edge in rs.doc.edges_from(node_id)
-                if edge.to not in TERMINAL_SENTINELS
-                and latest_seq_per_node.get(edge.to, 0) > row.seq
-            }
-            if node.edge_mode == "first" and ran_after:
+            already = await self._store.fired_edge_indices(rs.run.run_id, row.seq)
+            if node.edge_mode == "first" and already:
                 continue  # its single fire already happened
-            await self._fire_edges(rs, node, skip_targets=ran_after)
+            await self._fire_edges(rs, node, row.seq, replay_skip_idx=already)
+            fires, rs.pending_fires = rs.pending_fires, []
+            if fires:
+                # Standalone insert (2.2): this execution row is already
+                # complete from a previous call/process — nothing to
+                # bundle these fires with, unlike a fresh completion.
+                await self._store.record_edge_fires(
+                    rs.run.run_id, row.seq, fires, epoch=rs.epoch
+                )
             if rs.terminal is not None:
                 return

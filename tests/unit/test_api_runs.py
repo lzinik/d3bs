@@ -138,10 +138,13 @@ async def test_web_mode_redactor_includes_llm_key_and_web_token(tmp_path: Path) 
         store = app.state.runtime.store
         run_id = "run-web-redact"
         await store.create_run(run_id=run_id, workflow_name="wf", doc_json="{}", trigger={})
-        seq = await store.begin_execution(run_id=run_id, node_id="a", node_kind="action")
+        seq = await store.begin_execution(
+            run_id=run_id, node_id="a", node_kind="action", epoch=0
+        )
         await store.complete_execution(
             run_id, seq, status="failed",
             error=f"401 using key {llm_key} and bearer {TOKEN} rejected",
+            epoch=0,
         )
 
         async with make_client(app) as client:

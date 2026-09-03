@@ -55,7 +55,7 @@ async def test_ledger_and_quota_state(pg_store) -> None:  # type: ignore[no-unty
     # runs half: one managed (60/30), one BYO (100/50) — BYO must not bill
     await _seed(pg_store, "acme", "a1", 100)
     await _seed(pg_store, "acme", "a2", 60)
-    await pg_store.mark_llm_managed("a2")
+    await pg_store.mark_llm_managed("a2", epoch=0)
     # events half: managed builder + managed embed + a BYO builder call
     await billing.record_event(
         "acme", source="builder", purpose="chat",
@@ -364,9 +364,9 @@ async def test_worker_rechecks_quota_on_every_llm_managed_resume(
     # A real worker's first drive would have stamped this on discovering
     # the platform credential applies; here it's forced directly so the
     # run's PARK REASON below is unambiguously not the quota one.
-    await pg_store.mark_llm_managed(run_id)
+    await pg_store.mark_llm_managed(run_id, epoch=0)
     await pg_store.park_run(
-        run_id, wake_at=datetime.now(UTC), reason="waiting on a timer"
+        run_id, wake_at=datetime.now(UTC), reason="waiting on a timer", epoch=0
     )
 
     worker = HostedWorker(pg_dsn)

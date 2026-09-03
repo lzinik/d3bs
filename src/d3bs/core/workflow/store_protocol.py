@@ -9,10 +9,30 @@ Tenancy enters through exactly one seam: ``scoped(tenant_id)`` returns
 a store view whose reads/writes are confined to that tenant. The
 single-tenant SQLite backend returns itself (tenant ``"default"``);
 the engine and API only ever see an already-scoped store.
+
+Phase 2.1 (owner epoch + fires-as-rows): every run row carries an
+``owner_epoch`` counter. Acquiring a run to drive (``acquire_run``)
+atomically bumps it; every subsequent run-keyed WRITE this drive makes
+must pass the epoch it acquired and is REJECTED — 0 rows affected,
+``StaleOwnerError`` (``core.workflow.engine``) — the instant a later
+acquirer bumps the counter again. At most one epoch's writes land;
+older epochs are rejected at the store, by construction, not by
+convention. Reads are unfenced (any epoch may read). See
+``ARCHITECTURE.md`` §4 for the full invariant and ``engine.py``'s
+``_acquire``/``StaleOwnerError`` handling for how the engine reacts to
+being fenced (cancel tasks, tear down the workspace, write nothing
+further, return).
+
+Edge fires are rows (``edge_fires`` table / Protocol methods below),
+one per (run_id, from_execution_seq, edge_index) — unique, so a replay
+that re-derives the same fire is a harmless no-op insert. ``max_fires``
+and "did this completed node's edges already fire" are both DERIVED by
+counting/checking rows, never a heuristic over sibling timing.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -24,6 +44,23 @@ ExecStatus = Literal["started", "ok", "failed", "skipped", "escalated"]
 NodeKind = Literal["agent", "runner", "action", "timer"]
 
 DEFAULT_TENANT = "default"
+
+#: Statuses `acquire_run` may transition FROM. `execute()` (a fresh,
+#: never-driven run) acquires from `("running",)` — `create_run`
+#: defaults every new row to that status with `owner_epoch=0`, so the
+#: CAS's epoch check alone fences a stray second `execute()` call.
+#: `resume()` acquires from `("running", "parked")` — `"parked"` is the
+#: ordinary wake path; `"running"` is crash-recovery (a process died
+#: mid-drive, SQLite has no lease to have flipped the row back to
+#: `"parked"`; hosted's reaper/`request_resume` already do that before
+#: a worker ever calls `resume()`, so `"running"` there only matches a
+#: row nothing has reclaimed yet). See the module docstring: this does
+#: NOT prevent a second acquirer from succeeding while a first drive is
+#: still live — it only prevents two acquirers from both winning the
+#: SAME race. Safety against a live second driver comes from every
+#: later WRITE being fenced by the epoch the acquire returned.
+ACQUIRE_FROM_FRESH: tuple[RunStatus, ...] = ("running",)
+ACQUIRE_FROM_RESUME: tuple[RunStatus, ...] = ("running", "parked")
 
 
 class StoreError(RuntimeError):
@@ -55,6 +92,12 @@ class RunRow:
     trigger: dict[str, Any]
     status: RunStatus
     status_reason: str | None
+    #: DEPRECATED (Phase 2.1): fires are rows now (`edge_fires` table /
+    #: `edge_fire_counts` etc. below). This field mirrors the legacy
+    #: `edge_fires_json` column, which the engine no longer WRITES —
+    #: kept on the row/column for one release (PR 2.6 drops it in a
+    #: migration) so nothing reading it 404s; it reads back `{}` for
+    #: every run touched by this engine.
     edge_fires: dict[str, int]
     wake_at: datetime | None
     created_at: datetime
@@ -63,6 +106,11 @@ class RunRow:
     #: Hosted metering: the run was driven on the platform LLM
     #: credential (always False on the single-tenant SQLite backend).
     llm_managed: bool = False
+    #: Phase 2.1: bumped by `acquire_run` every time some driver starts
+    #: (or resumes) driving this run. Every run-keyed write this PR
+    #: fences carries the epoch its driver acquired; a write against a
+    #: run whose CURRENT epoch has since moved on is rejected.
+    owner_epoch: int = 0
 
 
 @dataclass
@@ -127,6 +175,25 @@ class AgentRow:
     tenant_id: str = DEFAULT_TENANT
 
 
+@dataclass(frozen=True)
+class EdgeFire:
+    """One edge that fired out of a specific completed node execution.
+
+    ``edge_index`` is the position `WorkflowDoc.edges_from(node_id)`
+    assigned this edge (stable per source node, per doc — matches the
+    ``[idx]`` suffix the engine's in-memory ``edge_fires`` cap-tracking
+    dict has always used). Persisted rows are unique on ``(run_id,
+    from_execution_seq, edge_index)`` — a replay that re-derives the
+    same fire is a harmless no-op (``ON CONFLICT DO NOTHING`` /
+    ``INSERT OR IGNORE``), which is what makes replay structural rather
+    than best-effort: "did node X's edge N already fire" is answered by
+    a row lookup, not a heuristic over sibling execution timing.
+    """
+
+    edge_index: int
+    to_node_id: str
+
+
 @runtime_checkable
 class WorkflowStore(Protocol):
     """The store surface the engine, scheduler, API, and CLI consume.
@@ -142,6 +209,12 @@ class WorkflowStore(Protocol):
       (gaps are fine; reuse is not).
     - ``set_run_status`` clears ``wake_at`` unless the status is
       ``parked``.
+    - Owner-epoch fencing (Phase 2.1): every run-keyed WRITE below
+      takes an ``epoch`` kwarg and only applies if it still matches the
+      run's CURRENT ``owner_epoch`` — otherwise it raises
+      ``core.workflow.engine.StaleOwnerError`` and changes NOTHING (no
+      partial write). Reads never take an epoch and are never fenced.
+      ``acquire_run`` is the only way to move the epoch forward.
     """
 
     # -- lifecycle -----------------------------------------------------
@@ -166,16 +239,36 @@ class WorkflowStore(Protocol):
         #: Hosted-only (H11/C3): stamp a lease in the SAME insert, for
         #: a caller (the dispatching worker) that already owns it and
         #: is about to drive it via `engine.resume`. No-op on SQLite,
-        #: which has no distributed lease columns.
+        #: which has no distributed lease columns. This is the DB-lease
+        #: column pair (`owner_id`/`lease_expires_at`), NOT the engine
+        #: `owner_epoch` — a fresh row always starts at epoch 0
+        #: regardless of `lease_owner`; the dispatching worker's
+        #: subsequent `engine.resume()` call is what acquires (bumps)
+        #: the epoch, same as any other resume.
         lease_owner: str | None = None,
         lease_expires_at: datetime | None = None,
     ) -> None: ...
     async def get_run(self, run_id: str) -> RunRow | None: ...
+    async def acquire_run(
+        self,
+        run_id: str,
+        *,
+        expected_epoch: int,
+        allowed_statuses: Sequence[RunStatus],
+    ) -> int | None:
+        """CAS: iff the run's CURRENT status is one of
+        ``allowed_statuses`` AND its current ``owner_epoch`` equals
+        ``expected_epoch``, atomically bump ``owner_epoch`` by 1, set
+        ``status='running'``, and return the new epoch. Otherwise
+        (status not allowed, or the epoch has already moved on since
+        the caller read it) changes nothing and returns ``None`` — the
+        engine raises ``RunBusyError``. Single statement; no separate
+        read-then-write race window."""
+        ...
     async def set_run_status(
-        self, run_id: str, status: RunStatus, *, reason: str | None = None
+        self, run_id: str, status: RunStatus, *, reason: str | None = None, epoch: int
     ) -> None: ...
-    async def set_edge_fires(self, run_id: str, fires: dict[str, int]) -> None: ...
-    async def refresh_run_wake(self, run_id: str) -> datetime | None: ...
+    async def refresh_run_wake(self, run_id: str, *, epoch: int) -> datetime | None: ...
     async def request_cancel(
         self, run_id: str, *, reason: str
     ) -> RunStatus | None:
@@ -183,13 +276,31 @@ class WorkflowStore(Protocol):
         cancellation. Allowed while ``running`` or ``parked``; a no-op
         for a terminal run (returns ``None`` — the caller 404/409s).
 
+        Deliberately NOT epoch-fenced (Phase 2.1): this is a
+        control-plane write from the API, which never acquired an
+        epoch and has no business knowing the current one — a cancel
+        request must land regardless of who currently drives the run,
+        the same way hosted's ``resume_requested_at``/``resume_force``
+        ride along unconditionally. Safety here does not come from
+        rejecting a stale writer (there is no "stale" concept for an
+        intent flag); it comes from every WRITE the engine itself makes
+        being fenced, plus the flag being read (``cancel_requested``,
+        below — also unfenced, like every read) at cooperative
+        checkpoints rather than acted on destructively by this call
+        for a ``running`` row.
+
         A ``parked`` run has no driver to notice the flag, so this
         performs the terminal transition itself, atomically, in the
         SAME statement: ``status`` -> ``cancelled``, ``status_reason``
         -> ``reason``, ``wake_at`` -> ``NULL``. A ``running`` run only
         gets ``cancel_requested`` set; its own driver (or, in hosted
         mode, the worker's heartbeat) notices at its next poll point
-        (``WorkflowEngine._refresh_cancel_flag``) and finalizes it.
+        (``WorkflowEngine._refresh_cancel_flag``) and finalizes it
+        through the normal fenced ``set_run_status`` path, using
+        WHATEVER epoch that driver currently holds — so a cancel of a
+        run that gets reaped and reclaimed between the request and the
+        old driver noticing still finalizes under the NEW owner's
+        epoch, not a stale one.
 
         Returns the run's status immediately AFTER this call: usually
         the status that already stood (``running``) or ``cancelled``
@@ -227,9 +338,10 @@ class WorkflowStore(Protocol):
         node_kind: NodeKind,
         attempt: int = 1,
         wake_at: datetime | None = None,
+        epoch: int,
     ) -> int: ...
     async def update_execution_attempt(
-        self, run_id: str, seq: int, attempt: int
+        self, run_id: str, seq: int, attempt: int, *, epoch: int
     ) -> None: ...
     async def complete_execution(
         self,
@@ -240,12 +352,16 @@ class WorkflowStore(Protocol):
         outputs: dict[str, Any] | None = None,
         error: str | None = None,
         token_usage: dict[str, Any] | None = None,
-        edge_fires: dict[str, int] | None = None,
+        fires: Sequence[EdgeFire] | None = None,
+        epoch: int,
     ) -> None:
-        """``edge_fires``, when given, is persisted to the run row in the
-        SAME call (M10) — the max_fires cycle cap otherwise only synced
-        at park/finalize, so a crash mid-drive silently reset it. ``None``
-        (the default) skips that write entirely."""
+        """``fires``, when given (even empty), persists the exec row AND
+        every fired edge as ``edge_fires`` rows in the SAME call —
+        "node completed + its fires" is one durable checkpoint, not two
+        (M10, structurally: the fire rows ARE the max_fires counter,
+        there is nothing left to lose on a crash between them and the
+        exec row). ``None`` records no fires (a timer/action row that
+        fired nothing, or a caller with nothing new to persist)."""
         ...
     async def list_executions(
         self, run_id: str, *, limit: int | None = None
@@ -254,9 +370,33 @@ class WorkflowStore(Protocol):
     async def channels(self, run_id: str) -> dict[str, ExecRow]: ...
     async def counts(self, run_id: str) -> dict[str, int]: ...
 
+    # -- edge fires (Phase 2.1: rows, not a JSON blob) -----------------
+    async def edge_fire_counts(self, run_id: str) -> dict[str, int]:
+        """Every edge that has ever fired in this run, aggregated to
+        the SAME ``"<from>-><to>[<idx>]"`` key shape the engine's
+        in-memory max_fires cache has always used — derived by
+        ``COUNT(*) ... GROUP BY``, not read off a denormalized column.
+        Loaded once per `_load()` to seed a resumed drive's cache."""
+        ...
+    async def fired_edge_indices(self, run_id: str, seq: int) -> set[int]:
+        """Which of execution ``seq``'s OWN outgoing edges (by index)
+        already have a fire row — the structural replacement for H8's
+        "did something that looks like this edge's target already run"
+        heuristic. A completed execution with an empty result here is
+        exactly "completed but unfired": replay must (re-)fire it."""
+        ...
+    async def record_edge_fires(
+        self, run_id: str, from_execution_seq: int, fires: Sequence[EdgeFire], *, epoch: int
+    ) -> None:
+        """Standalone fire-row insert for replay (`_replay_unfired_edges`
+        fires edges for an ALREADY-completed execution — there is no
+        exec-row write to bundle these with, unlike `complete_execution`).
+        A no-op for an empty ``fires``."""
+        ...
+
     # -- action journal ------------------------------------------------
     async def journal_begin(
-        self, *, run_id: str, idem_key: str, exec_seq: int, action: str
+        self, *, run_id: str, idem_key: str, exec_seq: int, action: str, epoch: int
     ) -> None: ...
     async def journal_complete(
         self,
@@ -265,6 +405,7 @@ class WorkflowStore(Protocol):
         idem_key: str,
         status: Literal["done", "failed"],
         result: dict[str, Any] | None = None,
+        epoch: int,
     ) -> None: ...
     async def journal_get(self, run_id: str, idem_key: str) -> JournalRow | None: ...
 

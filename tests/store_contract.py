@@ -4,13 +4,22 @@ Every store backend (SQLite today, Postgres in Phase 5) must pass this
 mixin verbatim: subclass it as ``class TestXxxStoreContract(
 StoreContractMixin)`` and provide a ``store`` fixture. Behavior
 divergence between backends is a red build, not a hosted-only surprise.
+
+Phase 2.1/2.2: every run-keyed write below takes ``epoch=0`` — a fresh
+run from ``_mk_run`` always starts at ``owner_epoch=0`` and nothing in
+this file ever calls ``acquire_run`` to move it on, so 0 is always the
+correct value except in the dedicated fencing tests, which acquire on
+purpose to observe the epoch change.
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from d3bs.core.workflow.store_protocol import WorkflowStore
+import pytest
+
+from d3bs.core.workflow.engine import StaleOwnerError
+from d3bs.core.workflow.store_protocol import EdgeFire, WorkflowStore
 
 
 async def _mk_run(store: WorkflowStore, run_id: str = "r1") -> str:
@@ -29,41 +38,97 @@ class StoreContractMixin:
         assert run.trigger == {"mr_id": "42"}
         assert run.edge_fires == {}
         assert run.wake_at is None
+        assert run.owner_epoch == 0
         assert await store.get_run("ghost") is None
 
-    async def test_set_status_and_edge_fires(self, store: WorkflowStore) -> None:
+    async def test_set_status(self, store: WorkflowStore) -> None:
         await _mk_run(store)
-        await store.set_run_status("r1", "escalated", reason="limit_breached:max_duration")
-        await store.set_edge_fires("r1", {"validate->implement[12]": 2})
+        await store.set_run_status(
+            "r1", "escalated", reason="limit_breached:max_duration", epoch=0
+        )
         run = await store.get_run("r1")
         assert run is not None
         assert run.status == "escalated"
         assert run.status_reason == "limit_breached:max_duration"
-        assert run.edge_fires == {"validate->implement[12]": 2}
 
-    async def test_complete_execution_edge_fires_kwarg(self, store: WorkflowStore) -> None:
-        """M10: complete_execution's optional `edge_fires` kwarg persists
-        the run's cycle-cap counter in the SAME call as the exec row —
-        omitting it (the default `None`) must leave edge_fires untouched."""
+    async def test_complete_execution_fires_kwarg_persists_rows(
+        self, store: WorkflowStore
+    ) -> None:
+        """2.2: complete_execution's optional `fires` kwarg inserts one
+        edge_fires ROW per fire in the SAME call as the exec row —
+        omitting it (the default `None`, or an empty list) records no
+        fires. Derived counts (edge_fire_counts) reflect exactly the
+        rows inserted."""
         await _mk_run(store)
-        await store.set_edge_fires("r1", {"a->b[0]": 1})
-        s1 = await store.begin_execution(run_id="r1", node_id="a", node_kind="action")
-        # no edge_fires kwarg: existing map is left alone
-        await store.complete_execution("r1", s1, status="ok", outputs={})
-        run = await store.get_run("r1")
-        assert run is not None and run.edge_fires == {"a->b[0]": 1}
+        s1 = await store.begin_execution(
+            run_id="r1", node_id="a", node_kind="action", epoch=0
+        )
+        # no fires kwarg: nothing recorded
+        await store.complete_execution("r1", s1, status="ok", outputs={}, epoch=0)
+        assert await store.edge_fire_counts("r1") == {}
+        assert await store.fired_edge_indices("r1", s1) == set()
 
-        s2 = await store.begin_execution(run_id="r1", node_id="b", node_kind="action")
+        s2 = await store.begin_execution(
+            run_id="r1", node_id="b", node_kind="action", epoch=0
+        )
         await store.complete_execution(
             "r1", s2, status="ok", outputs={},
-            edge_fires={"a->b[0]": 1, "b->a[0]": 1},
+            fires=[EdgeFire(edge_index=0, to_node_id="c"),
+                   EdgeFire(edge_index=1, to_node_id="d")],
+            epoch=0,
         )
-        run = await store.get_run("r1")
-        assert run is not None
-        assert run.edge_fires == {"a->b[0]": 1, "b->a[0]": 1}
+        counts = await store.edge_fire_counts("r1")
+        assert counts == {"b->c[0]": 1, "b->d[1]": 1}
+        assert await store.fired_edge_indices("r1", s2) == {0, 1}
         # the exec row itself still got written in the same call
         row = (await store.channels("r1"))["b"]
         assert row.status == "ok"
+
+    async def test_edge_fires_unique_per_seq_and_index(
+        self, store: WorkflowStore
+    ) -> None:
+        """The (run_id, from_execution_seq, edge_index) unique key makes
+        a replayed re-derivation of the same fire a harmless no-op —
+        this is what makes replay structural rather than best-effort."""
+        await _mk_run(store)
+        s1 = await store.begin_execution(
+            run_id="r1", node_id="a", node_kind="action", epoch=0
+        )
+        await store.complete_execution(
+            "r1", s1, status="ok", outputs={},
+            fires=[EdgeFire(edge_index=0, to_node_id="b")], epoch=0,
+        )
+        # standalone re-insert of the SAME (seq, idx) — e.g. a replay
+        # that re-evaluates an edge whose fire row already exists.
+        await store.record_edge_fires(
+            "r1", s1, [EdgeFire(edge_index=0, to_node_id="b")], epoch=0
+        )
+        assert await store.edge_fire_counts("r1") == {"a->b[0]": 1}  # not 2
+
+        # a DIFFERENT edge_index on the same seq is a genuinely new row.
+        await store.record_edge_fires(
+            "r1", s1, [EdgeFire(edge_index=1, to_node_id="c")], epoch=0
+        )
+        assert await store.edge_fire_counts("r1") == {"a->b[0]": 1, "a->c[1]": 1}
+
+    async def test_max_fires_count_matches_inserted_rows(
+        self, store: WorkflowStore
+    ) -> None:
+        """max_fires derivation (engine-side) reads edge_fire_counts —
+        pin that the count is exactly the number of DISTINCT (seq,
+        edge_index) rows recorded for that edge, across every execution
+        of the source node (a cyclic node re-executes with a fresh seq
+        each lap)."""
+        await _mk_run(store)
+        for _ in range(3):
+            seq = await store.begin_execution(
+                run_id="r1", node_id="a", node_kind="action", epoch=0
+            )
+            await store.complete_execution(
+                "r1", seq, status="ok", outputs={},
+                fires=[EdgeFire(edge_index=0, to_node_id="b")], epoch=0,
+            )
+        assert await store.edge_fire_counts("r1") == {"a->b[0]": 3}
 
     async def test_seq_monotonic_per_run(self, store: WorkflowStore) -> None:
         # The CONTRACT is monotonically-increasing per run — gaps are
@@ -71,26 +136,28 @@ class StoreContractMixin:
         # draws from a global sequence. Both satisfy this.)
         await _mk_run(store, "r1")
         await _mk_run(store, "r2")
-        a1 = await store.begin_execution(run_id="r1", node_id="a", node_kind="action")
-        a2 = await store.begin_execution(run_id="r1", node_id="b", node_kind="agent")
-        b1 = await store.begin_execution(run_id="r2", node_id="a", node_kind="action")
-        b2 = await store.begin_execution(run_id="r2", node_id="b", node_kind="action")
+        a1 = await store.begin_execution(run_id="r1", node_id="a", node_kind="action", epoch=0)
+        a2 = await store.begin_execution(run_id="r1", node_id="b", node_kind="agent", epoch=0)
+        b1 = await store.begin_execution(run_id="r2", node_id="a", node_kind="action", epoch=0)
+        b2 = await store.begin_execution(run_id="r2", node_id="b", node_kind="action", epoch=0)
         assert a2 > a1 >= 1
         assert b2 > b1 >= 1
 
     async def test_frontier_and_channels_derivation(self, store: WorkflowStore) -> None:
         await _mk_run(store)
-        s1 = await store.begin_execution(run_id="r1", node_id="a", node_kind="action")
-        s2 = await store.begin_execution(run_id="r1", node_id="b", node_kind="agent")
+        s1 = await store.begin_execution(run_id="r1", node_id="a", node_kind="action", epoch=0)
+        s2 = await store.begin_execution(run_id="r1", node_id="b", node_kind="agent", epoch=0)
         assert [e.seq for e in await store.frontier("r1")] == [s1, s2]
 
-        await store.complete_execution("r1", s1, status="ok", outputs={"x": 1})
+        await store.complete_execution("r1", s1, status="ok", outputs={"x": 1}, epoch=0)
         frontier = await store.frontier("r1")
         assert [e.seq for e in frontier] == [s2]
 
         # channel = latest completed row per node: re-run node a
-        s3 = await store.begin_execution(run_id="r1", node_id="a", node_kind="action", attempt=1)
-        await store.complete_execution("r1", s3, status="failed", error="boom")
+        s3 = await store.begin_execution(
+            run_id="r1", node_id="a", node_kind="action", attempt=1, epoch=0
+        )
+        await store.complete_execution("r1", s3, status="failed", error="boom", epoch=0)
         channels = await store.channels("r1")
         assert channels["a"].status == "failed"
         assert channels["a"].seq == s3
@@ -98,10 +165,12 @@ class StoreContractMixin:
 
     async def test_counts_llm_only_counts_agent_kind(self, store: WorkflowStore) -> None:
         await _mk_run(store)
-        s1 = await store.begin_execution(run_id="r1", node_id="ag", node_kind="agent", attempt=1)
-        await store.update_execution_attempt("r1", s1, 3)  # retried twice
-        await store.begin_execution(run_id="r1", node_id="rn", node_kind="runner")
-        await store.begin_execution(run_id="r1", node_id="ac", node_kind="action")
+        s1 = await store.begin_execution(
+            run_id="r1", node_id="ag", node_kind="agent", attempt=1, epoch=0
+        )
+        await store.update_execution_attempt("r1", s1, 3, epoch=0)  # retried twice
+        await store.begin_execution(run_id="r1", node_id="rn", node_kind="runner", epoch=0)
+        await store.begin_execution(run_id="r1", node_id="ac", node_kind="action", epoch=0)
         counts = await store.counts("r1")
         assert counts["node_executions"] == 3
         assert counts["llm_calls"] == 3  # agent attempts only; runner/action excluded
@@ -111,14 +180,18 @@ class StoreContractMixin:
         now = datetime.now(UTC)
         late = now + timedelta(minutes=10)
         soon = now + timedelta(minutes=1)
-        await store.begin_execution(run_id="r1", node_id="t1", node_kind="timer", wake_at=late)
-        s2 = await store.begin_execution(run_id="r1", node_id="t2", node_kind="timer", wake_at=soon)
-        wake = await store.refresh_run_wake("r1")
+        await store.begin_execution(
+            run_id="r1", node_id="t1", node_kind="timer", wake_at=late, epoch=0
+        )
+        s2 = await store.begin_execution(
+            run_id="r1", node_id="t2", node_kind="timer", wake_at=soon, epoch=0
+        )
+        wake = await store.refresh_run_wake("r1", epoch=0)
         assert wake == soon
 
         # completing the soon timer clears its wake_at; min moves to `late`
-        await store.complete_execution("r1", s2, status="ok", outputs={})
-        wake = await store.refresh_run_wake("r1")
+        await store.complete_execution("r1", s2, status="ok", outputs={}, epoch=0)
+        wake = await store.refresh_run_wake("r1", epoch=0)
         assert wake == late
 
     async def test_list_due_only_parked_and_due(self, store: WorkflowStore) -> None:
@@ -130,10 +203,11 @@ class StoreContractMixin:
         ):
             await _mk_run(store, rid)
             await store.begin_execution(
-                run_id=rid, node_id="t", node_kind="timer", wake_at=now + timedelta(seconds=delta)
+                run_id=rid, node_id="t", node_kind="timer",
+                wake_at=now + timedelta(seconds=delta), epoch=0,
             )
-            await store.refresh_run_wake(rid)
-            await store.set_run_status(rid, status)  # type: ignore[arg-type]
+            await store.refresh_run_wake(rid, epoch=0)
+            await store.set_run_status(rid, status, epoch=0)  # type: ignore[arg-type]
         due = await store.list_due(now=now)
         assert [r.run_id for r in due] == ["due"]
         parked = await store.list_parked()
@@ -160,7 +234,7 @@ class StoreContractMixin:
 
         # a parked run (no driver) is cancelled immediately.
         await _mk_run(store, "r2")
-        await store.set_run_status("r2", "parked")
+        await store.set_run_status("r2", "parked", epoch=0)
         third = await store.request_cancel("r2", reason="cancelled:immediate")
         assert third == "cancelled"
         run2 = await store.get_run("r2")
@@ -175,7 +249,7 @@ class StoreContractMixin:
         assert fourth is None
         for terminal in ("done", "failed", "escalated"):
             await _mk_run(store, f"r-{terminal}")
-            await store.set_run_status(f"r-{terminal}", terminal)  # type: ignore[arg-type]
+            await store.set_run_status(f"r-{terminal}", terminal, epoch=0)  # type: ignore[arg-type]
             assert await store.request_cancel(f"r-{terminal}", reason="x") is None
 
         assert await store.request_cancel("ghost", reason="x") is None
@@ -183,12 +257,16 @@ class StoreContractMixin:
 
     async def test_journal_pending_done_round_trip(self, store: WorkflowStore) -> None:
         await _mk_run(store)
-        await store.journal_begin(run_id="r1", idem_key="open_mr:3", exec_seq=3, action="gitlab.create_mr")
+        await store.journal_begin(
+            run_id="r1", idem_key="open_mr:3", exec_seq=3, action="gitlab.create_mr",
+            epoch=0,
+        )
         row = await store.journal_get("r1", "open_mr:3")
         assert row is not None and row.status == "pending" and row.result is None
 
         await store.journal_complete(
-            run_id="r1", idem_key="open_mr:3", status="done", result={"mr_id": "7"}
+            run_id="r1", idem_key="open_mr:3", status="done", result={"mr_id": "7"},
+            epoch=0,
         )
         row = await store.journal_get("r1", "open_mr:3")
         assert row is not None and row.status == "done"
@@ -196,10 +274,14 @@ class StoreContractMixin:
 
     async def test_journal_retry_overwrites_pending(self, store: WorkflowStore) -> None:
         await _mk_run(store)
-        await store.journal_begin(run_id="r1", idem_key="k:1", exec_seq=1, action="a.b")
-        await store.journal_complete(run_id="r1", idem_key="k:1", status="failed")
+        await store.journal_begin(
+            run_id="r1", idem_key="k:1", exec_seq=1, action="a.b", epoch=0
+        )
+        await store.journal_complete(run_id="r1", idem_key="k:1", status="failed", epoch=0)
         # node retry re-begins under the same idem_key
-        await store.journal_begin(run_id="r1", idem_key="k:1", exec_seq=1, action="a.b")
+        await store.journal_begin(
+            run_id="r1", idem_key="k:1", exec_seq=1, action="a.b", epoch=0
+        )
         row = await store.journal_get("r1", "k:1")
         assert row is not None and row.status == "pending"
         assert await store.journal_get("r1", "ghost") is None
@@ -207,7 +289,7 @@ class StoreContractMixin:
     async def test_executions_listing_order_and_limit(self, store: WorkflowStore) -> None:
         await _mk_run(store)
         for node in ("a", "b", "c"):
-            await store.begin_execution(run_id="r1", node_id=node, node_kind="action")
+            await store.begin_execution(run_id="r1", node_id=node, node_kind="action", epoch=0)
         rows = await store.list_executions("r1")
         assert [r.node_id for r in rows] == ["a", "b", "c"]
         assert len(await store.list_executions("r1", limit=2)) == 2
@@ -218,7 +300,7 @@ class StoreContractMixin:
         ):
             rid = f"r{i}"
             await store.create_run(run_id=rid, workflow_name=wf, doc_json="{}", trigger={})
-            await store.set_run_status(rid, status)  # type: ignore[arg-type]
+            await store.set_run_status(rid, status, epoch=0)  # type: ignore[arg-type]
 
         assert {r.run_id for r in await store.list_runs(status="done")} == {"r0", "r2"}
         assert {r.run_id for r in await store.list_runs(workflow="beta")} == {"r2", "r3"}
@@ -237,7 +319,7 @@ class StoreContractMixin:
         for i, status in enumerate(["done", "done", "parked", "failed"]):
             rid = f"c{i}"
             await store.create_run(run_id=rid, workflow_name="wf", doc_json="{}", trigger={})
-            await store.set_run_status(rid, status)  # type: ignore[arg-type]
+            await store.set_run_status(rid, status, epoch=0)  # type: ignore[arg-type]
         assert await store.run_status_counts() == {"done": 2, "parked": 1, "failed": 1}
 
     async def test_workflows_crud_round_trip(self, store: WorkflowStore) -> None:
@@ -339,24 +421,26 @@ class StoreContractMixin:
         now = _dt2.now(_UTC)
         await _mk_run(store, "u1")
         await _mk_run(store, "u2")
-        s1 = await store.begin_execution(run_id="u1", node_id="a", node_kind="agent")
+        s1 = await store.begin_execution(run_id="u1", node_id="a", node_kind="agent", epoch=0)
         # claude-shape usage (both cache keys)
         await store.complete_execution(
             "u1", s1, status="ok",
             token_usage={"input_tokens": 100, "output_tokens": 20,
                          "cache_read_input_tokens": 5,
                          "cache_creation_input_tokens": 7},
+            epoch=0,
         )
-        s2 = await store.begin_execution(run_id="u2", node_id="a", node_kind="agent")
+        s2 = await store.begin_execution(run_id="u2", node_id="a", node_kind="agent", epoch=0)
         # openai-shape usage (no cache_creation key)
         await store.complete_execution(
             "u2", s2, status="ok",
             token_usage={"input_tokens": 40, "output_tokens": 10,
                          "cache_read_input_tokens": 0},
+            epoch=0,
         )
         # a usage-less action row must not contribute
-        s3 = await store.begin_execution(run_id="u2", node_id="b", node_kind="action")
-        await store.complete_execution("u2", s3, status="ok", outputs={})
+        s3 = await store.begin_execution(run_id="u2", node_id="b", node_kind="action", epoch=0)
+        await store.complete_execution("u2", s3, status="ok", outputs={}, epoch=0)
 
         summary = await store.usage_summary(
             since=now - _td(hours=1), until=now + _td(hours=1)
@@ -378,3 +462,99 @@ class StoreContractMixin:
             since=now - _td(days=2), until=now - _td(days=1)
         )
         assert empty["totals"]["llm_calls"] == 0 and empty["by_workflow"] == []
+
+    # -----------------------------------------------------------------
+    #  Phase 2.1: owner-epoch fencing
+    # -----------------------------------------------------------------
+
+    async def test_acquire_run_increments_epoch_and_rejects_second_acquirer(
+        self, store: WorkflowStore
+    ) -> None:
+        await _mk_run(store)
+        new_epoch = await store.acquire_run(
+            "r1", expected_epoch=0, allowed_statuses=("running",)
+        )
+        assert new_epoch == 1
+        run = await store.get_run("r1")
+        assert run is not None and run.owner_epoch == 1 and run.status == "running"
+
+        # a second acquirer racing the SAME (now-stale) expected_epoch=0
+        # loses — the CAS matched 0 rows.
+        rejected = await store.acquire_run(
+            "r1", expected_epoch=0, allowed_statuses=("running", "parked")
+        )
+        assert rejected is None
+        # epoch is unchanged by the rejected attempt.
+        run = await store.get_run("r1")
+        assert run is not None and run.owner_epoch == 1
+
+        # acquiring with the CURRENT epoch succeeds and advances again.
+        again = await store.acquire_run(
+            "r1", expected_epoch=1, allowed_statuses=("running", "parked")
+        )
+        assert again == 2
+
+    async def test_acquire_run_rejects_disallowed_status(self, store: WorkflowStore) -> None:
+        await _mk_run(store)
+        await store.set_run_status("r1", "done", epoch=0)
+        rejected = await store.acquire_run(
+            "r1", expected_epoch=0, allowed_statuses=("running", "parked")
+        )
+        assert rejected is None
+
+    async def test_stale_epoch_write_raises_and_changes_nothing(
+        self, store: WorkflowStore
+    ) -> None:
+        await _mk_run(store)
+        s1 = await store.begin_execution(
+            run_id="r1", node_id="a", node_kind="action", epoch=0
+        )
+        # advance the epoch out from under this seq's original epoch.
+        new_epoch = await store.acquire_run(
+            "r1", expected_epoch=0, allowed_statuses=("running",)
+        )
+        assert new_epoch == 1
+
+        with pytest.raises(StaleOwnerError):
+            await store.complete_execution(
+                "r1", s1, status="ok", outputs={"x": 1}, epoch=0
+            )
+        # nothing changed: the row is still `started`.
+        frontier = await store.frontier("r1")
+        assert [e.seq for e in frontier] == [s1]
+
+        with pytest.raises(StaleOwnerError):
+            await store.begin_execution(
+                run_id="r1", node_id="b", node_kind="action", epoch=0
+            )
+        with pytest.raises(StaleOwnerError):
+            await store.update_execution_attempt("r1", s1, 2, epoch=0)
+        with pytest.raises(StaleOwnerError):
+            await store.set_run_status("r1", "done", epoch=0)
+        with pytest.raises(StaleOwnerError):
+            await store.refresh_run_wake("r1", epoch=0)
+        with pytest.raises(StaleOwnerError):
+            await store.journal_begin(
+                run_id="r1", idem_key="k:1", exec_seq=s1, action="a.b", epoch=0
+            )
+        with pytest.raises(StaleOwnerError):
+            await store.journal_complete(
+                run_id="r1", idem_key="k:1", status="done", epoch=0
+            )
+        with pytest.raises(StaleOwnerError):
+            await store.record_edge_fires(
+                "r1", s1, [EdgeFire(edge_index=0, to_node_id="b")], epoch=0
+            )
+        # the CURRENT epoch (1) still works — proving the run itself is
+        # perfectly healthy, only the STALE epoch's writes are rejected.
+        await store.complete_execution(
+            "r1", s1, status="ok", outputs={"x": 1}, epoch=1
+        )
+        row = (await store.channels("r1"))["a"]
+        assert row.status == "ok"
+
+    async def test_stale_epoch_write_on_unknown_run_also_raises(
+        self, store: WorkflowStore
+    ) -> None:
+        with pytest.raises(StaleOwnerError):
+            await store.set_run_status("ghost", "done", epoch=0)

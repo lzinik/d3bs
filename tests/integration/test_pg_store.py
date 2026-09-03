@@ -27,7 +27,7 @@ async def test_seq_monotonic_under_concurrency(pg_store) -> None:  # type: ignor
 
     async def begin(run_id: str) -> int:
         return await pg_store.begin_execution(
-            run_id=run_id, node_id="n", node_kind="action"
+            run_id=run_id, node_id="n", node_kind="action", epoch=0
         )
 
     seqs = await asyncio.gather(*[begin("ra") for _ in range(10)],
@@ -49,11 +49,11 @@ async def test_timestamptz_ordering_in_list_due(pg_store) -> None:  # type: igno
         await _mk_run(pg_store, rid)
         seq = await pg_store.begin_execution(
             run_id=rid, node_id="nap", node_kind="timer",
-            wake_at=now + timedelta(seconds=delta),
+            wake_at=now + timedelta(seconds=delta), epoch=0,
         )
         del seq
-        await pg_store.refresh_run_wake(rid)
-        await pg_store.set_run_status(rid, "parked")
+        await pg_store.refresh_run_wake(rid, epoch=0)
+        await pg_store.set_run_status(rid, "parked", epoch=0)
     due = await pg_store.list_due(now=now)
     assert [r.run_id for r in due] == ["t0", "t1"]  # ascending wake, future excluded
 

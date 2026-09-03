@@ -365,17 +365,28 @@ lexical path. Web mode has no context store (the endpoints answer
 - Serve-mode API scrubbing is pattern-only; per-tenant known-literal
   scrubbing happens where events originate (the worker, which resolves
   the credentials — PR5).
-- The residual double-driver window is now much narrower than it was:
-  a worker stalled longer than lease+grace is reaped and its run
-  reclaimed; on waking it may complete one more node before its next
-  failed heartbeat cancels it. The journal's per-`node_id:seq`
-  idempotency and the global sequence bound the blast radius to one
-  non-idempotent action inside that window; task-per-run sandboxing
-  (docs/sandbox-decision.md) closes it fully. (Phase0-0.3 removed a
-  *separate* window this used to share a name with — a webhook run
-  driven inside the queue claim, re-dispatched as a brand-new run every
-  claim lease period; see "Dispatch" below. What remains is only the
-  ordinary run-lease stall, same as a resumed run's.)
+- The double-driver window is now fenced by owner-epoch, not merely
+  narrowed: a worker stalled longer than lease+grace is reaped and its
+  run reclaimed by another worker's `resume()` (a fresh `acquire_run`
+  CAS, bumping `owner_epoch`); on waking, the stalled worker MAY still
+  complete one more node's WORK before its next failed heartbeat
+  cancels it, but that node's completion WRITE — `complete_execution`,
+  carrying the epoch it originally acquired — is rejected at the store
+  (`StaleOwnerError`) because the epoch has moved on. The stalled
+  worker cancels its remaining tasks and stops without writing anything
+  further; the new owner drives to a terminal status on its own,
+  current epoch. A non-idempotent action can still run twice in the
+  narrow window between the reclaim and the stalled worker's next
+  heartbeat check noticing (the ACTION's side effect already happened
+  before the write was attempted — the fence is on the store write, not
+  on preventing the action from running again at all), same as any
+  non-idempotent action re-run after a crash; task-per-run sandboxing
+  (docs/sandbox-decision.md) closes that fully. See ARCHITECTURE.md §4
+  for the full owner-epoch invariant. (Phase0-0.3 removed a *separate*
+  window this used to share a name with — a webhook run driven inside
+  the queue claim, re-dispatched as a brand-new run every claim lease
+  period; see "Dispatch" below. What remains is only the ordinary
+  run-lease stall, same as a resumed run's.)
 - A queue-event redelivery landing between "run created + leased" and
   "event acked" (a crash inside that narrow window, not a stalled
   drive) can still produce a genuine duplicate run — bounded by the

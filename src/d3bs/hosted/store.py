@@ -21,14 +21,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 import asyncpg
 
+from ..core.workflow.engine import StaleOwnerError
 from ..core.workflow.store_protocol import (
     DEFAULT_TENANT,
     AgentRow,
+    EdgeFire,
     ExecRow,
     ExecStatus,
     JournalRow,
@@ -83,6 +86,7 @@ def _run_from_record(r: asyncpg.Record) -> RunRow:
         updated_at=r["updated_at"],
         tenant_id=r["tenant_id"],
         llm_managed=bool(r["llm_managed"]) if "llm_managed" in r else False,
+        owner_epoch=int(r["owner_epoch"]) if "owner_epoch" in r else 0,
     )
 
 
@@ -239,58 +243,94 @@ class PostgresWorkflowStore:
             )
         return _run_from_record(row) if row else None
 
+    async def acquire_run(
+        self,
+        run_id: str,
+        *,
+        expected_epoch: int,
+        allowed_statuses: Sequence[RunStatus],
+    ) -> int | None:
+        pool = await self._pool()
+        row = await pool.fetchrow(
+            "UPDATE workflow_runs SET owner_epoch = owner_epoch + 1,"
+            " status = 'running', updated_at = $4"
+            " WHERE run_id = $1 AND owner_epoch = $2 AND status = ANY($3::text[])"
+            " RETURNING owner_epoch",
+            run_id,
+            expected_epoch,
+            list(allowed_statuses),
+            _now(),
+        )
+        return int(row["owner_epoch"]) if row is not None else None
+
+    async def _fence(self, pool: asyncpg.Pool, run_id: str, epoch: int) -> None:
+        """After a fenced write's UPDATE/INSERT matched 0 rows: build a
+        decent StaleOwnerError (or note the run plain doesn't exist).
+        Not itself atomic with the failed write — that's fine, it only
+        decides which MESSAGE to raise; the write already changed
+        nothing either way."""
+        current = await pool.fetchval(
+            "SELECT owner_epoch FROM workflow_runs WHERE run_id = $1", run_id
+        )
+        if current is None:
+            raise StaleOwnerError(f"run {run_id!r} does not exist")
+        raise StaleOwnerError(
+            f"run {run_id!r}: stale owner_epoch {epoch} (current {current}) "
+            "— a later acquirer already took over this run"
+        )
+
     async def set_run_status(
-        self, run_id: str, status: RunStatus, *, reason: str | None = None
+        self, run_id: str, status: RunStatus, *, reason: str | None = None, epoch: int
     ) -> None:
         pool = await self._pool()
         # Invariant: wake_at is only meaningful while parked.
-        await pool.execute(
+        tag = await pool.execute(
             "UPDATE workflow_runs SET status = $2, status_reason = $3,"
             " updated_at = $4,"
             " wake_at = CASE WHEN $2 = 'parked' THEN wake_at ELSE NULL END"
-            " WHERE run_id = $1",
+            " WHERE run_id = $1 AND owner_epoch = $5",
             run_id,
             status,
             reason,
             _now(),
+            epoch,
         )
+        if tag.rsplit(" ", 1)[-1] == "0":
+            await self._fence(pool, run_id, epoch)
 
     async def park_run(
-        self, run_id: str, *, wake_at: datetime, reason: str
+        self, run_id: str, *, wake_at: datetime, reason: str, epoch: int
     ) -> None:
         """Park with an explicit wake time (quota-parked runs resume
         when the billing period resets)."""
         pool = await self._pool()
-        await pool.execute(
+        tag = await pool.execute(
             "UPDATE workflow_runs SET status = 'parked', status_reason = $2,"
-            " wake_at = $3, updated_at = $4 WHERE run_id = $1",
+            " wake_at = $3, updated_at = $4 WHERE run_id = $1 AND owner_epoch = $5",
             run_id,
             reason,
             wake_at,
             _now(),
+            epoch,
         )
+        if tag.rsplit(" ", 1)[-1] == "0":
+            await self._fence(pool, run_id, epoch)
 
-    async def set_edge_fires(self, run_id: str, fires: dict[str, int]) -> None:
-        pool = await self._pool()
-        await pool.execute(
-            "UPDATE workflow_runs SET edge_fires_json = $2, updated_at = $3"
-            " WHERE run_id = $1",
-            run_id,
-            json.dumps(fires),
-            _now(),
-        )
-
-    async def refresh_run_wake(self, run_id: str) -> datetime | None:
+    async def refresh_run_wake(self, run_id: str, *, epoch: int) -> datetime | None:
         pool = await self._pool()
         # Single statement: no read-modify-write race across workers.
-        return await pool.fetchval(
+        row = await pool.fetchrow(
             "UPDATE workflow_runs SET updated_at = $2, wake_at = ("
             "  SELECT MIN(wake_at) FROM node_executions"
             "  WHERE run_id = $1 AND status = 'started' AND wake_at IS NOT NULL)"
-            " WHERE run_id = $1 RETURNING wake_at",
+            " WHERE run_id = $1 AND owner_epoch = $3 RETURNING wake_at",
             run_id,
             _now(),
+            epoch,
         )
+        if row is None:
+            await self._fence(pool, run_id, epoch)
+        return row["wake_at"]
 
     async def request_cancel(self, run_id: str, *, reason: str) -> RunStatus | None:
         """See ``WorkflowStore.request_cancel``: sets the flag and, for a
@@ -429,13 +469,18 @@ class PostgresWorkflowStore:
         # asyncpg command tags look like "UPDATE <n>".
         return tag.rsplit(" ", 1)[-1] != "0"
 
-    async def mark_llm_managed(self, run_id: str) -> None:
+    async def mark_llm_managed(self, run_id: str, *, epoch: int) -> None:
         """Flag a run as driven on the platform LLM credential. Set-only
         (never cleared): a run ever billed managed stays flagged."""
         pool = await self._pool()
-        await pool.execute(
-            "UPDATE workflow_runs SET llm_managed = true WHERE run_id = $1", run_id
+        tag = await pool.execute(
+            "UPDATE workflow_runs SET llm_managed = true"
+            " WHERE run_id = $1 AND owner_epoch = $2",
+            run_id,
+            epoch,
         )
+        if tag.rsplit(" ", 1)[-1] == "0":
+            await self._fence(pool, run_id, epoch)
 
     async def run_is_leased(self, run_id: str) -> bool:
         """A live worker holds this run (serve-mode liveness/409 guard)."""
@@ -545,6 +590,7 @@ class PostgresWorkflowStore:
         node_kind: NodeKind,
         attempt: int = 1,
         wake_at: datetime | None = None,
+        epoch: int,
     ) -> int:
         pool = await self._pool()
         seq = await pool.fetchval(
@@ -553,7 +599,7 @@ class PostgresWorkflowStore:
             "  wake_at, started_at)"
             " SELECT $1, nextval('node_exec_seq'), r.tenant_id, $2, $3, $4,"
             "        'started', $5, $6"
-            " FROM workflow_runs r WHERE r.run_id = $1"
+            " FROM workflow_runs r WHERE r.run_id = $1 AND r.owner_epoch = $7"
             " RETURNING seq",
             run_id,
             node_id,
@@ -561,19 +607,28 @@ class PostgresWorkflowStore:
             attempt,
             wake_at,
             _now(),
+            epoch,
         )
         if seq is None:
-            raise RuntimeError(f"begin_execution for unknown run {run_id!r}")
+            await self._fence(pool, run_id, epoch)
         return int(seq)
 
-    async def update_execution_attempt(self, run_id: str, seq: int, attempt: int) -> None:
+    async def update_execution_attempt(
+        self, run_id: str, seq: int, attempt: int, *, epoch: int
+    ) -> None:
         pool = await self._pool()
-        await pool.execute(
-            "UPDATE node_executions SET attempt = $3 WHERE run_id = $1 AND seq = $2",
+        tag = await pool.execute(
+            "UPDATE node_executions ne SET attempt = $3"
+            " FROM workflow_runs r"
+            " WHERE ne.run_id = $1 AND ne.seq = $2"
+            " AND r.run_id = ne.run_id AND r.owner_epoch = $4",
             run_id,
             seq,
             attempt,
+            epoch,
         )
+        if tag.rsplit(" ", 1)[-1] == "0":
+            await self._fence(pool, run_id, epoch)
 
     async def complete_execution(
         self,
@@ -584,15 +639,18 @@ class PostgresWorkflowStore:
         outputs: dict[str, Any] | None = None,
         error: str | None = None,
         token_usage: dict[str, Any] | None = None,
-        edge_fires: dict[str, int] | None = None,
+        fires: Sequence[EdgeFire] | None = None,
+        epoch: int,
     ) -> None:
         pool = await self._pool()
         now = _now()
-        if edge_fires is None:
-            await pool.execute(
-                "UPDATE node_executions SET status = $3, outputs_json = $4,"
+        if not fires:
+            tag = await pool.execute(
+                "UPDATE node_executions ne SET status = $3, outputs_json = $4,"
                 " error = $5, token_usage_json = $6, finished_at = $7, wake_at = NULL"
-                " WHERE run_id = $1 AND seq = $2",
+                " FROM workflow_runs r"
+                " WHERE ne.run_id = $1 AND ne.seq = $2"
+                " AND r.run_id = ne.run_id AND r.owner_epoch = $8",
                 run_id,
                 seq,
                 status,
@@ -600,19 +658,36 @@ class PostgresWorkflowStore:
                 error,
                 json.dumps(token_usage) if token_usage is not None else None,
                 now,
+                epoch,
             )
+            if tag.rsplit(" ", 1)[-1] == "0":
+                await self._fence(pool, run_id, epoch)
             return
-        # M10: one round trip for both the exec row and the run's
-        # edge_fires cycle-cap counter, via a data-modifying CTE, instead
-        # of a second network hop to set_edge_fires.
-        await pool.execute(
-            "WITH exec_upd AS ("
-            " UPDATE node_executions SET status = $3, outputs_json = $4,"
-            " error = $5, token_usage_json = $6, finished_at = $7, wake_at = NULL"
-            " WHERE run_id = $1 AND seq = $2 RETURNING run_id"
+        # 2.2: one round trip for the exec row AND every fired edge's
+        # row, via a data-modifying CTE — "node completed + its fires"
+        # is one durable checkpoint. `chk` re-checks owner_epoch so a
+        # stale write inserts NEITHER the exec-row update NOR any fire
+        # row (both downstream CTEs are gated on it matching).
+        updated = await pool.fetchval(
+            "WITH chk AS ("
+            "  SELECT 1 FROM workflow_runs WHERE run_id = $1 AND owner_epoch = $8"
+            " ),"
+            " exec_upd AS ("
+            "  UPDATE node_executions SET status = $3, outputs_json = $4,"
+            "  error = $5, token_usage_json = $6, finished_at = $7, wake_at = NULL"
+            "  WHERE run_id = $1 AND seq = $2 AND EXISTS (SELECT 1 FROM chk)"
+            "  RETURNING run_id"
+            " ),"
+            " fires_ins AS ("
+            "  INSERT INTO edge_fires"
+            "   (run_id, from_execution_seq, edge_index, to_node_id, fired_at, epoch)"
+            "  SELECT $1, $2, idx, tgt, $7, $8"
+            "  FROM unnest($9::int[], $10::text[]) AS t(idx, tgt)"
+            "  WHERE EXISTS (SELECT 1 FROM exec_upd)"
+            "  ON CONFLICT (run_id, from_execution_seq, edge_index) DO NOTHING"
+            "  RETURNING 1"
             " )"
-            " UPDATE workflow_runs SET edge_fires_json = $8, updated_at = $7"
-            " WHERE run_id = $1",
+            " SELECT COUNT(*) FROM exec_upd",
             run_id,
             seq,
             status,
@@ -620,8 +695,72 @@ class PostgresWorkflowStore:
             error,
             json.dumps(token_usage) if token_usage is not None else None,
             now,
-            json.dumps(edge_fires),
+            epoch,
+            [f.edge_index for f in fires],
+            [f.to_node_id for f in fires],
         )
+        if not updated:
+            await self._fence(pool, run_id, epoch)
+
+    async def edge_fire_counts(self, run_id: str) -> dict[str, int]:
+        pool = await self._pool()
+        rows = await pool.fetch(
+            "SELECT ne.node_id AS from_node, ef.edge_index, ef.to_node_id,"
+            " COUNT(*) AS n"
+            " FROM edge_fires ef JOIN node_executions ne"
+            "   ON ef.run_id = ne.run_id AND ef.from_execution_seq = ne.seq"
+            " WHERE ef.run_id = $1"
+            " GROUP BY ne.node_id, ef.edge_index, ef.to_node_id",
+            run_id,
+        )
+        return {
+            f"{r['from_node']}->{r['to_node_id']}[{r['edge_index']}]": int(r["n"])
+            for r in rows
+        }
+
+    async def fired_edge_indices(self, run_id: str, seq: int) -> set[int]:
+        pool = await self._pool()
+        rows = await pool.fetch(
+            "SELECT edge_index FROM edge_fires"
+            " WHERE run_id = $1 AND from_execution_seq = $2",
+            run_id,
+            seq,
+        )
+        return {int(r["edge_index"]) for r in rows}
+
+    async def record_edge_fires(
+        self, run_id: str, from_execution_seq: int, fires: Sequence[EdgeFire], *, epoch: int
+    ) -> None:
+        if not fires:
+            return
+        pool = await self._pool()
+        now = _now()
+        # `RETURNING 1` (not used) intentionally omitted: ON CONFLICT DO
+        # NOTHING means 0 rows inserted is ALSO the ordinary "replay
+        # re-derived an already-recorded fire" case, not itself proof of
+        # staleness — the epoch is checked separately below instead of
+        # inferred from the insert's row count.
+        await pool.execute(
+            "WITH chk AS ("
+            "  SELECT 1 FROM workflow_runs WHERE run_id = $1 AND owner_epoch = $3"
+            " )"
+            " INSERT INTO edge_fires"
+            "  (run_id, from_execution_seq, edge_index, to_node_id, fired_at, epoch)"
+            " SELECT $1, $2, idx, tgt, $4, $3"
+            " FROM unnest($5::int[], $6::text[]) AS t(idx, tgt), chk"
+            " ON CONFLICT (run_id, from_execution_seq, edge_index) DO NOTHING",
+            run_id,
+            from_execution_seq,
+            epoch,
+            now,
+            [f.edge_index for f in fires],
+            [f.to_node_id for f in fires],
+        )
+        current = await pool.fetchval(
+            "SELECT owner_epoch FROM workflow_runs WHERE run_id = $1", run_id
+        )
+        if current is None or int(current) != epoch:
+            await self._fence(pool, run_id, epoch)
 
     async def list_executions(
         self, run_id: str, *, limit: int | None = None
@@ -677,14 +816,17 @@ class PostgresWorkflowStore:
     # -- action journal ------------------------------------------------
 
     async def journal_begin(
-        self, *, run_id: str, idem_key: str, exec_seq: int, action: str
+        self, *, run_id: str, idem_key: str, exec_seq: int, action: str, epoch: int
     ) -> None:
         pool = await self._pool()
-        await pool.execute(
-            "INSERT INTO action_journal"
+        tag = await pool.execute(
+            "WITH chk AS ("
+            "  SELECT 1 FROM workflow_runs WHERE run_id = $1 AND owner_epoch = $6"
+            " )"
+            " INSERT INTO action_journal"
             " (run_id, idem_key, exec_seq, action, status, result_json, created_at,"
             "  finished_at)"
-            " VALUES ($1, $2, $3, $4, 'pending', NULL, $5, NULL)"
+            " SELECT $1, $2, $3, $4, 'pending', NULL, $5, NULL FROM chk"
             " ON CONFLICT (run_id, idem_key) DO UPDATE SET"
             "  exec_seq = excluded.exec_seq, action = excluded.action,"
             "  status = 'pending', result_json = NULL,"
@@ -694,7 +836,10 @@ class PostgresWorkflowStore:
             exec_seq,
             action,
             _now(),
+            epoch,
         )
+        if tag.rsplit(" ", 1)[-1] == "0":
+            await self._fence(pool, run_id, epoch)
 
     async def journal_complete(
         self,
@@ -703,17 +848,23 @@ class PostgresWorkflowStore:
         idem_key: str,
         status: Literal["done", "failed"],
         result: dict[str, Any] | None = None,
+        epoch: int,
     ) -> None:
         pool = await self._pool()
-        await pool.execute(
-            "UPDATE action_journal SET status = $3, result_json = $4, finished_at = $5"
-            " WHERE run_id = $1 AND idem_key = $2",
+        tag = await pool.execute(
+            "UPDATE action_journal aj SET status = $3, result_json = $4, finished_at = $5"
+            " FROM workflow_runs r"
+            " WHERE aj.run_id = $1 AND aj.idem_key = $2"
+            " AND r.run_id = aj.run_id AND r.owner_epoch = $6",
             run_id,
             idem_key,
             status,
             json.dumps(result) if result is not None else None,
             _now(),
+            epoch,
         )
+        if tag.rsplit(" ", 1)[-1] == "0":
+            await self._fence(pool, run_id, epoch)
 
     async def journal_get(self, run_id: str, idem_key: str) -> JournalRow | None:
         pool = await self._pool()

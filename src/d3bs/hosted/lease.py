@@ -20,12 +20,21 @@ whose ``finally`` still runs ``release_run`` and clears the lease.
 ``updated_at`` (present since schema v1) stands in for "how long has
 this been sitting orphaned" since there is no lease timestamp to check.
 
-Residual double-driver window (documented in docs/hosted.md): a worker
-stalled longer than lease+grace can be reaped and its run reclaimed;
-when it wakes it may complete one more node before its next failed
-heartbeat cancels it. The journal's per-``node_id:seq`` idempotency and
-the global sequence bound the blast radius to a non-idempotent action
-inside that window.
+Double-driver window (Phase 2.1, documented in docs/hosted.md): a
+worker stalled longer than lease+grace can be reaped and its run
+reclaimed; when it wakes it may still complete one more node's WORK
+before its next failed heartbeat cancels it, but that node's
+completion WRITE is fenced by owner_epoch (``core.workflow.
+store_protocol`` / ``engine.StaleOwnerError``) — the reclaiming
+worker's ``resume()`` bumped the epoch, so the stalled worker's write
+carries a now-stale value and is rejected, not silently accepted. Only
+the ACTION's side effect (not the store write) can still happen twice
+in that narrow window, same as any non-idempotent action re-run after
+a crash — the journal's per-``node_id:seq`` idempotency and the global
+sequence bound that blast radius; task-per-run sandboxing closes it
+fully. ``heartbeat`` additionally carries each run's acquired epoch
+(see its own docstring) so a reaped worker's heartbeat cannot itself
+resurrect a lease a new owner already holds.
 """
 
 from __future__ import annotations
@@ -88,20 +97,38 @@ async def heartbeat(
     pool: asyncpg.Pool,
     *,
     owner: str,
-    run_ids: list[str],
+    runs: dict[str, int],
     lease: timedelta = DEFAULT_LEASE,
 ) -> set[str]:
     """Renew leases this owner still holds; the caller must cancel any
-    run whose id is missing from the returned set (ownership lost)."""
-    if not run_ids:
+    run whose id is missing from the returned set (ownership lost).
+
+    ``runs`` maps run_id -> the ``owner_epoch`` this worker's engine
+    acquired when it started driving that run (Phase 2.1). A renewal
+    only matches a row that STILL has that exact epoch — if some later
+    ``acquire_run`` has since bumped it (this run was reaped and
+    reclaimed by another worker while this one was merely slow, not
+    dead), the row is silently excluded from the returned set exactly
+    like an ownership loss, so a reaped worker's heartbeat can never
+    resurrect a lease a new owner already holds. The old owner's OWN
+    writes are separately fenced at the store regardless (every
+    run-keyed write carries its epoch) — this is defense in depth, not
+    the only thing preventing a stale write.
+    """
+    if not runs:
         return set()
+    run_ids = list(runs.keys())
+    epochs = [runs[rid] for rid in run_ids]
     rows = await pool.fetch(
-        "UPDATE workflow_runs SET lease_expires_at = now() + $3::interval, updated_at = now()"
-        " WHERE owner_id = $1 AND run_id = ANY($2::text[])"
-        " RETURNING run_id",
+        "UPDATE workflow_runs r"
+        " SET lease_expires_at = now() + $2::interval, updated_at = now()"
+        " FROM (SELECT unnest($3::text[]) AS run_id, unnest($4::bigint[]) AS epoch) AS h"
+        " WHERE r.run_id = h.run_id AND r.owner_id = $1 AND r.owner_epoch = h.epoch"
+        " RETURNING r.run_id",
         owner,
-        run_ids,
         lease,
+        run_ids,
+        epochs,
     )
     return {r["run_id"] for r in rows}
 

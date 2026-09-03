@@ -16,11 +16,14 @@ async def _seed(store, tenant: str, run_id: str, tokens: int) -> None:  # type: 
     await scoped.create_run(
         run_id=run_id, workflow_name="wf", doc_json="{}", trigger={}
     )
-    seq = await scoped.begin_execution(run_id=run_id, node_id="a", node_kind="agent")
+    seq = await scoped.begin_execution(
+        run_id=run_id, node_id="a", node_kind="agent", epoch=0
+    )
     await scoped.complete_execution(
         run_id, seq, status="ok",
         token_usage={"input_tokens": tokens, "output_tokens": tokens // 2,
                      "cache_read_input_tokens": 0},
+        epoch=0,
     )
 
 
@@ -31,7 +34,7 @@ async def test_tenant_scoping_and_managed_split(pg_store) -> None:  # type: igno
     await _seed(pg_store, "acme", "a1", 100)
     await _seed(pg_store, "acme", "a2", 60)
     await _seed(pg_store, "globex", "g1", 999)
-    await pg_store.mark_llm_managed("a2")
+    await pg_store.mark_llm_managed("a2", epoch=0)
 
     window = {"since": datetime.now(UTC) - timedelta(hours=1),
               "until": datetime.now(UTC) + timedelta(hours=1)}

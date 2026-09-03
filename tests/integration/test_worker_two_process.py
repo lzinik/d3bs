@@ -281,6 +281,92 @@ async def test_reap_and_recover(env_stack: dict[str, Any], pg_store) -> None:  #
     assert row is not None and row["status"] == "done" and row["owner_id"] is None
 
 
+async def test_stalled_driver_writes_rejected_after_reclaim_pg(pg_store) -> None:  # type: ignore[no-untyped-def]
+    """Phase 2.1, hosted: a worker that keeps driving after its lease is
+    reaped must have every later write rejected while the new owner
+    completes the run — proving the epoch-fencing CTEs in
+    ``hosted/store.py`` against a REAL Postgres, not just SQLite's
+    simpler check-then-write path (see the equivalent SQLite test,
+    ``test_second_acquirer_fences_the_first_which_stops_cleanly`` in
+    ``tests/unit/test_workflow_engine.py``, for the in-process version
+    of this same scenario).
+
+    Two ``WorkflowEngine`` instances share one ``PostgresWorkflowStore``
+    directly (bypassing `d3bs worker`/subprocess orchestration — a real
+    SIGKILL, as in ``test_park_kill_handoff`` above, gives a stalled
+    worker no CHANCE to attempt a stale write; this forces that chance
+    deterministically instead of leaving it to real scheduling luck).
+    """
+    from d3bs.core.workflow.actions import ActionRegistry
+    from d3bs.core.workflow.engine import StaleOwnerError, WorkflowEngine, start_run
+    from d3bs.core.workflow.schema import load_workflow_doc
+
+    pool = await pg_store._pool()
+    await create_tenant(pool, "acme-fence")
+    scoped = pg_store.scoped("acme-fence")
+
+    registry = ActionRegistry()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    calls = 0
+
+    async def slow(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await gate.wait()  # the FIRST (engine1) invocation hangs here
+            return {}
+        return {}  # the SECOND (engine2's resume) invocation completes at once
+
+    registry.register("slow", slow, idempotent=True)
+    doc = load_workflow_doc(
+        {
+            "workflow": "fenced-pg",
+            "nodes": [{"id": "a", "type": "action", "action": "slow"}],
+            "edges": [{"from": "a", "to": "done"}],
+            "limits": {"max_node_executions": 10, "max_duration": "1h", "max_llm_calls": 0},
+        }
+    )
+
+    def _mk_engine() -> WorkflowEngine:
+        return WorkflowEngine(
+            store=scoped,
+            registry=registry,
+            stage_runner=None,  # type: ignore[arg-type]
+            agent_resolver=lambda n, p: None,
+            sandbox_factory=lambda: None,  # type: ignore[arg-type, return-value]
+        )
+
+    engine1 = _mk_engine()
+    engine2 = _mk_engine()
+    run_id = await start_run(scoped, doc, {})
+    drive1 = asyncio.create_task(engine1.execute(run_id))
+    await asyncio.wait_for(started.wait(), timeout=10)
+
+    # engine2 acquires (owner_epoch 1 -> 2) and re-drives node "a" —
+    # its journal is `pending` and `slow` is registered idempotent, so
+    # resume() safely re-executes it (the SECOND `slow` invocation,
+    # which returns immediately) under engine2's OWN _RunState, fires
+    # a->done, and finalizes.
+    handle2 = await engine2.resume(run_id)
+    assert handle2.status == "done"
+
+    # Now release engine1's stuck task. Its completion write carries
+    # epoch=1 (what IT acquired), but the row's current epoch is 2 —
+    # the Postgres data-modifying CTE in complete_execution must reject
+    # it: StaleOwnerError, not a silent second `done` write.
+    gate.set()
+    with pytest.raises(StaleOwnerError):
+        await drive1
+
+    run = await scoped.get_run(run_id)
+    assert run is not None and run.status == "done"  # written exactly once
+    rows = await scoped.list_executions(run_id)
+    assert [r.node_id for r in rows] == ["a"]  # same seq reused, not duplicated
+    assert rows[0].status == "ok"
+
+
 async def test_two_workers_share_the_load(env_stack: dict[str, Any], pg_store) -> None:  # type: ignore[no-untyped-def]
     pool = env_stack["pool"]
     await _store_workflow(pg_store, WF_FAST, "fasty")
