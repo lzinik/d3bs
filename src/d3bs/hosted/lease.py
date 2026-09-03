@@ -56,23 +56,53 @@ class ClaimedRun:
 
 
 #: The claim predicate's cap check (below) and `count_tenant_cap_deferrals`
-#: share this fragment: a tenant's currently-'running' row count against
-#: its own `max_concurrent_runs` (NULL falls back to the process-wide
-#: default, passed in as a param — see `core.config.
-#: resolve_tenant_max_concurrent_runs`). Deliberately a plain correlated
-#: subquery, not a JOIN + GROUP BY: `due`'s candidate set is normally
-#: tiny (parked-and-due rows), and `FOR UPDATE SKIP LOCKED` only needs
-#: to lock the rows actually selected after this filter — race-tolerant
-#: by design (plan §5/§3.10: "a small overshoot under contention is
-#: acceptable"), not a hard guarantee under concurrent claimers.
-_TENANT_AT_CAP_SQL = """
-    (SELECT COUNT(*) FROM workflow_runs x
-     WHERE x.tenant_id = r.tenant_id AND x.status = 'running')
-    >= COALESCE(
-        (SELECT t.max_concurrent_runs FROM tenants t WHERE t.tenant_id = r.tenant_id),
-        $__DEFAULT_CAP__
-    )
+#: share this fragment: each tenant's currently-'running' row count,
+#: computed ONCE per call (not per candidate row — see the perf note
+#: below), left-joined against `due`'s/the count query's candidates and
+#: compared to that tenant's own `max_concurrent_runs` (NULL falls back
+#: to the process-wide default, passed in as a param — see
+#: `core.config.resolve_tenant_max_concurrent_runs`).
+#:
+#: Perf note: the first version of this cap check (d3bs #74) wrote the
+#: comparison as a correlated subquery directly in `due`'s WHERE clause
+#: — `(SELECT COUNT(*) FROM workflow_runs x WHERE x.tenant_id =
+#: r.tenant_id AND x.status = 'running') >= ...`. PostgreSQL has no way
+#: to hoist a correlated subquery out of a WHERE clause, so the planner
+#: evaluated it once per row matching `status = 'parked'`, BEFORE the
+#: query's own `ORDER BY ... LIMIT` — `EXPLAIN ANALYZE` against a
+#: 500-row/20-tenant scratch DB showed 262 loops of the subquery
+#: (~3400 buffer hits) versus ~150 for the uncapped query: 4.04ms avg
+#: claim latency versus 0.53ms uncapped, an 8x regression that scales
+#: with a tenant's own row count and was implicated in a coverage-
+#: instrumented CI leg's `test_two_workers_both_participate` timing out
+#: (see migration `_0006_claim_cap_index`'s docstring for the full
+#: story and the follow-up index). This CTE instead aggregates every
+#: tenant's running count exactly ONCE per call (a single `GROUP BY
+#: tenant_id` scan), then `due`/the count query do one cheap hash/left
+#: join against it — independent of how many parked-and-due rows
+#: exist; re-measured at ~0.5ms avg, on par with the uncapped query.
+#: Race-tolerance is unchanged either way: `FOR UPDATE OF r SKIP
+#: LOCKED` still only locks the rows `due` actually selects, so a
+#: small overshoot under concurrent claimers is still possible and
+#: still accepted (plan §5/§3.10) — this rewrite is purely a
+#: performance fix, not a semantics change.
+_RUNNING_COUNTS_CTE = """
+running_counts AS (
+    SELECT tenant_id, COUNT(*) AS n FROM workflow_runs WHERE status = 'running'
+    GROUP BY tenant_id
+)
 """
+
+#: `due`'s/the count query's shared join + cap-comparison fragment.
+#: `{op}` is `<` (claim: NOT at cap) or `>=` (deferral count: AT cap).
+_CAP_JOIN_SQL = """
+    LEFT JOIN running_counts rc ON rc.tenant_id = r.tenant_id
+    LEFT JOIN tenants t ON t.tenant_id = r.tenant_id
+"""
+
+
+def _cap_condition(op: str, param: str) -> str:
+    return f"COALESCE(rc.n, 0) {op} COALESCE(t.max_concurrent_runs, {param})"
 
 
 async def claim_due_runs(
@@ -88,24 +118,26 @@ async def claim_due_runs(
     Skips a tenant already at (or over) its concurrency cap (plan §5,
     §3 item 10) — those rows stay `parked` and claimable, just not
     claimed THIS tick; they are picked up as soon as one of the
-    tenant's other runs finishes. See `_TENANT_AT_CAP_SQL` for the
-    race-tolerance note.
+    tenant's other runs finishes. See `_RUNNING_COUNTS_CTE` for the
+    perf/race-tolerance notes.
     """
-    cap_filter = _TENANT_AT_CAP_SQL.replace("$__DEFAULT_CAP__", "$4")
     rows = await pool.fetch(
         f"""
-        WITH due AS (
-            SELECT r.run_id, r.resume_force FROM workflow_runs r
+        WITH {_RUNNING_COUNTS_CTE},
+        due AS (
+            SELECT r.run_id, r.resume_force
+            FROM workflow_runs r
+            {_CAP_JOIN_SQL}
             WHERE r.status = 'parked'
               AND (
                 (r.wake_at IS NOT NULL AND r.wake_at <= now())
                 OR r.resume_requested_at IS NOT NULL
               )
               AND (r.lease_expires_at IS NULL OR r.lease_expires_at < now())
-              AND NOT ({cap_filter})
+              AND {_cap_condition("<", "$4")}
             ORDER BY r.wake_at ASC NULLS FIRST
             LIMIT $1
-            FOR UPDATE SKIP LOCKED
+            FOR UPDATE OF r SKIP LOCKED
         )
         UPDATE workflow_runs r
         SET owner_id = $2, lease_expires_at = now() + $3::interval, claimed_at = now(),
@@ -137,17 +169,18 @@ async def count_tenant_cap_deferrals(
     taken a moment apart from the claim itself, not a consistent
     snapshot of it.
     """
-    cap_filter = _TENANT_AT_CAP_SQL.replace("$__DEFAULT_CAP__", "$1")
     row = await pool.fetchrow(
         f"""
+        WITH {_RUNNING_COUNTS_CTE}
         SELECT COUNT(*) AS n FROM workflow_runs r
+        {_CAP_JOIN_SQL}
         WHERE r.status = 'parked'
           AND (
             (r.wake_at IS NOT NULL AND r.wake_at <= now())
             OR r.resume_requested_at IS NOT NULL
           )
           AND (r.lease_expires_at IS NULL OR r.lease_expires_at < now())
-          AND ({cap_filter})
+          AND {_cap_condition(">=", "$1")}
         """,
         default_max_concurrent_runs,
     )
