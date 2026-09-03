@@ -39,6 +39,13 @@ dev = [
     # refs/conditions/trigger_map/schema plus the RuleBasedStateMachine
     # store-contract test.
     "hypothesis>=6.100",
+    # mypy stub package for pyyaml (CI's typecheck job; was a bare `pip
+    # install types-pyyaml` alongside mypy, Phase 4.1 folds it into the
+    # extra so `uv sync --frozen --extra dev` is the only install line).
+    "types-pyyaml>=6.0",
+    # Coverage (ci.yml's postgres leg, nightly.yml's coverage job) — was a
+    # bare `pip install coverage[toml]`, folded in for the same reason.
+    "coverage[toml]>=7.6",
 ]
 
 [project.scripts]
@@ -48,6 +55,23 @@ d3bs-runtime = "d3bs.runtime:main"
 [build-system]
 requires = ["hatchling", "hatch-vcs"]
 build-backend = "hatchling.build"
+
+# ---------------------------------------------------------------------------
+#  uv (Phase 4.1 / H13, M20 decision #18): uv.lock is the supply-chain
+#  anchor for the Python closure. `required-version` keeps CI and local
+#  installs on a uv release that understands this lockfile's schema
+#  revision (bumping uv is fine; a major jump that changes lock semantics
+#  should be a deliberate re-lock, not a silent CI drift). `environments`
+#  scopes resolution to the two Python versions the test matrix actually
+#  runs (ci.yml `test`/`test-postgres`/`test-no-sdk`) instead of
+#  universally resolving for every CPython uv knows about.
+# ---------------------------------------------------------------------------
+[tool.uv]
+required-version = ">=0.11.23,<0.12"
+environments = [
+    "python_version == '3.12'",
+    "python_version == '3.13'",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/d3bs"]

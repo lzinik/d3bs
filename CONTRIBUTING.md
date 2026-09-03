@@ -5,13 +5,22 @@ below applies to anyone with repo access.
 
 ## Dev environment
 
+`uv.lock` is the supply-chain anchor (Phase 4.1 / H13, M20): install with
+[uv](https://docs.astral.sh/uv/), not bare `pip install -e`, so you get the
+exact locked, hash-verified dependency closure CI runs against.
+
 ```bash
 git clone git@github.com:lzinik/d3bs.git
 cd d3bs
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
+uv sync --extra dev             # creates .venv, installs the dev extra
+source .venv/bin/activate       # optional — `uv run <cmd>` works without it
 ```
+
+Need the `claude` and/or `postgres` extras too (SDK driver work, hosted/
+Postgres backend work)? `uv sync --extra dev --extra claude --extra postgres`.
+CI installs with `--frozen` (refuses to touch `uv.lock`); drop `--frozen`
+locally when you're deliberately bumping a dependency floor in
+`pyproject.toml`, then commit the resulting `uv.lock` diff alongside it.
 
 Verify the install:
 
@@ -36,7 +45,7 @@ pytest tests/unit -q
 D3BS_TEST_POSTGRES_DSN=postgresql://localhost:5432/postgres pytest tests/integration -q
 
 # No-SDK leg — same unit suite, but installed WITHOUT the `claude` extra
-# (`pip install -e ".[dev]"` only): the vendor-neutrality gate.
+# (`uv sync --frozen --extra dev` only): the vendor-neutrality gate.
 pytest tests/unit -q
 
 # CLI smoke — `d3bs --help` and friends still wire up (see ci.yml's
@@ -63,8 +72,8 @@ the `@pytest.mark.asyncio` decorator.
 
 The hosted (multi-tenant Postgres) stack pulls in `asyncpg`/
 `cryptography` — dependencies the `dev` extra alone doesn't install.
-CI's `test`/`test-no-sdk` legs install `pip install -e ".[dev,claude]"` /
-`".[dev]"` (no `postgres` extra) and run `tests/unit/`; a module-level
+CI's `test`/`test-no-sdk` legs install `uv sync --frozen --extra dev --extra claude` /
+`uv sync --frozen --extra dev` (no `postgres` extra) and run `tests/unit/`; a module-level
 `import d3bs.hosted` anywhere under `tests/unit/` would fail those legs
 at COLLECTION time with an `ImportError`, before a single test runs. A
 test that genuinely needs `d3bs.hosted` — even a DB-free one, faking its
