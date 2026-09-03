@@ -100,5 +100,5 @@ CI (lint + unit tests + security scan) must pass before merge.
 
 - Bug reports / feature requests: GitHub Issues.
 - Open-ended design discussion: GitHub Discussions.
-- Security: please email the maintainer privately, do not open a
-  public issue.
+- Security: see [`SECURITY.md`](SECURITY.md) — do not open a public
+  issue.

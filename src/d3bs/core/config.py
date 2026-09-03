@@ -231,8 +231,9 @@ class SandboxConfig(BaseModel):
 
     The sandbox is the security boundary: LLM-generated code edits, shell
     commands and test runs happen inside it, never on the host directly.
-    See :mod:`d3bs.core.sandbox.docker` for the implementation and
-    :doc:`/ARCHITECTURE.md` §4 for the full threat model.
+    See :mod:`d3bs.core.sandbox.docker` for the implementation,
+    ``docs/threat-model.md`` for the full threat model, and
+    :doc:`/ARCHITECTURE.md` §7 for the security invariants.
 
     All fields have sensible defaults for a developer workstation. The
     ones most commonly overridden in production are ``image``,

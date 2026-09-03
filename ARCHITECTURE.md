@@ -425,20 +425,48 @@ product; d3bs's own engine is one of several places it can run.
 
 ## 12. Vendor-neutrality invariants
 
-CI-enforced, not aspirational:
+CI-enforced, not aspirational — every claim below names the test that
+proves it, in `tests/unit/test_workflow_import_clean.py`:
 
-- `tests/unit/test_workflow_import_clean.py` — an AST scan proving no
-  `api/` module imports `d3bs.hosted` at module level (hosted objects are
-  lifespan-injected via `app.state`), and engine-core modules import no
-  vendor AI SDK.
-- A **no-SDK subprocess leg** runs the platform test suite in an
-  environment without `claude_agent_sdk` installed.
-- The Claude SDK is imported in exactly one module (`core/drivers/_sdk.py`),
-  lazily.
+- **Engine core imports no vendor AI SDK, at any nesting.**
+  `test_ast_no_forbidden_imports_in_workflow_core` AST-walks
+  `core/workflow/`, `runtime/`, `api/`, and `export/` for
+  `claude_agent_sdk`/`core.stage_runner`/`core.tool_server` imports
+  anywhere in the file (not just module level) — a lazy, function-local
+  import would still fail this one, because the engine core must never
+  depend on the SDK even conditionally.
+- **`api/` imports nothing from `d3bs.hosted` at module level** (hosted
+  objects are lifespan-injected via `app.state` in `api/app.py`'s
+  `_serve_lifespan`, and resolved lazily inside route handlers that need
+  them — e.g. `api/auth.py:_verify_serve_token`, `api/workflows.py:trigger_workflow`).
+  `test_api_no_module_level_hosted_import` scans only top-level
+  (`tree.body`) import statements in every `api/*.py` file — a
+  function-local or `TYPE_CHECKING`-guarded `d3bs.hosted` import is
+  fine (that's the established pattern for reaching hosted objects
+  without breaking the no-postgres unit leg at collection time); a
+  module-level one is not.
+- **A no-SDK subprocess leg** (`test_subprocess_import_leaves_sdk_out_of_sys_modules`)
+  runs a fresh subprocess that imports the workflow core, the API, the
+  CLI, and the legacy entry points, and asserts `claude_agent_sdk` never
+  lands in `sys.modules` — proving the whole import chain works without
+  the `claude` extra installed, not just that no *module-level* import
+  exists.
+- **The Claude SDK is imported at runtime in exactly one module:**
+  `core/drivers/_sdk.py`, lazily, inside `require_claude_sdk()`.
+  `test_claude_agent_sdk_imported_at_runtime_in_exactly_one_module`
+  AST-scans every file under `src/d3bs` for an actual (non-`TYPE_CHECKING`)
+  `import claude_agent_sdk` statement at any nesting and asserts the
+  file set is exactly `{core/drivers/_sdk.py}`. Two other modules
+  reference SDK *types* for annotations only, under `TYPE_CHECKING`
+  (`core/stage_runner.py`, `core/handler_registry.py`) — those never
+  execute and don't count; at runtime both call
+  `core.drivers._sdk.require_claude_sdk()` instead of importing the SDK
+  themselves.
 
 Practical rule: new `api/` code gets hosted objects from `app.state`
-(typed `Any`), new engine-core code takes drivers as injected callables,
-and anything vendor-specific lives behind `core/drivers/`.
+(typed `Any`) or a lazy in-function import, new engine-core code takes
+drivers as injected callables, and anything vendor-specific lives behind
+`core/drivers/`.
 
 ---
 
