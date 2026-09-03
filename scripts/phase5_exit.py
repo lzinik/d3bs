@@ -401,7 +401,21 @@ async def main() -> int:
             print("== C4: per-tenant idempotency + locks ==")
             rows = await pool.fetch(
                 "SELECT tenant_id, event_id, attempts, status FROM queue_events")
-            shared_rows = [r for r in rows if r["event_id"].startswith("dl-shared")]
+            # M6: the idempotency key is sha256(raw_body):{workflow}, not
+            # the (unsigned) delivery-id header the "dl-shared" literal
+            # used to end up in verbatim. The "same delivery id, two
+            # tenants" send above posted BYTE-IDENTICAL `shared_body` to
+            # both acme and globex, against the same-named "pr_triage"
+            # workflow each registered in C1 — so both rows now share the
+            # exact same event_id; tenant_id (the other half of the
+            # queue's real (tenant_id, event_id) uniqueness) is what
+            # still tells them apart. Compute the expected id the same
+            # way the route does, from the exact bytes `sign()` produced.
+            shared_event_id = (
+                hashlib.sha256(json.dumps(shared_body).encode()).hexdigest()
+                + ":pr_triage"
+            )
+            shared_rows = [r for r in rows if r["event_id"] == shared_event_id]
             check("cross-tenant duplicate ran once EACH",
                   len(shared_rows) == 2
                   and {r["tenant_id"] for r in shared_rows} == {"acme", "globex"})
