@@ -106,6 +106,24 @@ async def heartbeat(
     return {r["run_id"] for r in rows}
 
 
+async def poll_cancel_requested(pool: asyncpg.Pool, run_ids: list[str]) -> set[str]:
+    """PR 2.3: one batch query per heartbeat tick for every run this
+    worker currently drives — the run ids whose ``cancel_requested``
+    flag is set. The caller cancels each local drive task the same way
+    an ordinary lease loss does (``HostedWorker._cancel_active``); the
+    engine's own ``CancelledError`` handler tells a genuine cancel
+    request apart from an unrelated cancellation by re-reading the same
+    flag and writes the terminal ``cancelled`` status itself."""
+    if not run_ids:
+        return set()
+    rows = await pool.fetch(
+        "SELECT run_id FROM workflow_runs"
+        " WHERE run_id = ANY($1::text[]) AND cancel_requested",
+        run_ids,
+    )
+    return {r["run_id"] for r in rows}
+
+
 async def release_run(pool: asyncpg.Pool, run_id: str, *, owner: str) -> None:
     """Drop the lease after the engine returned (terminal or re-parked)."""
     await pool.execute(

@@ -48,6 +48,7 @@ class _Backing:
     agents: dict[tuple[str, str], AgentRow] = field(default_factory=dict)
     leased: set[str] = field(default_factory=set)
     resume_requests: dict[str, bool] = field(default_factory=dict)
+    cancel_requested: set[str] = field(default_factory=set)
     #: webhook_token -> TenantRecord, for webhooks_tenant.py's tenant lookup.
     tenants_by_webhook_token: dict[str, TenantRecord] = field(default_factory=dict)
     #: (tenant_id, provider) -> [(workflow_name, events)]
@@ -168,6 +169,21 @@ class FakeStore:
         row.wake_at = now()
         self._b.resume_requests[run_id] = force
         return True
+
+    # -- PR 2.3: run cancel/stop ----------------------------------------
+    async def request_cancel(self, run_id: str, *, reason: str) -> str | None:
+        row = self._b.runs.get(run_id)
+        if row is None or not self._mine(row.tenant_id) or row.status not in ("running", "parked"):
+            return None
+        self._b.cancel_requested.add(run_id)
+        if row.status == "parked":
+            row.status = "cancelled"
+            row.status_reason = reason
+            row.wake_at = None
+        return row.status
+
+    async def cancel_requested(self, run_id: str) -> bool:
+        return run_id in self._b.cancel_requested
 
     # -- workflow documents -----------------------------------------
     async def put_workflow(

@@ -179,6 +179,86 @@ async def test_resume_parked_run_via_api(tmp_path: Path) -> None:
             ).status_code == 404
 
 
+async def test_cancel_parked_run_immediately_via_api(tmp_path: Path) -> None:
+    """PR 2.3: a parked run has no driver to notice a cancel request —
+    the API performs the terminal transition itself, in the same call
+    (200), rather than leaving the flag for nobody to poll."""
+    app = create_app(
+        runtime_builder=make_runtime_builder(tmp_path, registry=_registry()), token=TOKEN
+    )
+    async with app.router.lifespan_context(app):
+        engine = app.state.runtime.engine
+        run_id = await engine.start_run(load_workflow_doc(TIMER_DOC), {})
+        handle = await engine.execute(run_id)
+        assert handle.status == "parked"
+
+        async with make_client(app) as client:
+            resp = await client.post(f"/api/runs/{run_id}/cancel", headers=AUTH)
+            assert resp.status_code == 200, resp.text
+            assert resp.json() == {"run_id": run_id, "status": "cancelled"}
+
+            detail = (await client.get(f"/api/runs/{run_id}", headers=AUTH)).json()
+            assert detail["status"] == "cancelled"
+
+            # terminal now: a second cancel 409s, same as resume already does.
+            assert (
+                await client.post(f"/api/runs/{run_id}/cancel", headers=AUTH)
+            ).status_code == 409
+            assert (
+                await client.post(f"/api/runs/{run_id}/resume", headers=AUTH)
+            ).status_code == 409
+
+            assert (
+                await client.post("/api/runs/ghost/cancel", headers=AUTH)
+            ).status_code == 404
+
+
+async def test_cancel_running_run_via_api_stops_the_drive(tmp_path: Path) -> None:
+    """A live (web-mode `run_tasks`-driven) run's cancel request
+    cancels its task, which the engine notices and finalizes as
+    'cancelled' — unlike an UNREQUESTED external cancellation (see
+    test_workflow_engine.py's H7 test), which leaves the row
+    'running' so it stays resumable elsewhere."""
+    from d3bs.api.events import spawn_run_task
+
+    registry = ActionRegistry()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def hold(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+        started.set()
+        await gate.wait()
+        return {}
+
+    registry.register("hold", hold, idempotent=True)
+    doc = {
+        "workflow": "wf_cancel_live",
+        "nodes": [{"id": "a", "type": "action", "action": "hold"}],
+        "edges": [{"from": "a", "to": "done"}],
+        "limits": _limits(),
+    }
+    app = create_app(
+        runtime_builder=make_runtime_builder(tmp_path, registry=registry), token=TOKEN
+    )
+    async with app.router.lifespan_context(app):
+        engine = app.state.runtime.engine
+        run_id = await engine.start_run(load_workflow_doc(doc), {})
+        spawn_run_task(app, run_id, engine.execute(run_id))
+        await asyncio.wait_for(started.wait(), timeout=5)
+
+        async with make_client(app) as client:
+            resp = await client.get(f"/api/runs/{run_id}", headers=AUTH)
+            assert resp.json()["live"] is True
+
+            resp = await client.post(f"/api/runs/{run_id}/cancel", headers=AUTH)
+            assert resp.status_code == 202
+            assert resp.json() == {"run_id": run_id, "status": "cancel_requested"}
+
+            gate.set()  # release the (now-cancelled) hung action; harmless
+            data = await _poll_status(client, run_id, "cancelled")
+            assert data["live"] is False
+
+
 async def test_scheduler_resume_visible_as_live_and_blocks_concurrent_ui_resume(
     tmp_path: Path,
 ) -> None:

@@ -2035,6 +2035,70 @@ def _acquire_web_lock_or_exit(*, holder: str):
     return lock_file
 
 
+def _web_lock_is_held() -> bool:
+    """Non-blocking, non-destructive probe of the SAME flock `d3bs web`
+    holds (H10/Decision 22): open a fresh fd on the lock path and try
+    to take it — success (then immediately release) means nobody else
+    holds it; ``OSError`` means `d3bs web` (or another lock holder) is
+    live. Mirrors `_acquire_web_lock_or_exit`'s own open-and-lock
+    pattern but never keeps the lock or exits — callers branch on the
+    result instead."""
+    import fcntl
+
+    from .core.workflow.store import default_db_path
+
+    lock_path = default_db_path().parent / "web.lock"
+    if not lock_path.exists():
+        return False
+    with lock_path.open("w") as lock_file:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
+    return False
+
+
+async def _cancel_via_api(run_id: str) -> int:
+    """`d3bs web` holds the SQLite file — go through its API instead of
+    racing it as a second writer (H10/Decision 22), the same way the
+    UI's cancel button will. Reads the bearer token the same way `web()`
+    writes it (`api.auth.token_path`); never creates one (that is
+    `d3bs web`'s job on its own first start)."""
+    import httpx
+
+    from .api.auth import token_path
+
+    token_file = token_path()
+    if not token_file.is_file():
+        typer.secho(
+            f"no API token found at {token_file} (is `d3bs web` running?)",
+            fg=typer.colors.RED, err=True,
+        )
+        return 2
+    token = token_file.read_text().strip()
+    port = int(os.environ.get("D3BS_WEB_PORT", "8787"))
+    url = f"http://127.0.0.1:{port}/api/runs/{run_id}/cancel"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(url, headers={"Authorization": f"Bearer {token}"})
+    except httpx.HTTPError as e:
+        typer.secho(f"could not reach `d3bs web` at {url}: {e}", fg=typer.colors.RED, err=True)
+        return 2
+    if resp.status_code == 404:
+        typer.secho(f"unknown run {run_id}", fg=typer.colors.RED, err=True)
+        return 1
+    if resp.status_code == 409:
+        detail = resp.json().get("detail", "run is terminal; cannot cancel")
+        typer.secho(str(detail), fg=typer.colors.RED, err=True)
+        return 1
+    if resp.status_code not in (200, 202):
+        typer.secho(f"cancel failed: {resp.status_code} {resp.text}", fg=typer.colors.RED, err=True)
+        return 1
+    typer.echo(f"status: {resp.json().get('status')}")
+    return 0
+
+
 @workflow_app.command("list")
 def workflow_list() -> None:
     """List built-in workflow documents."""
@@ -2138,6 +2202,45 @@ def workflow_resume(
             return _workflow_exit_code(handle.status)
         finally:
             await runtime.aclose()
+
+    sys.exit(asyncio.run(run()))
+
+
+@workflow_app.command("cancel")
+def workflow_cancel(
+    run_id: str = typer.Argument(...),
+    db: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Request cancellation of a running or parked run (review §3 item
+    1). If `d3bs web` holds `web.lock`, this goes through its API
+    instead of touching the SQLite file directly — the API is the
+    single writer while it is up."""
+
+    async def run() -> int:
+        if _web_lock_is_held():
+            return await _cancel_via_api(run_id)
+        from .core.workflow.store import WorkflowStore, default_db_path
+
+        store = WorkflowStore(db if db is not None else default_db_path())
+        try:
+            row = await store.get_run(run_id)
+            if row is None:
+                typer.secho(f"unknown run {run_id}", fg=typer.colors.RED, err=True)
+                return 1
+            if row.status in ("done", "failed", "escalated", "cancelled"):
+                typer.secho(
+                    f"run is terminal ({row.status}); cannot cancel",
+                    fg=typer.colors.RED, err=True,
+                )
+                return 1
+            new_status = await store.request_cancel(run_id, reason="cancelled:cli")
+            if new_status is None:
+                typer.secho("run is terminal; cannot cancel", fg=typer.colors.RED, err=True)
+                return 1
+            typer.echo(f"status: {new_status}")
+            return 0
+        finally:
+            await store.close()
 
     sys.exit(asyncio.run(run()))
 

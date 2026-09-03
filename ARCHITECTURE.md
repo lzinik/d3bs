@@ -229,6 +229,11 @@ checkpoints:
   handle exists only in run-local memory; the engine's `finally` destroys
   any live workspace at park or terminal. `needs_workspace` nodes escalate
   if the workspace was lost across a restart.
+- **Cancel is cooperative, at scheduling points, and durable** — a
+  `cancel_requested` store flag (`POST /api/runs/{id}/cancel`, `d3bs
+  workflow cancel`) checked at every scheduling decision; a parked run
+  is cancelled immediately, a running run's own driver finalizes it at
+  its next checkpoint (terminal status `cancelled`).
 
 The run row snapshots the full document (`doc_json`) — resume never
 re-reads doc files, so an edited workflow never changes a run mid-flight.

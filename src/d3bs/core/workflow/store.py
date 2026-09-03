@@ -65,7 +65,7 @@ __all__ = [
     "default_db_path",
 ]
 
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS workflow_runs (
@@ -78,7 +78,8 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     edge_fires_json TEXT NOT NULL DEFAULT '{}',
     wake_at         TEXT,
     created_at      TEXT NOT NULL,
-    updated_at      TEXT NOT NULL
+    updated_at      TEXT NOT NULL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_wf_runs_status ON workflow_runs (status);
 CREATE INDEX IF NOT EXISTS idx_wf_runs_wake
@@ -167,6 +168,18 @@ CREATE TABLE IF NOT EXISTS agents (
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
+"""
+
+_MIGRATION_V4 = """
+-- v4: run cancel/stop (PR 2.3). Durable flag checked cooperatively by
+-- the engine (top of `_schedule`, after each node completion, resume
+-- start) and, in hosted mode, by the worker's heartbeat loop.
+-- SQLite's ALTER TABLE has no ADD COLUMN IF NOT EXISTS (unlike
+-- Postgres) — applied conditionally in `init()`'s `_do()` instead, via
+-- a `PRAGMA table_info` check, so a `workflow_runs` created fresh (via
+-- the CURRENT `_SCHEMA`, which already declares this column) but whose
+-- `user_version` was left/forced below 4 does not fail this step.
+ALTER TABLE workflow_runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0;
 """
 
 
@@ -358,6 +371,20 @@ class SqliteWorkflowStore:
                         conn.executescript(_MIGRATION_V2)
                     if version < 3:
                         conn.executescript(_MIGRATION_V3)
+                    if version < 4:
+                        # SQLite has no ADD COLUMN IF NOT EXISTS: guard
+                        # explicitly — a workflow_runs table created
+                        # fresh via the CURRENT _SCHEMA (which already
+                        # declares cancel_requested) already has it even
+                        # though user_version was left/forced below 4.
+                        cols = {
+                            row["name"]
+                            for row in conn.execute(
+                                "PRAGMA table_info(workflow_runs)"
+                            ).fetchall()
+                        }
+                        if "cancel_requested" not in cols:
+                            conn.executescript(_MIGRATION_V4)
                     conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
                 elif version > _SCHEMA_VERSION:
                     raise RuntimeError(
@@ -483,6 +510,49 @@ class SqliteWorkflowStore:
                 (wake, _now(), run_id),
             )
             return _dt(wake)
+
+        return await self._run_locked(_do)
+
+    async def request_cancel(self, run_id: str, *, reason: str) -> RunStatus | None:
+        """See ``WorkflowStore.request_cancel``: sets the flag and, for a
+        currently-parked run, performs the immediate cancelled
+        transition in the SAME statement — the CASE arms all read the
+        row's status as it stood before this UPDATE, so a run that was
+        'running' the instant this runs only gets the flag."""
+
+        def _do() -> RunStatus | None:
+            conn = self._ensure_conn()
+            now = _now()
+            cur = conn.execute(
+                "UPDATE workflow_runs SET"
+                " cancel_requested = 1,"
+                " status = CASE WHEN status = 'parked' THEN 'cancelled' ELSE status END,"
+                " status_reason = CASE WHEN status = 'parked' THEN ? ELSE status_reason END,"
+                " wake_at = CASE WHEN status = 'parked' THEN NULL ELSE wake_at END,"
+                " updated_at = ?"
+                " WHERE run_id = ? AND status IN ('running', 'parked')",
+                (reason, now, run_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT status FROM workflow_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return row["status"] if row is not None else None
+
+        return await self._run_locked(_do)
+
+    async def cancel_requested(self, run_id: str) -> bool:
+        def _do() -> bool:
+            row = (
+                self._ensure_conn()
+                .execute(
+                    "SELECT cancel_requested FROM workflow_runs WHERE run_id = ?",
+                    (run_id,),
+                )
+                .fetchone()
+            )
+            return bool(row["cancel_requested"]) if row is not None else False
 
         return await self._run_locked(_do)
 

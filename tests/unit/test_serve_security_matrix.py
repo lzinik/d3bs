@@ -532,6 +532,7 @@ CROSS_TENANT_CASES: list[CrossTenantCase] = [
     CrossTenantCase("run executions", "GET", "/api/runs/{id}/executions", _seed_run),
     CrossTenantCase("run channels", "GET", "/api/runs/{id}/channels", _seed_run),
     CrossTenantCase("run resume", "POST", "/api/runs/{id}/resume", _seed_run, {}),
+    CrossTenantCase("run cancel", "POST", "/api/runs/{id}/cancel", _seed_run),
     CrossTenantCase("run events", "GET", "/api/runs/{id}/events", _seed_run),
     CrossTenantCase("workflow detail", "GET", "/api/workflows/{id}", _seed_workflow),
     CrossTenantCase(

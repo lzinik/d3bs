@@ -139,6 +139,48 @@ class StoreContractMixin:
         parked = await store.list_parked()
         assert {r.run_id for r in parked} == {"due", "future"}
 
+    async def test_request_cancel_idempotent_and_terminal_noop(
+        self, store: WorkflowStore
+    ) -> None:
+        """PR 2.3: a running run only gets the flag (idempotent — calling
+        twice is a no-op beyond re-setting it); a parked run is
+        cancelled immediately, in the same statement; a terminal run
+        (including an already-cancelled one) refuses with `None`."""
+        await _mk_run(store, "r1")
+        assert await store.cancel_requested("r1") is False
+
+        first = await store.request_cancel("r1", reason="cancelled:test")
+        assert first == "running"
+        assert await store.cancel_requested("r1") is True
+        run = await store.get_run("r1")
+        assert run is not None and run.status == "running"  # flag only; no driver here
+
+        second = await store.request_cancel("r1", reason="cancelled:again")
+        assert second == "running"  # idempotent
+
+        # a parked run (no driver) is cancelled immediately.
+        await _mk_run(store, "r2")
+        await store.set_run_status("r2", "parked")
+        third = await store.request_cancel("r2", reason="cancelled:immediate")
+        assert third == "cancelled"
+        run2 = await store.get_run("r2")
+        assert run2 is not None
+        assert run2.status == "cancelled"
+        assert run2.status_reason == "cancelled:immediate"
+        assert run2.wake_at is None
+        assert await store.cancel_requested("r2") is True
+
+        # terminal: no-op.
+        fourth = await store.request_cancel("r2", reason="cancelled:noop")
+        assert fourth is None
+        for terminal in ("done", "failed", "escalated"):
+            await _mk_run(store, f"r-{terminal}")
+            await store.set_run_status(f"r-{terminal}", terminal)  # type: ignore[arg-type]
+            assert await store.request_cancel(f"r-{terminal}", reason="x") is None
+
+        assert await store.request_cancel("ghost", reason="x") is None
+        assert await store.cancel_requested("ghost") is False
+
     async def test_journal_pending_done_round_trip(self, store: WorkflowStore) -> None:
         await _mk_run(store)
         await store.journal_begin(run_id="r1", idem_key="open_mr:3", exec_seq=3, action="gitlab.create_mr")

@@ -118,6 +118,22 @@ export packs.
   secret values never travel back over HTTP. Writes go to the OS
   keyring and answer `restart_required: true`: provider clients are
   built once per process.
+- **Cancelling a run.** `POST /api/runs/{id}/cancel` (or `d3bs workflow
+  cancel <run_id>`) — 409 for a run already terminal, 200
+  `{status: "cancelled"}` for a parked run (cancelled immediately, no
+  driver needed), 202 `{status: "cancel_requested"}` for a running one.
+  A running run's own driving task (`app.state.run_tasks`) is cancelled
+  right away so the engine notices without waiting on a poll; the
+  engine's `CancelledError` handler re-reads the durable flag to tell
+  this apart from an unrelated cancellation (process shutdown) and
+  writes terminal status `cancelled` instead of leaving the row
+  `running`. In-flight node tasks are stopped, any action journal row
+  left `pending` is marked `failed` (reason `cancelled`), and the
+  workspace is torn down, same as any other terminal transition. A
+  cancelled run can never be resumed (`request_resume` 409s on it, same
+  as `done`/`failed`/`escalated`). The CLI detects `web.lock` and talks
+  to the API instead of touching the SQLite file as a second writer.
+  The console's own **Cancel** button is a follow-up (not in this PR).
 
 ## Exit criterion, as verified (2026-08-25)
 

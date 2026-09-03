@@ -9,6 +9,7 @@ resolves), and the engine drives the stored workflow to terminal.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -650,3 +651,101 @@ async def test_bind_time_secret_resolution_audits_with_the_run_id(
         r["accessor"] == f"run:{run_id}" and r["found"] and r["run_id"] == run_id
         for r in audit
     )
+
+
+async def test_heartbeat_cancels_an_active_drive(
+    stack: dict[str, Any], pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR 2.3, hosted mode: a real ``HostedWorker`` claims and drives a
+    webhook run whose node sleeps well past one heartbeat interval; a
+    cancel request lands on the row (durably, via `request_cancel`)
+    while it is in flight. The heartbeat loop's batch poll of
+    `cancel_requested` for every run this worker still holds after
+    renewing leases finds it and cancels the local drive task — same
+    mechanism as an ordinary lease loss (`_cancel_active`) — and the
+    engine's own `CancelledError` handler re-reads the flag to tell the
+    two apart, writing terminal status `cancelled` (reason
+    `cancelled:driver`) instead of leaving the row `running`."""
+
+    async def _slow_fetch_mr_state(
+        self: RecordingProviderClient, repo: Any, *, mr_id: str
+    ) -> dict[str, Any]:
+        await asyncio.sleep(5)
+        return {"state": "merged", "has_conflicts": False, "approved": True,
+                "behind_count": 0}
+
+    monkeypatch.setattr(
+        RecordingProviderClient, "fetch_mr_state", _slow_fetch_mr_state
+    )
+
+    app = stack["app"]
+    pool = stack["pool"]
+    auth = {"Authorization": f"Bearer {stack['token']}"}
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://t"
+    ) as client:
+        resp = await client.put(
+            "/api/workflows/pr_triage", headers=auth, json={"yaml": WF_YAML}
+        )
+        assert resp.status_code == 200
+        body = {"action": "opened", "pull_request": {"number": 77},
+                "repository": {"full_name": "acme/web"}}
+        raw, headers = _signed(body, "delivery-cancel")
+        resp = await client.post(
+            f"/webhooks/github/{stack['webhook_token']}", content=raw, headers=headers
+        )
+        assert resp.status_code == 200
+
+    from d3bs.hosted.store import PostgresWorkflowStore
+    from d3bs.hosted.worker import HostedWorker
+
+    worker = HostedWorker(
+        pg_dsn, concurrency=2, tick_seconds=0.2,
+        heartbeat_seconds=0.3, lease=timedelta(seconds=30),
+    )
+    worker_task = asyncio.create_task(worker.run_forever())
+    try:
+        async def _wait_leased() -> str:
+            while True:
+                row = await pool.fetchrow(
+                    "SELECT run_id FROM workflow_runs"
+                    " WHERE trigger_json::jsonb->>'mr_id' = '77'"
+                    " AND owner_id IS NOT NULL"
+                )
+                if row is not None:
+                    return str(row["run_id"])
+                await asyncio.sleep(0.1)
+
+        run_id = await asyncio.wait_for(_wait_leased(), timeout=15)
+
+        cancel_store = PostgresWorkflowStore(pg_dsn)
+        await cancel_store.init()
+        new_status = await cancel_store.request_cancel(run_id, reason="cancelled:test")
+        assert new_status == "running"  # a worker is driving it; flag only
+
+        async def _wait_cancelled() -> str | None:
+            while True:
+                row = await pool.fetchrow(
+                    "SELECT status, status_reason FROM workflow_runs WHERE run_id = $1",
+                    run_id,
+                )
+                assert row is not None
+                if row["status"] == "cancelled":
+                    return row["status_reason"]
+                await asyncio.sleep(0.2)
+
+        reason = await asyncio.wait_for(_wait_cancelled(), timeout=20)
+        assert reason == "cancelled:driver"
+
+        row = await pool.fetchrow(
+            "SELECT owner_id, lease_expires_at FROM workflow_runs WHERE run_id = $1",
+            run_id,
+        )
+        assert row is not None
+        assert row["owner_id"] is None  # release_run ran on the way out
+        assert row["lease_expires_at"] is None
+    finally:
+        worker.stop()
+        worker_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(worker_task, timeout=10)

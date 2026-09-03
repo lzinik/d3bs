@@ -172,6 +172,93 @@ def test_resume_unknown_run_exits_1(tmp_path: Path, fake_runtime: ActionRegistry
     assert "unknown run" in result.output
 
 
+def test_cancel_parked_run_immediately(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    doc = _write_doc(tmp_path, timer=True)
+    db = tmp_path / "wf.db"
+    runner.invoke(app, ["workflow", "run", str(doc), "--input", "value=1", "--db", str(db)])
+    status = runner.invoke(app, ["workflow", "status", "--db", str(db)])
+    run_id = status.output.split()[0]
+
+    result = runner.invoke(app, ["workflow", "cancel", run_id, "--db", str(db)])
+    assert result.exit_code == 0, result.output
+    assert "status: cancelled" in result.output
+
+    detail = runner.invoke(app, ["workflow", "status", run_id, "--db", str(db)])
+    assert "cancelled" in detail.output
+
+
+def test_cancel_running_run_sets_flag_only(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    """No driver is around to notice a bare CLI process's cancel request
+    for a row genuinely 'running' — the store call still succeeds and
+    reports 'running' (flag set, not yet finalized)."""
+    import asyncio as _asyncio
+
+    from d3bs.core.workflow.store import WorkflowStore
+
+    db = tmp_path / "wf.db"
+
+    async def seed() -> None:
+        store = WorkflowStore(db)
+        await store.create_run(run_id="r1", workflow_name="wf", doc_json="{}", trigger={})
+        await store.close()
+
+    _asyncio.run(seed())
+    result = runner.invoke(app, ["workflow", "cancel", "r1", "--db", str(db)])
+    assert result.exit_code == 0, result.output
+    assert "status: running" in result.output
+
+
+def test_cancel_unknown_run_exits_1(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    result = runner.invoke(app, ["workflow", "cancel", "nope", "--db", str(tmp_path / "wf.db")])
+    assert result.exit_code == 1
+    assert "unknown run" in result.output
+
+
+def test_cancel_terminal_run_exits_1(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    doc = _write_doc(tmp_path)
+    db = tmp_path / "wf.db"
+    runner.invoke(app, ["workflow", "run", str(doc), "--input", "value=1", "--db", str(db)])
+    status = runner.invoke(app, ["workflow", "status", "--db", str(db)])
+    run_id = status.output.split()[0]
+
+    result = runner.invoke(app, ["workflow", "cancel", run_id, "--db", str(db)])
+    assert result.exit_code == 1
+    assert "terminal" in result.output
+
+
+def test_cancel_routes_through_api_when_web_lock_held(
+    tmp_path: Path, fake_runtime: ActionRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H10/Decision 22: with `d3bs web` up, `workflow cancel` must not
+    touch the SQLite file as a second writer — it goes through the API
+    instead (mocked here; the real HTTP round trip is exercised by the
+    API-level tests in test_api_runs.py)."""
+    import fcntl
+
+    from d3bs.core.workflow.store import default_db_path
+
+    lock_path = default_db_path().parent / "web.lock"
+    held = lock_path.open("w")
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    called: list[str] = []
+
+    async def fake_cancel_via_api(run_id: str) -> int:
+        called.append(run_id)
+        typer.echo("status: cancel_requested")
+        return 0
+
+    monkeypatch.setattr(cli_mod, "_cancel_via_api", fake_cancel_via_api)
+    try:
+        result = runner.invoke(
+            app, ["workflow", "cancel", "some-run", "--db", str(tmp_path / "wf.db")]
+        )
+        assert result.exit_code == 0, result.output
+        assert called == ["some-run"]
+        assert "status: cancel_requested" in result.output
+    finally:
+        held.close()
+
+
 def test_watch_bad_interval_exits_2(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
     result = runner.invoke(app, ["workflow", "watch", "--interval", "soon", "--db", str(tmp_path / "wf.db")])
     assert result.exit_code == 2

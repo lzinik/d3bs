@@ -1186,6 +1186,125 @@ async def test_cancel_drive_stops_the_graph_not_just_the_driver() -> None:
 
 
 # ---------------------------------------------------------------------------
+#  PR 2.3: run cancel/stop
+# ---------------------------------------------------------------------------
+
+
+class _FakeSandbox:
+    def __init__(self) -> None:
+        self.destroyed = False
+
+    async def destroy(self) -> None:
+        self.destroyed = True
+
+
+async def test_cancel_requested_stops_graph_and_writes_terminal_cancelled() -> None:
+    """Unlike the H7 test just above (an external cancellation with NO
+    cancel request on file, which leaves the row 'running' so it stays
+    resumable elsewhere), a driver whose outer task is cancelled AFTER a
+    cancel request was durably recorded must: stop the in-flight node,
+    never schedule its successor, fail the journal row the cancelled
+    action left `pending` (reason `cancelled`), destroy the live
+    workspace, and write terminal status `cancelled` — and the outer
+    `execute()` coroutine returns that RunHandle normally rather than
+    propagating the cancellation (it was requested, not accidental)."""
+    engine, store, registry, _, _ = _engine()
+    sandbox = _FakeSandbox()
+
+    async def ws_setup(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        ctx.state["workspace_handle"] = sandbox
+        return {}
+
+    registry.register("ws.setup", ws_setup, idempotent=True)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        started.set()
+        await gate.wait()
+        return {}
+
+    registry.register("slow", slow, idempotent=True)
+    next_calls = _register_recorder(registry, "next.act")
+    doc = load_workflow_doc(
+        {
+            "workflow": "cancel-request",
+            "nodes": [
+                {"id": "setup", "type": "action", "action": "ws.setup"},
+                {"id": "slow", "type": "action", "action": "slow"},
+                {"id": "next", "type": "action", "action": "next.act"},
+            ],
+            "edges": [
+                {"from": "setup", "to": "slow"},
+                {"from": "slow", "to": "next"},
+                {"from": "next", "to": "done"},
+            ],
+            "limits": _limits(),
+        }
+    )
+    run_id = await engine.start_run(doc, {})
+    drive_task = asyncio.create_task(engine.execute(run_id))
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    new_status = await store.request_cancel(run_id, reason="cancelled:test")
+    assert new_status == "running"  # a driver is holding it; flag only
+
+    drive_task.cancel()
+    # The engine sees the flag and swallows its own cancellation —
+    # execute() returns a RunHandle normally instead of raising.
+    handle = await asyncio.wait_for(drive_task, timeout=5)
+    assert handle.status == "cancelled"
+    assert handle.reason == "cancelled:driver"
+
+    gate.set()  # release the (now-cancelled) hung action's closure; harmless
+    await asyncio.sleep(0.05)
+    assert next_calls == []  # no successor ever ran
+
+    run = await store.get_run(run_id)
+    assert run is not None
+    assert run.status == "cancelled"
+    assert run.status_reason == "cancelled:driver"
+
+    # 'setup' ran seq 1, 'slow' seq 2 — its journal row was left
+    # `pending` by the cancellation and must now read `failed`.
+    journal = await store.journal_get(run_id, "slow:2")
+    assert journal is not None
+    assert journal.status == "failed"
+    assert journal.result == {"error": "cancelled"}
+
+    assert sandbox.destroyed is True
+
+
+async def test_resume_refuses_when_cancel_already_requested() -> None:
+    """A cancel request can land on a 'running' row with no driver
+    around to notice at the time (crash, or a driver that never reaches
+    a checkpoint before exiting some other way). `resume()` must check
+    the flag BEFORE doing any replay/scheduling work — a parked-then-
+    cancelled run must not resume."""
+    engine, store, registry, _, _ = _engine()
+    d_calls = _register_recorder(registry, "act.d")
+    doc = load_workflow_doc(
+        {
+            "workflow": "cancel-resume",
+            "nodes": [{"id": "d", "type": "action", "action": "act.d"}],
+            "edges": [{"from": "d", "to": "done"}],
+            "limits": _limits(),
+        }
+    )
+    run_id = await engine.start_run(doc, {})
+    new_status = await store.request_cancel(run_id, reason="cancelled:test")
+    assert new_status == "running"
+
+    handle = await engine.resume(run_id)
+    assert handle.status == "cancelled"
+    assert handle.reason == "cancelled:driver"
+    assert d_calls == []  # never scheduled
+
+    run = await store.get_run(run_id)
+    assert run is not None and run.status == "cancelled"
+
+
+# ---------------------------------------------------------------------------
 #  H8: crash-resume must always replay unfired edges
 # ---------------------------------------------------------------------------
 
