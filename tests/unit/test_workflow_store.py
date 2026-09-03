@@ -33,7 +33,7 @@ async def test_init_idempotent_and_user_version(tmp_path: Path) -> None:
     await store.init()
     await store.close()
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
     conn.close()
     # reopen: version already set, no error
     store2 = WorkflowStore(db)
@@ -242,7 +242,7 @@ async def test_v1_db_migrates_to_current(tmp_path: Path) -> None:
     assert acquired == 1
     await store2.close()
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
     conn.close()
 
 
@@ -344,7 +344,7 @@ async def test_v1_ddl_db_migrates_forward(tmp_path: Path) -> None:
     await store.close()
 
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
     # v4 migration (PR 2.3 run cancel + Phase 2.1/2.2 owner-epoch
     # fencing/fires-as-rows) actually ran too — none of these existed
     # in the v1 DDL above, so this proves _MIGRATION_V4 applied rather
@@ -357,6 +357,192 @@ async def test_v1_ddl_db_migrates_forward(tmp_path: Path) -> None:
         for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     }
     assert "edge_fires" in tables
+    # v5 (no-op), v6 (no-op), and v7 (edge_fires_json drop) migrations
+    # ran too: the v1 DDL never had `edge_fires_json` (it postdates this
+    # snapshot), so there is nothing to assert dropped here specifically
+    # — see `test_v4_db_with_edge_fires_json_migrates_to_v7` below for
+    # the DROP COLUMN path itself.
+    conn.close()
+
+
+#: A snapshot of `_SCHEMA` as it stood at v4 (PR 2.3 + Phase 2.1/2.2,
+#: before this PR's v7) — `edge_fires_json` still present alongside the
+#: `edge_fires` table, exactly the shape every real pre-this-PR SQLite
+#: store is in. Used by `test_v4_db_with_edge_fires_json_migrates_to_v7`
+#: below to exercise v7's actual DROP COLUMN path (unlike
+#: `test_v1_db_migrates_to_current` above, which builds its "old"
+#: database FROM the current store — already missing the column — so it
+#: cannot exercise a real drop).
+_V4_DDL = """
+CREATE TABLE workflow_runs (
+    run_id          TEXT PRIMARY KEY,
+    workflow_name   TEXT NOT NULL,
+    doc_json        TEXT NOT NULL,
+    trigger_json    TEXT NOT NULL DEFAULT '{}',
+    status          TEXT NOT NULL DEFAULT 'running',
+    status_reason   TEXT,
+    edge_fires_json TEXT NOT NULL DEFAULT '{}',
+    wake_at         TEXT,
+    owner_epoch     INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_wf_runs_status ON workflow_runs (status);
+CREATE INDEX idx_wf_runs_wake
+    ON workflow_runs (wake_at) WHERE wake_at IS NOT NULL;
+
+CREATE TABLE node_executions (
+    run_id          TEXT NOT NULL,
+    seq             INTEGER NOT NULL,
+    node_id         TEXT NOT NULL,
+    node_kind       TEXT NOT NULL,
+    attempt         INTEGER NOT NULL DEFAULT 1,
+    status          TEXT NOT NULL,
+    wake_at         TEXT,
+    started_at      TEXT NOT NULL,
+    finished_at     TEXT,
+    outputs_json    TEXT,
+    error           TEXT,
+    token_usage_json TEXT,
+    PRIMARY KEY (run_id, seq)
+);
+CREATE INDEX idx_wf_exec_run_node ON node_executions (run_id, node_id);
+
+CREATE TABLE action_journal (
+    run_id      TEXT NOT NULL,
+    idem_key    TEXT NOT NULL,
+    exec_seq    INTEGER NOT NULL,
+    action      TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    result_json TEXT,
+    created_at  TEXT NOT NULL,
+    finished_at TEXT,
+    PRIMARY KEY (run_id, idem_key)
+);
+
+CREATE TABLE workflows (
+    name        TEXT PRIMARY KEY,
+    yaml        TEXT NOT NULL,
+    layout_json TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE agents (
+    name            TEXT PRIMARY KEY,
+    description     TEXT NOT NULL DEFAULT '',
+    prompt_template TEXT NOT NULL,
+    model           TEXT,
+    tools_json      TEXT NOT NULL DEFAULT '[]',
+    max_iterations  INTEGER,
+    timeout_seconds REAL,
+    hooks_json      TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE edge_fires (
+    run_id             TEXT NOT NULL,
+    from_execution_seq INTEGER NOT NULL,
+    edge_index         INTEGER NOT NULL,
+    to_node_id         TEXT NOT NULL,
+    fired_at           TEXT NOT NULL,
+    epoch              INTEGER NOT NULL,
+    PRIMARY KEY (run_id, from_execution_seq, edge_index)
+);
+"""
+
+
+async def test_v4_db_with_edge_fires_json_migrates_to_v7(tmp_path: Path) -> None:
+    """The Phase 2 follow-up (`edge_fires_json` drop): a database shaped
+    EXACTLY like v4 — the real shape of every pre-this-PR SQLite store,
+    `edge_fires_json` still present — migrates through v5 and v6 (both
+    no-ops — see their docstrings) to v7 cleanly, with pre-existing data
+    intact. On this machine's `sqlite3` (>= 3.35, the common case for
+    any current Python) the column is actually dropped; see
+    `_apply_migration_v7`'s docstring for the pre-3.35 leave-in-place
+    fallback, which this test also documents but cannot exercise
+    without an old sqlite3 build."""
+    db = tmp_path / "v4.db"
+    now = datetime.now(UTC).isoformat()
+    conn = sqlite3.connect(db)
+    conn.executescript(_V4_DDL)
+    conn.execute(
+        "INSERT INTO workflow_runs"
+        " (run_id, workflow_name, doc_json, edge_fires_json, created_at, updated_at)"
+        " VALUES ('r1', 'wf', '{}', '{\"a->b[0]\": 1}', ?, ?)",
+        (now, now),
+    )
+    conn.execute("PRAGMA user_version = 4")
+    conn.commit()
+    conn.close()
+
+    store = WorkflowStore(db)
+    await store.init()
+    run = await store.get_run("r1")
+    assert run is not None and run.workflow_name == "wf"  # pre-existing data survived
+    await store.close()
+
+    conn = sqlite3.connect(db)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(workflow_runs)").fetchall()}
+    if sqlite3.sqlite_version_info >= (3, 35):
+        assert "edge_fires_json" not in cols
+    else:
+        # documented fallback: left in place, harmless (see
+        # _apply_migration_v7's docstring) — nothing reads or writes it.
+        assert "edge_fires_json" in cols
+    conn.close()
+
+
+async def test_migration_v7_is_idempotent_when_rerun(tmp_path: Path) -> None:
+    """`_apply_migration_v7` is safe to invoke again against a database
+    that already dropped the column (the `_migrate` loop never actually
+    does this — `PRAGMA user_version` only advances once — but the
+    function's own guard is what makes it correct if it ever did, the
+    same idempotence contract every other _apply_migration_vN in this
+    module upholds)."""
+    from d3bs.core.workflow.store import _apply_migration_v7
+
+    db = tmp_path / "v7.db"
+    store = WorkflowStore(db)
+    await store.init()  # fresh DB: current _SCHEMA, no edge_fires_json at all
+    await store.close()
+
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    _apply_migration_v7(conn)  # must not raise even though there's nothing to drop
+    conn.close()
+
+
+async def test_migrations_v5_v6_noop_advance_version_without_changing_schema(
+    tmp_path: Path,
+) -> None:
+    """v5 and v6 exist purely to keep this store's version numbers
+    aligned with the hosted Postgres migration numbers (see their
+    docstrings) — a v4 database migrated to exactly v6 (not all the way
+    to current) must land with an unchanged schema, `edge_fires_json`
+    included, proving neither step truly did anything on its own."""
+    db = tmp_path / "v4-to-v6.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(_V4_DDL)
+    conn.execute("PRAGMA user_version = 4")
+    conn.commit()
+    conn.close()
+
+    from d3bs.core.workflow.store import _MIGRATIONS
+
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    _MIGRATIONS[5](conn)  # v5 only — must not touch edge_fires_json
+    _MIGRATIONS[6](conn)  # v6 only — must not touch edge_fires_json either
+    conn.execute("PRAGMA user_version = 6")
+    conn.commit()
+
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(workflow_runs)").fetchall()}
+    assert "edge_fires_json" in cols
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     conn.close()
 
 

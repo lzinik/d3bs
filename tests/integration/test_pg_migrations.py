@@ -246,6 +246,13 @@ async def test_fresh_db_gets_baseline_and_latest_version(pg_dsn: str) -> None:
         )
         assert col == "owner_epoch"
         assert await pool.fetchval("SELECT to_regclass('public.edge_fires')") == "edge_fires"
+        # 0005's DROP COLUMN actually ran — a fresh DB never even has
+        # the legacy edge_fires_json column to begin with.
+        col = await pool.fetchval(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_name = 'workflow_runs' AND column_name = 'edge_fires_json'"
+        )
+        assert col is None
     finally:
         await pool.close()
 
@@ -416,7 +423,13 @@ async def test_pre_framework_db_with_all_additive_columns_bootstraps_cleanly(
     those merging and this migrations framework replacing them) must
     ALSO bootstrap cleanly — migrations 0002 (key_version), 0003
     (cancel_requested — already present) and 0004 (owner_epoch,
-    edge_fires — already present) must all be safe no-ops."""
+    edge_fires — already present) must all be safe no-ops. This
+    fixture's `workflow_runs` still carries `edge_fires_json` (the
+    shape every real v4 database is in), so this is also the "a
+    v4-shaped DB migrates cleanly" case for 0005's DROP COLUMN — the
+    other half of that migration's own coverage (see
+    `test_fresh_db_gets_baseline_and_latest_version` above for "a fresh
+    DB never has the column to begin with")."""
     conn = await asyncpg.connect(pg_dsn)
     try:
         await conn.execute(_PRE_FRAMEWORK_DDL_FULLY_CURRENT)
@@ -430,6 +443,12 @@ async def test_pre_framework_db_with_all_additive_columns_bootstraps_cleanly(
         assert [(r["version"], r["name"]) for r in rows] == [
             (m.version, m.name) for m in MIGRATIONS
         ]
+        # 0005 actually dropped the column this fixture started with.
+        col = await pool.fetchval(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_name = 'workflow_runs' AND column_name = 'edge_fires_json'"
+        )
+        assert col is None
         col = await pool.fetchval(
             "SELECT column_name FROM information_schema.columns"
             " WHERE table_name = 'tenant_credentials' AND column_name = 'key_version'"

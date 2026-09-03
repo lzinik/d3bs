@@ -46,6 +46,45 @@ reproduction is in hand, and
 ``tests/integration/test_pg_migrations.py`` now asserts two
 concurrent ``init_pg`` calls against one fresh database both succeed,
 as a permanent regression guard.)
+
+**Worker-joins-a-busy-database contention (Phase 2 follow-up).** The
+locking above protects a genuinely FRESH database. It did nothing for
+the much more common boot: a `d3bs worker` (or `serve`) starting
+against a database some earlier process already fully migrated, while
+OTHER workers are simultaneously mid-drive against it. Before this
+fix, that boot still took the advisory lock and then unconditionally
+re-ran every "idempotent" DDL statement — in particular
+``_apply_vector_extension``'s ``ALTER TABLE context_documents ADD
+COLUMN IF NOT EXISTS ...``, which needs that table's
+``AccessExclusiveLock`` EVEN THOUGH the columns already exist and the
+statement changes nothing. Requesting that lock queues behind (and,
+per Postgres's own lock-upgrade deadlock class, can genuinely deadlock
+against) the other workers' ordinary ``RowExclusiveLock`` traffic on
+the same table — this is exactly what the Phase 2.8 exit-harness agent
+hit spawning a THIRD worker into a database two other workers were
+already driving, and worked around with a spawn retry
+(``scripts/phase5_exit.py``) instead of a real fix.
+
+The actual fix has two parts:
+
+1. ``_apply_vector_extension`` now checks, with a plain lock-free
+   read, whether the columns already exist and returns immediately if
+   so — turning "idempotent DDL re-run on every boot" into "one
+   indexed read on every boot after the first", so even the SLOW path
+   below stops paying this cost once it's converged once.
+2. ``init_pg`` fast-paths the entire lock+seed sequence: a plain read
+   of ``schema_migrations`` (no lock) that finds every known migration
+   already applied skips ``_acquire_schema_lock`` altogether. The two
+   seed/rotate statements that still run are plain idempotent DML (an
+   ``ON CONFLICT`` insert and a ``WHERE``-guarded update — row-level
+   locks only, no DDL, nothing to upgrade), safe to run unlocked and
+   concurrently from any number of simultaneous boots. Combined with
+   (1), a boot against an already-migrated database now never asks
+   Postgres for a table-level exclusive lock at all — see
+   ``tests/integration/test_init_pg_contention.py`` for the
+   regression test (concurrent ``init_pg`` calls, both as in-process
+   tasks and as real ``d3bs worker`` subprocesses, against an
+   already-migrated database under concurrent write load).
 """
 
 from __future__ import annotations
@@ -164,6 +203,36 @@ async def _apply(conn: asyncpg.Connection, pending: list[Migration]) -> None:
             await _record_applied(conn, m)
 
 
+async def _schema_up_to_date(conn: asyncpg.Connection) -> bool:
+    """Plain, lock-free read: true iff every migration in
+    :data:`MIGRATIONS` is already recorded. Used by :func:`init_pg`'s
+    fast path (see the module docstring's "Worker-joins-a-busy-database
+    contention" section) — deliberately an exact-set comparison (not
+    ``>=``) so an unexpected/foreign row falls through to the slow path,
+    which already has the correct "newer than supported" handling in
+    :func:`_pending_for`."""
+    exists = await conn.fetchval(
+        "SELECT to_regclass('public.schema_migrations') IS NOT NULL"
+    )
+    if not exists:
+        return False
+    applied = await _applied_versions(conn)
+    return applied == {m.version for m in MIGRATIONS}
+
+
+async def _seed_and_finalize(conn: asyncpg.Connection) -> None:
+    """The two idempotent DML statements plus the pgvector step —
+    shared by both `init_pg` paths (see module docstring)."""
+    # M7: a fresh DB gets a suspended `default` tenant with a
+    # random token (never active/predictable); a DB seeded
+    # before this fix, still holding the old public literal,
+    # gets rotated + suspended the same way. Both are no-ops
+    # once applied.
+    await conn.execute(DEFAULT_TENANT_SEED, secrets.token_urlsafe(24))
+    await conn.execute(ROTATE_INSECURE_DEFAULT_TOKEN, secrets.token_urlsafe(24))
+    await _apply_vector_extension(conn)
+
+
 async def init_pg(pool: asyncpg.Pool) -> None:
     """Apply pending migrations under the schema lock, then seed/rotate
     the default tenant and (best-effort) the pgvector extension. Safe
@@ -171,8 +240,18 @@ async def init_pg(pool: asyncpg.Pool) -> None:
 
     Refuses to start if ``D3BS_AUTO_MIGRATE=0`` and migrations are
     pending — see that env var's note above.
+
+    Fast path: if the schema is already fully migrated (the common
+    case — a worker or serve process joining a database another
+    process already brought up to date), skips the advisory lock
+    entirely instead of taking it just to discover there is nothing to
+    do. See the module docstring's "Worker-joins-a-busy-database
+    contention" section for why this matters beyond the lock itself.
     """
     async with pool.acquire() as conn:
+        if await _schema_up_to_date(conn):
+            await _seed_and_finalize(conn)
+            return
         await _acquire_schema_lock(conn)
         try:
             applied = await _resolve_applied(conn)
@@ -186,15 +265,7 @@ async def init_pg(pool: asyncpg.Pool) -> None:
                     )
                 await _apply(conn, pending)
 
-            # M7: a fresh DB gets a suspended `default` tenant with a
-            # random token (never active/predictable); a DB seeded
-            # before this fix, still holding the old public literal,
-            # gets rotated + suspended the same way. Both are no-ops
-            # once applied.
-            await conn.execute(DEFAULT_TENANT_SEED, secrets.token_urlsafe(24))
-            await conn.execute(ROTATE_INSECURE_DEFAULT_TOKEN, secrets.token_urlsafe(24))
-
-            await _apply_vector_extension(conn)
+            await _seed_and_finalize(conn)
         finally:
             await _release_schema_lock(conn)
 
@@ -216,10 +287,31 @@ async def _try_create_vector_extension(conn: asyncpg.Connection) -> bool:
     return True
 
 
+async def _vector_columns_present(conn: asyncpg.Connection) -> bool:
+    """Plain, lock-free read: true once ``VECTOR_SCHEMA``'s ALTER has
+    already landed. Both columns are added by the same single
+    multi-clause ``ALTER TABLE`` statement, so checking one is
+    sufficient. Short-circuits :func:`_apply_vector_extension` (see
+    that function's docstring) — this is also what makes ``init_pg``'s
+    fast path (module docstring) safe to run with no advisory lock
+    held: without it, every unlocked boot would re-run the ALTER, which
+    still takes ``context_documents``'s ``AccessExclusiveLock`` even
+    when it changes nothing."""
+    return bool(
+        await conn.fetchval(
+            "SELECT 1 FROM information_schema.columns"
+            " WHERE table_name = 'context_documents' AND column_name = 'embedding'"
+        )
+    )
+
+
 async def _apply_vector_extension(conn: asyncpg.Connection) -> None:
     """pgvector is optional: without it the context store stays lexical
     (retrieval degrades transparently). Retried every boot until it
-    succeeds.
+    succeeds — but once it HAS succeeded, ``_vector_columns_present``
+    turns every later boot into a single indexed read instead of a
+    DDL statement (see that function's docstring and the module
+    docstring's "Worker-joins-a-busy-database contention" section).
 
     Guarded on ``context_documents`` actually existing before touching
     it: this statement is non-versioned operational maintenance (see
@@ -240,6 +332,8 @@ async def _apply_vector_extension(conn: asyncpg.Connection) -> None:
     whose fixture was — at the time — missing `context_documents`,
     and the unguarded ALTER raised `UndefinedTableError`.)
     """
+    if await _vector_columns_present(conn):
+        return
     if not await _try_create_vector_extension(conn):
         return
     exists = await conn.fetchval(

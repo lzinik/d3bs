@@ -101,7 +101,6 @@ class FakeStore:
             trigger=trigger,
             status="parked" if start_parked else "running",
             status_reason=None,
-            edge_fires={},
             wake_at=ts if start_parked else None,
             created_at=ts,
             updated_at=ts,

@@ -92,13 +92,6 @@ class RunRow:
     trigger: dict[str, Any]
     status: RunStatus
     status_reason: str | None
-    #: DEPRECATED (Phase 2.1): fires are rows now (`edge_fires` table /
-    #: `edge_fire_counts` etc. below). This field mirrors the legacy
-    #: `edge_fires_json` column, which the engine no longer WRITES —
-    #: kept on the row/column for one release (PR 2.6 drops it in a
-    #: migration) so nothing reading it 404s; it reads back `{}` for
-    #: every run touched by this engine.
-    edge_fires: dict[str, int]
     wake_at: datetime | None
     created_at: datetime
     updated_at: datetime

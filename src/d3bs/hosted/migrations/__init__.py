@@ -50,6 +50,7 @@ from . import (
     _0004_owner_epoch_edge_fires,
     _0005_tenant_limits,
     _0006_claim_cap_index,
+    _0007_drop_edge_fires_json,
 )
 
 Up = Callable[[asyncpg.Connection], Awaitable[None]]
@@ -73,9 +74,10 @@ class Migration:
 #: `cancel_requested`/`owner_epoch`/`edge_fires` from the old
 #: idempotent-apply model, some may not) — every migration after 1
 #: MUST stay additive/idempotent (`IF NOT EXISTS`) so it's a safe
-#: no-op either way. Each of 0002-0005 is a worked example of "fold a
+#: no-op either way. Each of 0002-0006 is a worked example of "fold a
 #: landed PR's additive schema.py lines into their own numbered
-#: migration"; the next one to land the same way gets 0007.
+#: migration"; 0007 is the "drop a column" worked example (see its own
+#: module docstring); the next one to land gets 0008.
 MIGRATIONS: list[Migration] = [
     Migration(version=1, name=_0001_baseline.NAME, up=_0001_baseline.up),
     Migration(version=2, name=_0002_key_rotation.NAME, up=_0002_key_rotation.up),
@@ -87,6 +89,11 @@ MIGRATIONS: list[Migration] = [
     ),
     Migration(version=5, name=_0005_tenant_limits.NAME, up=_0005_tenant_limits.up),
     Migration(version=6, name=_0006_claim_cap_index.NAME, up=_0006_claim_cap_index.up),
+    Migration(
+        version=7,
+        name=_0007_drop_edge_fires_json.NAME,
+        up=_0007_drop_edge_fires_json.up,
+    ),
 ]
 
 assert [m.version for m in MIGRATIONS] == list(range(1, len(MIGRATIONS) + 1)), (

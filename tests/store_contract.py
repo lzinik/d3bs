@@ -36,7 +36,6 @@ class StoreContractMixin:
         assert run is not None
         assert run.status == "running"
         assert run.trigger == {"mr_id": "42"}
-        assert run.edge_fires == {}
         assert run.wake_at is None
         assert run.owner_epoch == 0
         assert await store.get_run("ghost") is None

@@ -15,8 +15,14 @@ Design rules (see the Phase 1 plan):
   table — see ``store_protocol.EdgeFire``), derived the same way. Only
   ``runs.wake_at`` is denormalized (MIN over open timer rows,
   maintained by :meth:`WorkflowStore.refresh_run_wake`). The legacy
-  ``edge_fires_json`` column stays in the schema for one release (PR
-  2.6 drops it) but this store no longer writes to it.
+  ``edge_fires_json`` column (superseded by the ``edge_fires`` table in
+  v4) is dropped in v7 — see ``_apply_migration_v7`` for the SQLite
+  version gate (``DROP COLUMN`` needs 3.35+). v5 and v6 are no-ops
+  here: they exist only to keep this store's version numbers aligned
+  with the hosted Postgres migration numbers (``hosted/migrations/``'s
+  0005 is ``tenant_limits``, 0006 is ``claim_cap_index`` — both
+  Postgres/hosted-only; no ``tenants``/per-tenant concurrency concept
+  exists on this single-tenant backend for either to apply to).
 - Exactly-once: a ``started`` execution row is persisted *before* any
   work; action nodes additionally journal ``pending`` before invocation
   and ``done`` + result after, keyed by ``idem_key = "<node_id>:<seq>"``
@@ -89,7 +95,7 @@ __all__ = [
     "default_db_path",
 ]
 
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 7
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS workflow_runs (
@@ -99,10 +105,6 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     trigger_json    TEXT NOT NULL DEFAULT '{}',
     status          TEXT NOT NULL DEFAULT 'running',
     status_reason   TEXT,
-    -- v4/2.1: DEPRECATED — fires are rows now (the edge_fires table
-    -- below); this store no longer writes here. Kept for one release
-    -- (PR 2.6 drops it in a migration) so a reader mid-rollout doesn't 404.
-    edge_fires_json TEXT NOT NULL DEFAULT '{}',
     wake_at         TEXT,
     -- v4/2.1: bumped by acquire_run every time a drive starts/resumes;
     -- every run-keyed write below is fenced against it (see the module
@@ -276,6 +278,65 @@ def _apply_migration_v4(conn: sqlite3.Connection) -> None:
         )
 
 
+def _apply_migration_v5(
+    conn: sqlite3.Connection,  # noqa: ARG001 - must match Callable[[sqlite3.Connection], None]
+) -> None:
+    """v5: a deliberate no-op on this backend. Kept in step with the
+    hosted Postgres migration numbering (``hosted/migrations/``'s 0005
+    is ``tenant_limits`` — a column on the ``tenants`` table, which
+    doesn't exist on this single-tenant SQLite backend) purely so a PR
+    that touches both stores can keep saying "PR N is step N" without
+    the two numbering schemes silently drifting apart. Nothing to
+    apply, nothing to guard."""
+    return
+
+
+def _apply_migration_v6(
+    conn: sqlite3.Connection,  # noqa: ARG001 - must match Callable[[sqlite3.Connection], None]
+) -> None:
+    """v6: also a deliberate no-op, for the same reason as v5.
+    ``hosted/migrations/``'s 0006 is ``claim_cap_index`` — a Postgres
+    index supporting the per-tenant concurrency cap's running-count
+    aggregate (``hosted/lease.py``'s ``claim_due_runs``); this
+    single-tenant SQLite backend has no per-tenant concurrency cap and
+    no equivalent query to index. Nothing to apply, nothing to guard."""
+    return
+
+
+def _apply_migration_v7(conn: sqlite3.Connection) -> None:
+    """v7: drop the legacy ``edge_fires_json`` column — superseded by
+    the ``edge_fires`` table in v4 (see ``_apply_migration_v4``); no
+    code in this module has read or written it since. SQLite only
+    gained ``ALTER TABLE ... DROP COLUMN`` in 3.35.0 (2021-03-12), and
+    the bundled ``sqlite3`` module's version tracks the Python
+    interpreter it ships with, not something a single install can
+    upgrade independently — so this is guarded at runtime: on 3.35+ the
+    column is actually dropped; on an older build it is left in place
+    (a warning is logged once). Leaving it behind is harmless — it is
+    already write-only-by-nobody and read-by-nobody — just cosmetic;
+    a database that later runs under a newer Python picks up the drop
+    on ITS next migration pass, since ``PRAGMA user_version`` only
+    advances once this function actually returns without raising, and
+    ``_migrate`` unconditionally re-invokes every step from the
+    recorded version forward (idempotent by construction: the
+    ``"edge_fires_json" not in cols`` guard below makes a repeat call a
+    no-op once the column really is gone)."""
+    cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(workflow_runs)").fetchall()
+    }
+    if "edge_fires_json" not in cols:
+        return
+    if sqlite3.sqlite_version_info >= (3, 35):
+        conn.execute("ALTER TABLE workflow_runs DROP COLUMN edge_fires_json")
+    else:
+        _log.warning(
+            "sqlite3 %s (< 3.35) cannot DROP COLUMN — leaving the unused"
+            " edge_fires_json column in place on workflow_runs (harmless:"
+            " nothing reads or writes it)",
+            sqlite3.sqlite_version,
+        )
+
+
 #: Applied in order, starting from ``version + 1``, to bring an
 #: existing database up to ``_SCHEMA_VERSION`` — see
 #: ``SqliteWorkflowStore._migrate``. A NEW schema change always adds a
@@ -284,12 +345,18 @@ def _apply_migration_v4(conn: sqlite3.Connection) -> None:
 #: also gain the equivalent change so a new install and a migrated one
 #: end up identical. Each entry is a callable (not a raw script) so a
 #: migration that needs SQLite-specific guarding — v4 has no
-#: ``ADD COLUMN IF NOT EXISTS`` to lean on — can do so without
-#: special-casing the loop in ``_migrate``.
+#: ``ADD COLUMN IF NOT EXISTS`` to lean on, v7 has no
+#: ``DROP COLUMN IF EXISTS`` at all pre-3.35 — can do so without
+#: special-casing the loop in ``_migrate``. v5 and v6 are deliberate
+#: no-ops (see their own docstrings — numbering-alignment with the
+#: hosted Postgres migrations, not real SQLite schema changes).
 _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     2: _apply_migration_v2,
     3: _apply_migration_v3,
     4: _apply_migration_v4,
+    5: _apply_migration_v5,
+    6: _apply_migration_v6,
+    7: _apply_migration_v7,
 }
 
 
@@ -325,7 +392,6 @@ def _run_from_row(row: sqlite3.Row) -> RunRow:
         trigger=json.loads(row["trigger_json"]),
         status=row["status"],
         status_reason=row["status_reason"],
-        edge_fires=json.loads(row["edge_fires_json"]),
         wake_at=_dt(row["wake_at"]),
         created_at=created,
         updated_at=updated,
