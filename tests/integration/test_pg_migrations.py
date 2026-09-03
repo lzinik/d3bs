@@ -13,12 +13,28 @@ from d3bs.hosted.pg import create_pool, init_pg, migrate, migration_status
 
 pytestmark = pytest.mark.requires_postgres
 
-#: A literal snapshot of the schema this migrations framework replaced
-#: (today's pre-framework `hosted/schema.py`, minus the vestigial
-#: single-row `schema_version` table) — independent of whatever
-#: `migrations/_0001_baseline.py` currently says, so this test proves
-#: the BOOTSTRAP path, not just "0001 happens to match itself".
+#: A faithful copy of `hosted/schema.py`'s `SCHEMA` constant AS IT WAS
+#: on `3c91b27` (the commit this migrations framework replaced) —
+#: every table a real pre-framework hosted database has,
+#: `context_documents` included. Deliberately NOT reconstructed from
+#: memory or trimmed to "what this test needs": an earlier version of
+#: this fixture DID trim it (dropping `context_documents` among
+#: others) and passed locally, where pgvector isn't installed and the
+#: pgvector ALTER never even attempted to run — then failed on CI's
+#: `pgvector/pgvector:pg17` image with `UndefinedTableError`, because
+#: `context_documents` genuinely didn't exist on the bootstrapped
+#: database and nothing guarded the ALTER against that. See
+#: `test_pgvector_columns_skipped_when_table_missing` below for the
+#: guard that fix added (in `hosted/pg.py`) and its own dedicated,
+#: deliberately-INCOMPLETE fixture reproducing exactly that condition.
+#: The one difference from the real historical file: `IF NOT EXISTS`
+#: is stripped from every `CREATE TABLE`/`CREATE INDEX` (kept on the
+#: `ALTER TABLE ... ADD COLUMN` lines, same as the original) so that a
+#: DDL re-run — which `init_pg` must NOT do for an already-bootstrapped
+#: database — fails loudly here instead of silently succeeding.
 _PRE_FRAMEWORK_DDL = """
+CREATE TABLE schema_version (version INT NOT NULL);
+
 CREATE TABLE tenants (
     tenant_id     TEXT PRIMARY KEY,
     display_name  TEXT NOT NULL,
@@ -26,6 +42,7 @@ CREATE TABLE tenants (
     status        TEXT NOT NULL DEFAULT 'active',
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
 CREATE TABLE tenant_api_keys (
     key_id     TEXT PRIMARY KEY,
     tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
@@ -34,6 +51,93 @@ CREATE TABLE tenant_api_keys (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     revoked_at TIMESTAMPTZ
 );
+CREATE INDEX idx_api_keys_tenant ON tenant_api_keys (tenant_id);
+
+CREATE SEQUENCE node_exec_seq;
+
+CREATE TABLE workflow_runs (
+    run_id           TEXT PRIMARY KEY,
+    tenant_id        TEXT NOT NULL REFERENCES tenants(tenant_id),
+    workflow_name    TEXT NOT NULL,
+    doc_json         TEXT NOT NULL,
+    trigger_json     TEXT NOT NULL DEFAULT '{}',
+    status           TEXT NOT NULL DEFAULT 'running',
+    status_reason    TEXT,
+    edge_fires_json  TEXT NOT NULL DEFAULT '{}',
+    wake_at          TIMESTAMPTZ,
+    owner_id         TEXT,
+    lease_expires_at TIMESTAMPTZ,
+    claimed_at       TIMESTAMPTZ,
+    resume_requested_at TIMESTAMPTZ,
+    resume_force     BOOLEAN NOT NULL DEFAULT false,
+    created_at       TIMESTAMPTZ NOT NULL,
+    updated_at       TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX idx_runs_status ON workflow_runs (status);
+CREATE INDEX idx_runs_tenant ON workflow_runs (tenant_id, updated_at DESC);
+CREATE INDEX idx_runs_wake ON workflow_runs (wake_at) WHERE wake_at IS NOT NULL;
+CREATE INDEX idx_runs_lease
+    ON workflow_runs (lease_expires_at) WHERE lease_expires_at IS NOT NULL;
+
+CREATE TABLE node_executions (
+    run_id           TEXT NOT NULL,
+    seq              BIGINT NOT NULL,
+    tenant_id        TEXT NOT NULL,
+    node_id          TEXT NOT NULL,
+    node_kind        TEXT NOT NULL,
+    attempt          INT NOT NULL DEFAULT 1,
+    status           TEXT NOT NULL,
+    wake_at          TIMESTAMPTZ,
+    started_at       TIMESTAMPTZ NOT NULL,
+    finished_at      TIMESTAMPTZ,
+    outputs_json     TEXT,
+    error            TEXT,
+    token_usage_json TEXT,
+    PRIMARY KEY (run_id, seq)
+);
+CREATE INDEX idx_exec_run_node ON node_executions (run_id, node_id);
+
+CREATE TABLE action_journal (
+    run_id      TEXT NOT NULL,
+    idem_key    TEXT NOT NULL,
+    exec_seq    BIGINT NOT NULL,
+    action      TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    result_json TEXT,
+    created_at  TIMESTAMPTZ NOT NULL,
+    finished_at TIMESTAMPTZ,
+    PRIMARY KEY (run_id, idem_key)
+);
+
+CREATE TABLE workflows (
+    tenant_id   TEXT NOT NULL REFERENCES tenants(tenant_id),
+    name        TEXT NOT NULL,
+    yaml        TEXT NOT NULL,
+    layout_json TEXT,
+    created_at  TIMESTAMPTZ NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (tenant_id, name)
+);
+
+CREATE TABLE queue_events (
+    event_seq        BIGSERIAL PRIMARY KEY,
+    tenant_id        TEXT NOT NULL REFERENCES tenants(tenant_id),
+    event_id         TEXT NOT NULL,
+    kind             TEXT NOT NULL,
+    payload_json     TEXT NOT NULL,
+    attempts         INT NOT NULL DEFAULT 0,
+    max_attempts     INT NOT NULL DEFAULT 5,
+    status           TEXT NOT NULL DEFAULT 'ready',
+    visible_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    claimed_by       TEXT,
+    claim_expires_at TIMESTAMPTZ,
+    last_error       TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, event_id)
+);
+CREATE INDEX idx_queue_ready
+    ON queue_events (visible_at) WHERE status IN ('ready', 'claimed');
+
 CREATE TABLE tenant_credentials (
     tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
     key        TEXT NOT NULL,
@@ -42,6 +146,7 @@ CREATE TABLE tenant_credentials (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, key)
 );
+
 CREATE TABLE credential_access_audit (
     audit_id  BIGSERIAL PRIMARY KEY,
     tenant_id TEXT NOT NULL,
@@ -52,6 +157,67 @@ CREATE TABLE credential_access_audit (
     found     BOOLEAN NOT NULL DEFAULT true,
     at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE INDEX idx_audit_tenant_at ON credential_access_audit (tenant_id, at);
+CREATE INDEX idx_audit_run
+    ON credential_access_audit (run_id) WHERE run_id IS NOT NULL;
+
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS llm_managed BOOLEAN NOT NULL DEFAULT false;
+CREATE INDEX idx_exec_tenant_started
+    ON node_executions (tenant_id, started_at);
+
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS managed_token_quota BIGINT;
+CREATE TABLE usage_events (
+    tenant_id     TEXT NOT NULL REFERENCES tenants(tenant_id),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    source        TEXT NOT NULL,
+    purpose       TEXT NOT NULL,
+    llm_managed   BOOLEAN NOT NULL,
+    input_tokens  BIGINT NOT NULL DEFAULT 0,
+    output_tokens BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_usage_events_tenant
+    ON usage_events (tenant_id, created_at);
+
+CREATE TABLE context_documents (
+    tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
+    doc_id     TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    body       TEXT NOT NULL,
+    tsv        tsvector GENERATED ALWAYS AS
+                   (to_tsvector('english', title || ' ' || body)) STORED,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, doc_id)
+);
+CREATE INDEX idx_context_tsv ON context_documents USING GIN (tsv);
+
+CREATE TABLE agents (
+    tenant_id       TEXT NOT NULL REFERENCES tenants(tenant_id),
+    name            TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    prompt_template TEXT NOT NULL,
+    model           TEXT,
+    tools_json      TEXT NOT NULL DEFAULT '[]',
+    max_iterations  INTEGER,
+    timeout_seconds DOUBLE PRECISION,
+    hooks_json      TEXT NOT NULL DEFAULT '{}',
+    created_at      TIMESTAMPTZ NOT NULL,
+    updated_at      TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (tenant_id, name)
+);
+
+CREATE TABLE webhook_bindings (
+    tenant_id     TEXT NOT NULL REFERENCES tenants(tenant_id),
+    provider      TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    events_json   TEXT NOT NULL DEFAULT '[]',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, provider, workflow_name)
+);
+
+ALTER TABLE queue_events ADD COLUMN IF NOT EXISTS run_id TEXT;
+
+ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS partial BOOLEAN NOT NULL DEFAULT false;
 """
 
 
@@ -111,6 +277,71 @@ async def test_pre_framework_db_bootstraps_to_v1_then_migrates_forward(pg_dsn: s
             " WHERE table_name = 'tenant_credentials' AND column_name = 'key_version'"
         )
         assert col == "key_version"
+    finally:
+        await pool.close()
+
+
+async def test_pgvector_columns_skipped_when_table_missing(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The CI regression, reproduced locally. pgvector isn't installed
+    on this machine at all (`CREATE EXTENSION vector` always fails
+    here), so `hosted.pg._try_create_vector_extension` is monkeypatched
+    to report success — exactly what happens for real on CI's
+    `pgvector/pgvector:pg17` image — against a database that is
+    otherwise a normal 0001-migrated database MINUS `context_documents`
+    (dropped afterward, standing in for "a migration state where that
+    table doesn't exist yet"). `init_pg` must not raise
+    `UndefinedTableError`; the pgvector columns are simply deferred."""
+    import d3bs.hosted.pg as pg_module
+
+    pool = await create_pool(pg_dsn)
+    try:
+        await init_pg(pool)  # normal migrate, creates context_documents
+        await pool.execute("DROP TABLE context_documents")
+
+        async def _fake_success(conn: asyncpg.Connection) -> bool:
+            return True
+
+        monkeypatch.setattr(pg_module, "_try_create_vector_extension", _fake_success)
+
+        await init_pg(pool)  # must NOT raise UndefinedTableError
+
+        assert await pool.fetchval("SELECT to_regclass('public.context_documents')") is None
+    finally:
+        await pool.close()
+
+
+async def test_pgvector_columns_applied_when_table_present(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The positive case for the same guard: once `context_documents`
+    exists (the normal post-0001 state), a successful extension
+    creation DOES apply the vector columns. `VECTOR_SCHEMA` itself is
+    substituted with a plain-TEXT lookalike so this runs against real
+    Postgres without needing the actual `vector` type installed —
+    ``_try_create_vector_extension`` is the only thing being faked;
+    the guard-and-apply logic around it runs for real."""
+    import d3bs.hosted.pg as pg_module
+
+    async def _fake_success(conn: asyncpg.Connection) -> bool:
+        return True
+
+    monkeypatch.setattr(pg_module, "_try_create_vector_extension", _fake_success)
+    monkeypatch.setattr(
+        pg_module,
+        "VECTOR_SCHEMA",
+        "ALTER TABLE context_documents ADD COLUMN IF NOT EXISTS embedding_probe TEXT;",
+    )
+
+    pool = await create_pool(pg_dsn)
+    try:
+        await init_pg(pool)  # context_documents exists after 0001 — the ALTER runs
+        col = await pool.fetchval(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_name = 'context_documents' AND column_name = 'embedding_probe'"
+        )
+        assert col == "embedding_probe"
     finally:
         await pool.close()
 

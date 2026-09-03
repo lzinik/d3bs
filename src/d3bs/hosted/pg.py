@@ -194,20 +194,61 @@ async def init_pg(pool: asyncpg.Pool) -> None:
             await conn.execute(DEFAULT_TENANT_SEED, secrets.token_urlsafe(24))
             await conn.execute(ROTATE_INSECURE_DEFAULT_TOKEN, secrets.token_urlsafe(24))
 
-            # pgvector is optional: without it the context store stays
-            # lexical (retrieval degrades transparently). Retried every
-            # boot until it succeeds.
-            try:
-                await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            except asyncpg.PostgresError as e:
-                _log.info(
-                    "pgvector unavailable — context search stays lexical (%s)",
-                    e,
-                )
-            else:
-                await conn.execute(VECTOR_SCHEMA)
+            await _apply_vector_extension(conn)
         finally:
             await _release_schema_lock(conn)
+
+
+async def _try_create_vector_extension(conn: asyncpg.Connection) -> bool:
+    """Attempt ``CREATE EXTENSION IF NOT EXISTS vector``; True on
+    success, False (logged) if pgvector isn't installed on this
+    Postgres. Split out from :func:`_apply_vector_extension` so a test
+    can monkeypatch just this probe to exercise the guarded-ALTER path
+    below without a real pgvector install — see
+    ``tests/integration/test_pg_migrations.py``'s
+    ``test_pgvector_columns_skipped_when_table_missing`` and
+    ``test_pgvector_columns_applied_when_table_present``."""
+    try:
+        await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    except asyncpg.PostgresError as e:
+        _log.info("pgvector unavailable — context search stays lexical (%s)", e)
+        return False
+    return True
+
+
+async def _apply_vector_extension(conn: asyncpg.Connection) -> None:
+    """pgvector is optional: without it the context store stays lexical
+    (retrieval degrades transparently). Retried every boot until it
+    succeeds.
+
+    Guarded on ``context_documents`` actually existing before touching
+    it: this statement is non-versioned operational maintenance (see
+    ``hosted/schema.py``'s module docstring), run unconditionally after
+    migrations — it must be safe against ANY database state, not just
+    the ones this branch's own migrations produce. A database that
+    predates ``context_documents`` (a database frozen between the
+    default-tenant seed and its own next boot, or a test fixture
+    standing in for one) must not fail here just because pgvector
+    happens to be installed — it gets the columns on ITS next boot,
+    once whatever migration creates that table has run.
+
+    (This guard is the actual fix for a real CI failure: this
+    machine's Postgres doesn't have pgvector installed at all, so the
+    ALTER TABLE branch below never ran in local testing here — CI's
+    ``pgvector/pgvector:pg17`` image DOES have it, so `CREATE
+    EXTENSION` succeeded there against a bootstrapped test database
+    whose fixture was — at the time — missing `context_documents`,
+    and the unguarded ALTER raised `UndefinedTableError`.)
+    """
+    if not await _try_create_vector_extension(conn):
+        return
+    exists = await conn.fetchval(
+        "SELECT to_regclass('public.context_documents') IS NOT NULL"
+    )
+    if exists:
+        await conn.execute(VECTOR_SCHEMA)
+    else:
+        _log.info("context_documents not present yet — pgvector columns deferred")
 
 
 async def migrate(pool: asyncpg.Pool) -> list[Migration]:
