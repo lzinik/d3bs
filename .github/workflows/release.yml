@@ -1,0 +1,144 @@
+name: release
+
+# Builds a d3bs release from a `vX.Y.Z` tag: sdist + wheel (version comes
+# from the tag via hatch-vcs — see `[tool.hatch.version]` in
+# pyproject.toml, there is nothing to bump by hand), a pip-audit of the
+# wheel's full installed dependency closure, a CycloneDX SBOM, build
+# provenance attestations on every artifact, and a GitHub Release whose
+# body is the matching CHANGELOG.md section (the job fails if that
+# section doesn't exist — see docs/releasing.md for the cut checklist).
+#
+# No PyPI publish: this is a private repo. `docs/releasing.md` documents
+# `pipx install`/`gh release download` off the release wheel instead.
+#
+# `workflow_dispatch` re-runs the build/audit/SBOM/attest steps as a dry
+# run (useful right after editing this file, without waiting for a real
+# tag) but does NOT extract a CHANGELOG section or create a release —
+# those need an exact `v*` tag, both for a clean hatch-vcs version number
+# and for a version to look up in CHANGELOG.md. Only the maintainer
+# creates release tags; this workflow never does.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+# Read-only by default; the job below opts into exactly what it needs.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a release build mid-tag-push: a half-built/half-attested
+  # release is worse than one that's a little late.
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build, audit, SBOM, attest, release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to create the GitHub Release
+      id-token: write # OIDC token for build provenance attestation
+      attestations: write # to publish the attestation
+    steps:
+      - name: Checkout (full history — hatch-vcs needs the tags)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: python -m pip install --upgrade "uv>=0.11"
+
+      - name: Build sdist + wheel
+        run: uv build
+
+      - name: Resolve the built version
+        id: version
+        run: |
+          set -euo pipefail
+          wheel=$(ls dist/*.whl)
+          version=$(python3 -c "
+          import email.parser, zipfile, sys
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              name = next(n for n in zf.namelist() if n.endswith('.dist-info/METADATA'))
+              meta = email.parser.Parser().parsestr(zf.read(name).decode())
+          print(meta['Version'])
+          " "$wheel")
+          echo "wheel=$wheel" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: $version (from $wheel)"
+
+      - name: Install the wheel's full dependency closure into a scratch venv
+        run: |
+          set -euo pipefail
+          uv venv .release-venv
+          uv pip install --python .release-venv/bin/python \
+            "${{ steps.version.outputs.wheel }}[claude,postgres]"
+          uv pip freeze --python .release-venv/bin/python > release-requirements.txt
+
+      - name: pip-audit the wheel's dependency closure
+        run: uv tool run pip-audit -r release-requirements.txt
+
+      - name: Generate CycloneDX SBOM
+        run: |
+          uv tool run --from cyclonedx-bom cyclonedx-py environment \
+            --of json -o sbom.cdx.json .release-venv/bin/python
+
+      # Everything above runs on workflow_dispatch too, as a dry run of
+      # the build/audit/SBOM pipeline. Everything below needs a real tag.
+      - name: Extract the CHANGELOG section for this version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          python3 - "${{ steps.version.outputs.version }}" CHANGELOG.md > release-notes.md <<'PYEOF'
+          import re
+          import sys
+
+          def extract(version: str, text: str) -> str:
+              heading_re = re.compile(r"^## \[" + re.escape(version) + r"\](?:\s|$)", re.MULTILINE)
+              m = heading_re.search(text)
+              if m is None:
+                  raise SystemExit(
+                      f"CHANGELOG.md has no '## [{version}]' section — add one before tagging "
+                      "(see docs/releasing.md)."
+                  )
+              start = text.index("\n", m.start()) + 1
+              next_heading_re = re.compile(r"^## \[", re.MULTILINE)
+              nm = next_heading_re.search(text, start)
+              end = nm.start() if nm else len(text)
+              return text[start:end].strip("\n")
+
+          version, path = sys.argv[1], sys.argv[2]
+          with open(path, encoding="utf-8") as f:
+              text = f.read()
+          print(extract(version, text))
+          PYEOF
+          test -s release-notes.md
+
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+            sbom.cdx.json
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${{ github.ref_name }}" \
+            dist/*.whl dist/*.tar.gz sbom.cdx.json \
+            --repo "${{ github.repository }}" \
+            --title "d3bs ${{ github.ref_name }}" \
+            --notes-file release-notes.md

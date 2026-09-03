@@ -6,6 +6,132 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.2.0] — UNRELEASED
+
+**Not yet tagged** — see [`docs/releasing.md`](docs/releasing.md) for the
+cut checklist. This section groups everything landed since the `v0.1.0`
+tag: the graph-workflow platform pivot (durable engine, hosted
+multi-tenant mode, AI builder + copilot, semantic RAG, managed billing)
+and the Phase 0-2 security/durability remediation from
+[`tasks/review-2026-09-02.md`](tasks/review-2026-09-02.md). The platform
+work is detailed feature-by-feature under Added/Fixed/Changed/Removed
+below (unchanged from how it read under `[Unreleased]` before this cut);
+the remediation work — not documented anywhere until now — is summarised
+here by area, with PR numbers linking to the review's finding IDs.
+
+### Security (Phase 0-1 remediation)
+
+- **Host RCE closed** (d3bs #45-#51, web #31 — Phase 0, closes C1-C3,
+  H1-H3, H13-H14): `commit_all` no longer accepts a caller-supplied
+  `run_id` and quotes what remains; the export sidecar's `HostWorkspace`
+  pins its workspace at launch, execs via argv (never a shell), and
+  allowlists env; `run_action` allowlisted to the curated tool set; the
+  Claude SDK driver denies every tool not explicitly whitelisted
+  (`permission_mode="default"` + `can_use_tool` deny + unconditional
+  guard hooks) and refuses Bash/Write/Edit with no sandbox configured;
+  hosted dispatch acks and records `run_id` before the side effect so a
+  redelivered webhook adopts the existing run instead of double-running
+  it; git hardening (`.git/` denied in both guards, PAT via
+  `GIT_CONFIG_*` env not argv, host allowlist via `ctx.router.resolve`,
+  refspec/`mr_id`/`head_sha` validation); sandbox defaults to
+  `network_mode="none"` with `--cap-drop ALL --read-only --tmpfs /tmp`
+  and in-container timeouts; CI/dependency hygiene (typecheck gated on
+  merge, every extra audited, daemon binds `127.0.0.1`, web token no
+  longer echoed).
+- **Secrets and trust boundaries** (d3bs #52-#60, web #33 — Phase 1,
+  closes H4-H6, H12, M1-M3, M5-M9, L5, L15): `${secret:}` values resolve
+  at action-bind time in the worker (audited per leaf, never stored in
+  the run doc); an outbound URL policy denies private/loopback/
+  link-local/metadata addresses on every connector write and driver
+  construction; a static system prompt plus labelled untrusted-content
+  fences on every builtin agent, with a project-membership gate on
+  comment handling; the secret scrubber covers every process-held
+  credential and runs before truncation; condition/template evaluation
+  is sandboxed (`ImmutableSandboxedEnvironment`, intercepted binops,
+  length caps, a thread timeout); webhook ingress caps body size,
+  hashes the raw body into the idempotency key, and rate-limits per
+  token; per-run quota admission is re-checked on every resume; a cookie
+  session with a server-side auth proxy plus strict CSP replaces the
+  console's prior token handling (d3bs-web).
+- **Threat model and security docs**: [`docs/threat-model.md`](docs/threat-model.md)
+  (the attacker set this review and remediation work is scored against)
+  and [`SECURITY.md`](SECURITY.md) with a contact, plus a serve-mode
+  security matrix test (cross-tenant 404s across the route table, 402 on
+  trigger/resume/builder, suspended-tenant handling) and `d3bs.hosted`
+  added to the `api/` isolation AST forbid list (d3bs #55).
+
+### Durability (Phase 2 remediation, closes H7-H10, M10-M15, L7, L12)
+
+- **Owner epochs + structural replay** (d3bs #66): a per-run epoch is
+  stamped on claim/resume and checked on every run-keyed write in both
+  stores; edge fires are now rows on `node_executions`, so the run
+  frontier is fully derived and crash replay no longer depends on
+  in-memory bookkeeping.
+- **Run cancel** (d3bs #64): `POST /api/runs/{id}/cancel` — cooperative
+  engine cancel at scheduling points, the worker honours it, the sandbox
+  is torn down, terminal status is `cancelled`.
+- **Idempotency classes** (d3bs #63): actions are `retry_safe` /
+  `replay_safe` / `never_rerun`; `retry.max>0` on a non-idempotent
+  action is rejected at load; a non-idempotent action's timeout
+  escalates instead of retrying.
+- **SSE replay + store shielding** (d3bs #61): `id:` frames with
+  `Last-Event-ID` re-snapshot; terminal events are never dropped by a
+  bounded relay queue; SQLite `init()`/`close()` are shielded from
+  cancellation.
+- **Postgres schema migrations + key rotation** (d3bs #62): numbered
+  migration modules with a version table, a real SQLite migration path,
+  `MultiFernet` + `key_version` + `d3bs tenant reencrypt`, and a
+  backup/restore doc.
+- Three real engine bugs found by the new property/kill-9 tests and
+  fixed at root (d3bs #52, #67, #69): a lost cycle lap when a condition
+  thread hop let a successor start mid-edge-firing; an issued fan-out
+  sibling left running past a crash between its side effect and its
+  durable write; a crash landing between a fire row and its successor's
+  `begin_execution` stranding that successor after replay.
+
+### Hosted / platform
+
+- **Hosted multi-tenant mode**: `d3bs serve` + `d3bs worker` over
+  Postgres, per-tenant API keys and Fernet-encrypted credentials,
+  webhook triggers with a durable work queue, cross-process SSE fan-out.
+  The Phase 5 exit harness (`scripts/phase5_exit.py`) covers 45 checks
+  including a webhook run past the queue lease, a mid-fan-out SIGKILL,
+  and a heartbeat DB outage, on 1 serve + 2 workers (d3bs #70).
+- **AI builder + conversational copilot**: describe → plan → generate
+  with a bounded validate/repair loop; a 10-tool canvas vocabulary for
+  conversational edits (streaming and non-streaming); first-class
+  editable agents (DB-stored, shadow builtins); structured,
+  canvas-anchored validation errors. See Added below for the full list.
+- **Semantic context search (RAG v1)**: pgvector-backed embeddings with
+  lexical fallback when the extension or an embedding source is
+  unavailable.
+- **Managed-inference billing v1**: a per-tenant usage ledger, monthly
+  statements, and quota-based admission control.
+
+### Tests
+
+- Hypothesis property tests for `refs`/`conditions`/`trigger_map`/schema;
+  a model-based store contract test (`RuleBasedStateMachine`); a
+  parametrised kill-9 matrix over node index and fan-out; a DB-free
+  `HostedWorker` unit suite with a fake lease; coverage measurement on
+  the Postgres CI leg with a no-regression floor (d3bs #65).
+- Deflaked `test_two_workers_share_the_load` to assert the contract
+  (disjoint + complete claims) instead of timing (d3bs #68).
+
+### Web (d3bs-web)
+
+- Full console UI/UX overhaul: semantic status tokens and shared
+  primitives, a typography/spacing pass with node-kind recoloring, an
+  accessibility pass (label association, live regions, focus rings),
+  destructive-action confirmation, mobile navigation and a
+  viewport-height editor frame (web #21-#26).
+- Canvas keyboard edge creation — the last drag-only interaction in the
+  editor (web #29).
+- Cookie-based session via a server-side auth proxy, strict CSP and
+  `Permissions-Policy`, `/login?next=` allowlist (web #33).
+
 ### Added
 
 - **Postgres schema migrations + Fernet key rotation** (L12, L7): the
@@ -353,7 +479,26 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - **Dead `docker` Python dependency.** The sandbox shells out to the
   `docker` CLI via `asyncio.subprocess`; nothing imported the SDK.
 
-## [0.1.0] — 2026-05-06
+## [0.1.0-pre] — 2026-05-06 — Before the platform pivot
+
+**Two conflicting dates, now flagged rather than silently picked.** This
+section documents the original six-stage Jira/GitLab pipeline, before
+the platform pivot to graph workflows — content-wise it matches exactly
+what `git show v0.1.0:CHANGELOG.md` contains (the tag's tree really is
+this pre-pivot state: it sits only 26 commits into history,
+`git rev-list --count v0.1.0`, with 145+ commits — the entire platform
+pivot through Phase 2 of the 2026-09-02 remediation — following it
+before reaching `[0.2.0]` above). But `git log -1 v0.1.0` reports a
+committer-date of 2026-08-24 on that same tag commit, not 2026-05-06 —
+the two dates disagree about when this same pre-pivot snapshot was cut,
+and nothing in this repo resolves which one is right. This file keeps
+the original 2026-05-06 (unchanged, so old links/references still
+point at the same date) and records the discrepancy here instead of
+guessing. Separately: the plain `0.1.0` label was ALSO, until this PR,
+`pyproject.toml`'s `[project] version` for the entire current codebase
+(pivot included) — a second, scope-level conflict distinct from the
+date one. Renaming this section to `0.1.0-pre` frees `0.1.0`/`0.2.0`
+to mean what they say: `[0.2.0]` above is the real next release.
 
 First tagged release. All major subsystems landed; suitable for
 opt-in real-world use by the maintainer and authorized collaborators.
@@ -418,4 +563,5 @@ opt-in real-world use by the maintainer and authorized collaborators.
   `EventQueue` is the extension Protocol.
 
 [Unreleased]: https://github.com/lzinik/d3bs/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/lzinik/d3bs/releases/tag/v0.1.0
+[0.2.0]: https://github.com/lzinik/d3bs/compare/v0.1.0...HEAD
+[0.1.0-pre]: https://github.com/lzinik/d3bs/releases/tag/v0.1.0

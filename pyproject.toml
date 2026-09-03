@@ -1,6 +1,6 @@
 [project]
 name = "d3bs"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Stateful graph-workflow platform for AI dev automation (durable engine, any model, export packs)"
 requires-python = ">=3.12"
 dependencies = [
@@ -46,11 +46,30 @@ d3bs = "d3bs.cli:app"
 d3bs-runtime = "d3bs.runtime:main"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-vcs"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/d3bs"]
+
+# ---------------------------------------------------------------------------
+#  Version from the git tag (Phase 4.2, review-2026-09-02.md §3 item 11):
+#  the release workflow (.github/workflows/release.yml) builds on a
+#  `push: tags: v*`, so
+#  hatch-vcs resolves the exact tag (e.g. `v0.2.0` -> `0.2.0`). Any other
+#  checkout (a PR, a dev install, `uv build` off main) has no exact tag on
+#  HEAD, so it yields `<next>.devN+g<sha>` (PEP 440) — reproducible and
+#  never collides with a real release version. `importlib.metadata.
+#  version("d3bs")` (src/d3bs/__init__.py, api/app.py's `_version()`) reads
+#  whatever got resolved here; there is no hardcoded version string to
+#  keep in sync by hand anymore.
+# ---------------------------------------------------------------------------
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.version.raw-options]
+version_scheme = "guess-next-dev"
+local_scheme = "node-and-date"
 
 # Include the bundled prompt markdown files inside the package.
 # Non-.py data files under src/d3bs/ (agent prompts, the sandbox
