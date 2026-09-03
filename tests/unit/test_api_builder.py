@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -144,7 +145,13 @@ async def test_builder_error_maps_to_502(tmp_path: Path) -> None:
             "/api/builder/plan", headers=AUTH, json={"description": "x"}
         )
         assert resp.status_code == 502
-        assert "driver exploded" in resp.json()["detail"]
+        # H4: the underlying error (which can carry an attacker-controlled
+        # upstream LLM response body when base_url is tenant-supplied) no
+        # longer reaches the response body — only a generic message plus
+        # a correlation id the operator can grep for in the server log.
+        detail = resp.json()["detail"]
+        assert "driver exploded" not in detail
+        assert re.fullmatch(r"builder failed: upstream LLM error \[ref [0-9a-f]{12}\]", detail)
 
 
 async def test_builder_requires_auth(tmp_path: Path) -> None:

@@ -1271,6 +1271,22 @@ def tenant_cred_set(
             err=True,
         )
         raise typer.Exit(code=2)
+    # H4: this CLI is the other write path into the same tenant
+    # credential store `PUT /api/connectors/{id}` writes to (see
+    # api/connectors.py) — the base_url/url keys need the same outbound
+    # URL policy check, strict/untrusted (the value is a tenant's
+    # credential, entered here on their behalf, not the operator's own).
+    _url_cred_keys = {"jira.url", "gitlab.url", "github.url", "llm.base_url", "embeddings.base_url"}
+    if key in _url_cred_keys:
+        from .core.urlpolicy import OutboundURLError, validate_outbound_url
+
+        try:
+            value = validate_outbound_url(
+                value, purpose=key, trusted_operator_config=False
+            )
+        except OutboundURLError as exc:
+            typer.secho(f"rejected: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=2) from exc
 
     async def _run() -> None:
         from .hosted.secrets import PostgresCredentialStore

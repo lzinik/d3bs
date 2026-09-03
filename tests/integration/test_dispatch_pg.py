@@ -254,6 +254,11 @@ async def test_platform_fallback_flags_dispatched_run(
     assert run is not None and run.llm_managed is True
 
     # with a BYO base_url stored, a second run is unflagged
+    # (H4: written directly to the cred store — bypassing the
+    # PUT /api/connectors write-time check this test isn't exercising —
+    # so allowlist the synthetic host the same way an operator would
+    # for a real self-hosted endpoint.)
+    monkeypatch.setenv("D3BS_EGRESS_ALLOW_HOSTS", "tenant")
     await app.state.cred_store.set(
         "acme", "llm.base_url", "http://tenant:11434/v1", accessor="test"
     )

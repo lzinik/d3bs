@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -212,7 +213,16 @@ async def builder_plan(request: Request, body: PlanRequest) -> dict[str, Any]:
     try:
         result = await service.plan(body.description)
     except BuilderError as exc:
-        raise HTTPException(status_code=502, detail=f"builder failed: {exc}") from exc
+        # H4: `exc` can carry an upstream LLM error body (attacker-
+        # controlled when the driver's base_url is tenant-supplied /
+        # SSRF'd) — never put it in a response detail. Full text goes to
+        # the server log behind a correlation id the operator can grep.
+        correlation_id = uuid.uuid4().hex[:12]
+        _log.error("builder plan failed [ref %s]: %s", correlation_id, exc)
+        raise HTTPException(
+            status_code=502,
+            detail=f"builder failed: upstream LLM error [ref {correlation_id}]",
+        ) from exc
     _meter("plan", llm_managed, result.get("token_usage"))
     await _record_usage(request, "plan", llm_managed, result.get("token_usage"))
     return result
@@ -224,7 +234,13 @@ async def builder_generate(request: Request, body: GenerateRequest) -> dict[str,
     try:
         result = await service.generate(body.description, body.plan)
     except BuilderError as exc:
-        raise HTTPException(status_code=502, detail=f"builder failed: {exc}") from exc
+        # H4: see builder_plan's comment above.
+        correlation_id = uuid.uuid4().hex[:12]
+        _log.error("builder generate failed [ref %s]: %s", correlation_id, exc)
+        raise HTTPException(
+            status_code=502,
+            detail=f"builder failed: upstream LLM error [ref {correlation_id}]",
+        ) from exc
     _meter("generate", llm_managed, result.get("token_usage"))
     await _record_usage(request, "generate", llm_managed, result.get("token_usage"))
     return result
@@ -244,7 +260,13 @@ async def builder_instructions(
             current_instructions=body.agent.current_instructions,
         )
     except BuilderError as exc:
-        raise HTTPException(status_code=502, detail=f"builder failed: {exc}") from exc
+        # H4: see builder_plan's comment above.
+        correlation_id = uuid.uuid4().hex[:12]
+        _log.error("builder instructions failed [ref %s]: %s", correlation_id, exc)
+        raise HTTPException(
+            status_code=502,
+            detail=f"builder failed: upstream LLM error [ref {correlation_id}]",
+        ) from exc
     _meter("instructions", llm_managed, result.get("token_usage"))
     await _record_usage(request, "instructions", llm_managed, result.get("token_usage"))
     return result

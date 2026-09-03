@@ -122,6 +122,10 @@ async def test_resolver_byo_requires_base_url_and_model(
             "embeddings.api_key": "fake-t1-0123456789",
         }
     )
+    # H4: a tenant BYO base_url is validated by the outbound URL policy
+    # (strict/untrusted) — allowlist this synthetic test host so the
+    # happy path doesn't depend on "e" resolving over real DNS.
+    monkeypatch.setenv("D3BS_EGRESS_ALLOW_HOSTS", "e")
     emb = await resolve_tenant_embeddings(
         "t1", creds2, accessor="serve:context", run_id="r-9"  # type: ignore[arg-type]
     )
@@ -142,6 +146,8 @@ async def test_resolver_platform_fallback_and_exfiltration_guard(
     assert emb is not None and emb.llm_managed is True and emb.model == "pm"
 
     # guard: a tenant-controlled base_url never pairs with the platform key
+    # (H4: allowlist this synthetic host — see the BYO test above)
+    monkeypatch.setenv("D3BS_EGRESS_ALLOW_HOSTS", "tenant")
     creds = FakeCreds(
         {"embeddings.base_url": "http://tenant/v1", "embeddings.model": "tm"}
     )
@@ -160,3 +166,40 @@ async def test_resolver_unconfigured_is_none(
         await resolve_tenant_embeddings("t1", FakeCreds({}), accessor="serve:context")  # type: ignore[arg-type]
         is None
     )
+
+
+async def test_resolver_rejects_tenant_ssrf_base_url(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """H4: a tenant embeddings.base_url pointed at the pod's own cloud
+    metadata endpoint is rejected by the outbound URL policy — the
+    resolver treats it as unconfigured (context search falls back to
+    lexical) rather than constructing a client against it."""
+    creds = FakeCreds(
+        {
+            "embeddings.base_url": "https://169.254.169.254/latest/meta-data/",
+            "embeddings.model": "m",
+        }
+    )
+    with caplog.at_level("WARNING"):
+        emb = await resolve_tenant_embeddings(
+            "t1", creds, accessor="serve:context"  # type: ignore[arg-type]
+        )
+    assert emb is None
+    assert any("outbound URL policy" in r.message for r in caplog.records)
+
+
+async def test_resolver_rejects_tenant_loopback_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H4: loopback is exactly as disallowed as the metadata IP for a
+    tenant-supplied base_url — it would point the worker's outbound
+    request at itself, not at anything the tenant controls."""
+    monkeypatch.delenv("D3BS_EGRESS_ALLOW_HOSTS", raising=False)
+    creds = FakeCreds(
+        {"embeddings.base_url": "http://127.0.0.1:9999/v1", "embeddings.model": "m"}
+    )
+    emb = await resolve_tenant_embeddings(
+        "t1", creds, accessor="serve:context"  # type: ignore[arg-type]
+    )
+    assert emb is None

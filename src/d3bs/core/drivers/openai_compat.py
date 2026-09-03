@@ -38,7 +38,9 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 
@@ -67,6 +69,23 @@ _PY_TO_JSON = {str: "string", list: "array", bool: "boolean", float: "number", i
 
 #: short recorder name ("record_context") -> full mcp__d3bs__ name.
 _SHORT_TO_FULL = {short_tool_name(full): full for full in TOOL_MODELS}
+
+
+def _join_api_url(base_url: str, path: str) -> str:
+    """Join ``base_url`` + ``path`` via RFC 3986 resolution (H4).
+
+    ``base_url`` is validated (no query/fragment) at driver construction,
+    but this is the actual defence for the "trailing ``?``" attack: a
+    naive ``f"{base_url}/{path}"`` concatenation lets a base URL ending
+    in ``?`` swallow the appended path into the query string instead of
+    the path, so the request lands back on whatever the base URL alone
+    pointed at (e.g. a cloud metadata credentials listing). ``urljoin``
+    resolves per RFC 3986 §5.3: since ``path`` is a non-empty relative
+    reference, the result's query/fragment always come from ``path``
+    (empty here), never from ``base_url``, regardless of what the base
+    contains.
+    """
+    return urljoin(f"{base_url}/", path.lstrip("/"))
 
 
 def _recorder_tool_def(full_name: str) -> dict[str, Any]:
@@ -223,7 +242,9 @@ class OpenAICompatDriver:
                 body["tool_choice"] = "auto"
             resp = await request_with_retry(
                 lambda: client.post(
-                    f"{self._base_url}/chat/completions", json=body, headers=headers
+                    _join_api_url(self._base_url, "chat/completions"),
+                    json=body,
+                    headers=headers,
                 ),
                 label=f"llm chat {stage.id}",
             )
@@ -312,15 +333,27 @@ class OpenAICompatDriver:
                 ),
             )
         except httpx.HTTPStatusError as e:
+            # H4: the upstream body is attacker-controlled when base_url
+            # points at a server the caller does not own (SSRF) — it must
+            # never reach the tenant-visible StageResult.error. It is used
+            # here ONLY to pick which generic message to return, and is
+            # logged server-side (DEBUG) behind a correlation id an
+            # operator can grep for.
+            status = e.response.status_code
             detail = e.response.text[:300]
+            correlation_id = uuid.uuid4().hex[:12]
+            _log.debug(
+                "llm request failed: stage=%r status=%s correlation_id=%s body=%r",
+                stage.id, status, correlation_id, detail,
+            )
             if "context_length" in detail or "maximum context" in detail:
                 error = (
                     f"LLM request failed: context window exceeded for stage "
                     f"{stage.id!r} (no trim/compaction strategy in the generic "
-                    f"driver yet): {detail}"
+                    f"driver yet) [ref {correlation_id}]"
                 )
             else:
-                error = f"LLM request failed: HTTP {e.response.status_code}: {detail}"
+                error = f"LLM request failed: HTTP {status} [ref {correlation_id}]"
             return StageResult(status="failed", error=error)
         except Exception as e:
             return StageResult(status="failed", error=f"LLM request raised: {e}")

@@ -31,6 +31,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ..core import credentials
+from ..core.urlpolicy import OutboundURLError, validate_outbound_url
 from .auth import require_token
 
 router = APIRouter(dependencies=[Depends(require_token)])
@@ -266,7 +267,7 @@ async def get_connectors(request: Request) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _validate_values(entry: CatalogEntry, values: dict[str, str]) -> None:
+def _validate_values(entry: CatalogEntry, values: dict[str, str], *, mode: str) -> None:
     known = {f.key for f in entry.fields}
     unknown = sorted(set(values) - known)
     if unknown:
@@ -279,6 +280,38 @@ def _validate_values(entry: CatalogEntry, values: dict[str, str]) -> None:
             status_code=422, detail=f"missing required fields: {missing}"
         )
 
+    # H4: every FieldType "url" value is validated against the outbound
+    # URL policy before it is ever stored — the SSRF fix has to live at
+    # write time because both the keyring (web mode) and the tenant
+    # credential store (serve mode) are read back verbatim by code that
+    # makes outbound requests with no validation of its own on the read
+    # side (see build_driver / TenantEmbeddings / the provider clients).
+    #
+    # Trust tier: "serve" mode writes are the authenticated tenant's own
+    # input over the hosted API — always strict/untrusted. "web" mode
+    # writes are the single self-hosted operator's own keyring entry
+    # (equivalent to hand-editing a local config file, e.g. pointing
+    # GitLab/Jira at an internal address on their own network) — treated
+    # as operator-trusted, same tier as `D3BS_LLM_BASE_URL` and an
+    # explicit `--config` YAML file (core/config.py).
+    trusted = mode != "serve"
+    for field_def in entry.fields:
+        if field_def.type != "url":
+            continue
+        raw = values.get(field_def.key, "").strip()
+        if not raw:
+            continue
+        try:
+            values[field_def.key] = validate_outbound_url(
+                raw,
+                purpose=f"{entry.id}.{field_def.key}",
+                trusted_operator_config=trusted,
+            )
+        except OutboundURLError as exc:
+            raise HTTPException(
+                status_code=422, detail=f"{entry.id}.{field_def.key}: {exc}"
+            ) from exc
+
 
 @router.put("/connectors/{connector_id}")
 async def put_connector(
@@ -290,7 +323,7 @@ async def put_connector(
         raise HTTPException(
             status_code=422, detail=entry.notes or "not settable in this mode"
         )
-    _validate_values(entry, body.values)
+    _validate_values(entry, body.values, mode=mode)
 
     if mode == "serve":
         if connector_id == "llm" and body.values.get("provider") == "anthropic":

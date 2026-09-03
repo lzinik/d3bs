@@ -17,13 +17,16 @@ from __future__ import annotations
 
 import logging
 import os
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
+from urllib.parse import urljoin
 
 import httpx
 
 from ..core.http_retry import request_with_retry
 from ..core.log import log_event
+from ..core.urlpolicy import OutboundURLError, validate_outbound_url
 
 if TYPE_CHECKING:
     from .secrets import TenantCredentialStore
@@ -73,7 +76,7 @@ class TenantEmbeddings:
         try:
             resp = await request_with_retry(
                 lambda: client.post(
-                    f"{self._base_url}/embeddings", json=body, headers=headers
+                    urljoin(f"{self._base_url}/", "embeddings"), json=body, headers=headers
                 ),
                 label="embeddings",
             )
@@ -97,9 +100,13 @@ class TenantEmbeddings:
                     _log.exception("embedding usage sink failed")
             return [float(v) for v in vector]
         except httpx.HTTPStatusError as e:
+            # H4: never surface the upstream body — it is attacker-
+            # controlled when base_url is tenant-supplied (SSRF).
+            correlation_id = uuid.uuid4().hex[:12]
             _log.warning(
-                "embedding request failed: HTTP %s: %s",
+                "embedding request failed: HTTP %s correlation_id=%s body=%r",
                 e.response.status_code,
+                correlation_id,
                 e.response.text[:300],
             )
             return None
@@ -142,6 +149,25 @@ async def resolve_tenant_embeddings(
                 tenant_id,
             )
             return None
+        # H4: tenant-supplied — strict, untrusted validation. Same
+        # treatment as a missing model: log and fall back to lexical
+        # search rather than raising, since this runs per-request deep
+        # inside context retrieval, not at a place with a client to
+        # return a 422 to. The credential was already re-checked at
+        # write time (api/connectors.py, `d3bs tenant cred-set`); this
+        # is defense in depth against a value written before that check
+        # existed, or a store mutated out of band.
+        try:
+            base_url = validate_outbound_url(
+                base_url, purpose="embeddings.base_url", trusted_operator_config=False
+            )
+        except OutboundURLError as exc:
+            _log.warning(
+                "tenant %s embeddings.base_url rejected by outbound URL policy: %s",
+                tenant_id,
+                exc,
+            )
+            return None
         return TenantEmbeddings(
             base_url=base_url,
             model=model,
@@ -152,12 +178,22 @@ async def resolve_tenant_embeddings(
     if platform_url:
         # Managed fallback. The platform key is NEVER combined with a
         # tenant base_url (exfiltration guard, same as the LLM path);
-        # the tenant may still pick its own model name.
+        # the tenant may still pick its own model name. This URL is a
+        # deployment env var, not tenant input — trusted.
         platform_model = model or os.environ.get("D3BS_PLATFORM_EMBED_MODEL")
         if not platform_model:
             _log.warning(
                 "D3BS_PLATFORM_EMBED_BASE_URL set without a model "
                 "(D3BS_PLATFORM_EMBED_MODEL) — context search stays lexical"
+            )
+            return None
+        try:
+            platform_url = validate_outbound_url(
+                platform_url, purpose="embeddings.base_url", trusted_operator_config=True
+            )
+        except OutboundURLError as exc:
+            _log.error(
+                "D3BS_PLATFORM_EMBED_BASE_URL rejected by outbound URL policy: %s", exc
             )
             return None
         return TenantEmbeddings(

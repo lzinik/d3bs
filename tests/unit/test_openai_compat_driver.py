@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from d3bs.core.agent_loader import AgentSpec
 from d3bs.core.drivers.openai_compat import OpenAICompatDriver
@@ -359,6 +361,25 @@ async def test_http_error_after_retries_fails_stage() -> None:
     result = await driver(_stage(), _spec(tools=[]), {"ticket": "T"}, None)
     assert result.status == "failed"
     assert result.error is not None and "LLM request failed: HTTP 400" in result.error
+
+
+async def test_http_error_never_leaks_upstream_body(caplog: pytest.LogCaptureFixture) -> None:
+    """H4: the upstream response body is attacker-controlled when
+    base_url points at a server the caller does not own (SSRF) — the
+    generic driver must never echo it into StageResult.error, only log
+    it server-side behind a correlation id the operator can grep for."""
+    secret_marker = "iam/security-credentials/leaked-role-AKIASECRETXYZ"
+    err = httpx.Response(400, text=secret_marker)
+    driver, _ = _driver_with([err])
+    with caplog.at_level("DEBUG", logger="d3bs.core.drivers.openai_compat"):
+        result = await driver(_stage(), _spec(tools=[]), {"ticket": "T"}, None)
+    assert result.status == "failed"
+    assert result.error is not None
+    assert secret_marker not in result.error
+    assert re.fullmatch(r"LLM request failed: HTTP 400 \[ref [0-9a-f]{12}\]", result.error)
+    # the correlation id in the error is greppable in the (server-only) log
+    ref = result.error.rsplit("[ref ", 1)[-1].rstrip("]")
+    assert any(ref in r.message and secret_marker in r.message for r in caplog.records)
 
 
 async def test_context_length_gets_clear_error() -> None:
