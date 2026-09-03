@@ -17,6 +17,16 @@ from d3bs.core.builder_chat import (
 )
 from d3bs.core.pipeline import StageResult
 from d3bs.core.toolcore import SessionTool
+from d3bs.core.workflow.schema import (
+    BACKOFF_SECONDS_CAP,
+    CONDITION_MAX_LEN,
+    MAX_DURATION_CAP_DAYS,
+    MAX_FIRES_CAP,
+    MAX_LLM_CALLS_CAP,
+    MAX_NODE_EXECUTIONS_CAP,
+    NODE_TIMEOUT_SECONDS_CAP,
+    RETRY_MAX_CAP,
+)
 
 from .test_api_auth import TOKEN, make_client, make_runtime_builder  # noqa: F401
 from .test_api_events import _read_frames
@@ -228,6 +238,73 @@ def test_set_workflow_meta_and_provider_check() -> None:
 
     msg = s.set_workflow_meta(SetWorkflowMetaArgs(trigger_provider="bitbucket"))
     assert "bitbucket" in msg and "github" in msg  # alternatives
+
+
+# ---------------------------------------------------------------------------
+#  M2: the copilot's own tool-argument models enforce the same numeric
+#  ceilings as the workflow schema, with a repair-bounce message — a
+#  bad value never has to round-trip through validate_graph to be caught.
+# ---------------------------------------------------------------------------
+
+
+def test_update_node_caps_retry_backoff_and_timeout() -> None:
+    from pydantic import ValidationError
+
+    from d3bs.core.builder_chat import UpdateNodeArgs
+
+    UpdateNodeArgs(
+        id="check", retry_max=RETRY_MAX_CAP, retry_backoff_seconds=BACKOFF_SECONDS_CAP,
+        timeout_seconds=NODE_TIMEOUT_SECONDS_CAP,
+    )
+    with pytest.raises(ValidationError):
+        UpdateNodeArgs(id="check", retry_max=RETRY_MAX_CAP + 1)
+    with pytest.raises(ValidationError):
+        UpdateNodeArgs(id="check", retry_backoff_seconds=BACKOFF_SECONDS_CAP + 1)
+    with pytest.raises(ValidationError):
+        UpdateNodeArgs(id="check", timeout_seconds=NODE_TIMEOUT_SECONDS_CAP + 1)
+
+
+def test_connect_and_update_edge_cap_max_fires_and_if_length() -> None:
+    from pydantic import ValidationError
+
+    from d3bs.core.builder_chat import ConnectEdgeArgs, UpdateEdgeArgs
+
+    ConnectEdgeArgs.model_validate({"from": "a", "to": "b", "max_fires": MAX_FIRES_CAP})
+    with pytest.raises(ValidationError):
+        ConnectEdgeArgs.model_validate({"from": "a", "to": "b", "max_fires": MAX_FIRES_CAP + 1})
+    with pytest.raises(ValidationError):
+        ConnectEdgeArgs.model_validate(
+            {"from": "a", "to": "b", "if": "x" * (CONDITION_MAX_LEN + 1)}
+        )
+    with pytest.raises(ValidationError):
+        UpdateEdgeArgs(index=0, max_fires=MAX_FIRES_CAP + 1)
+
+
+def test_set_workflow_meta_args_rejects_out_of_range_limits() -> None:
+    from pydantic import ValidationError
+
+    from d3bs.core.builder_chat import SetWorkflowMetaArgs
+
+    SetWorkflowMetaArgs(limits={"max_node_executions": MAX_NODE_EXECUTIONS_CAP})
+    with pytest.raises(ValidationError, match="max_node_executions"):
+        SetWorkflowMetaArgs(limits={"max_node_executions": MAX_NODE_EXECUTIONS_CAP + 1})
+    with pytest.raises(ValidationError, match="max_llm_calls"):
+        SetWorkflowMetaArgs(limits={"max_llm_calls": MAX_LLM_CALLS_CAP + 1})
+    with pytest.raises(ValidationError, match=f"{MAX_DURATION_CAP_DAYS}d cap"):
+        SetWorkflowMetaArgs(limits={"max_duration": f"{MAX_DURATION_CAP_DAYS + 1}d"})
+
+
+async def test_set_workflow_meta_tool_bounces_out_of_range_limits() -> None:
+    """The SAME cap, surfaced as the standard tool-result repair bounce —
+    an LLM turn sees this without ever calling validate_graph."""
+    s = _session()
+    tools = {t.name: t for t in build_graph_tools(s)}
+    bounce = await tools["set_workflow_meta"].execute(
+        {"limits": {"max_llm_calls": MAX_LLM_CALLS_CAP + 1}}
+    )
+    assert "Invalid arguments" in bounce
+    assert "max_llm_calls" in bounce
+    assert s.doc["limits"]["max_llm_calls"] == 5  # unchanged — rejected, not clamped in place
 
 
 def test_get_graph_and_validate_graph() -> None:

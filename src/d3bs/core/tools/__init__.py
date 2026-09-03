@@ -399,6 +399,13 @@ class CIDiagnosisArgs(BaseModel):
         return _reject_dangerous_provider_text("summary", v)
 
 
+#: M9 hard ceiling: `execute_run_tests` (toolcore.py) additionally clamps
+#: to this in case the field bound below is ever bypassed (e.g. a caller
+#: constructing `RunTestsArgs` directly rather than through
+#: `validate_tool_args`).
+RUN_TESTS_TIMEOUT_CAP_SECONDS = 1800.0
+
+
 class RunTestsArgs(BaseModel):
     """Arguments to `run_tests`."""
 
@@ -409,7 +416,10 @@ class RunTestsArgs(BaseModel):
             "(auto-detected: pytest, npm test, cargo test, etc.)."
         ),
     )
-    timeout_seconds: float = Field(default=300.0)
+    timeout_seconds: float = Field(
+        default=300.0, gt=0, le=RUN_TESTS_TIMEOUT_CAP_SECONDS,
+        description=f"Exec timeout, up to {RUN_TESTS_TIMEOUT_CAP_SECONDS:.0f}s.",
+    )
 
 
 # ----------------------------------------------------------------------------

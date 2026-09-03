@@ -109,3 +109,55 @@ def test_cache_is_bounded() -> None:
         _eval(f"1 + {i} > 0")
     size_after, _ = conditions.cache_info()
     assert size_after <= cap
+
+
+# ---------------------------------------------------------------------------
+#  M1: mutation, oversized-op, and range attacks are refused, not silently
+#  false and not slow — never confused with an ordinary falsy result.
+# ---------------------------------------------------------------------------
+
+
+def test_mutation_attempt_is_refused_not_silently_true() -> None:
+    trigger = {"x": "original"}
+    with pytest.raises(ConditionError):
+        _eval("trigger.update({'x': 'pwned'}) is none", trigger=trigger)
+    # the crux of M1: the sandbox refusing the call must not have let the
+    # mutation happen anyway before raising.
+    assert trigger == {"x": "original"}
+
+
+def test_oversized_string_multiply_refused() -> None:
+    with pytest.raises(ConditionError, match=r"\*"):
+        _eval("('a' * 10**10) == 'x'")
+
+
+def test_oversized_list_concat_refused() -> None:
+    with pytest.raises(ConditionError, match=r"\+"):
+        _eval("(['a']*3 + ['b']*70000) == []")
+
+
+def test_huge_exponent_refused_fast() -> None:
+    import time
+
+    t0 = time.monotonic()
+    with pytest.raises(ConditionError, match=r"\*\*"):
+        _eval("2 ** 2000000000 > 1")
+    # must never actually attempt the computation
+    assert time.monotonic() - t0 < 1.0
+
+
+def test_range_is_capped_below_jinjas_own_default() -> None:
+    with pytest.raises(ConditionError, match="range"):
+        _eval("(range(10**9) | length) > 0")
+
+
+def test_ordinary_comparisons_and_boolean_logic_unchanged() -> None:
+    assert _eval("nodes.check.status == 'ok' and nodes.check.outputs.ci_status == 'failed'") is True
+    assert _eval("nodes.check.outputs.mr_state in ['opened', 'draft'] or false") is True
+    assert _eval("$nodes.check.status == 'failed'") is False
+
+
+def test_namespace_and_generation_globals_removed() -> None:
+    for expr in ("namespace(x=1)", "lipsum()", "cycler(1, 2)", "joiner()"):
+        with pytest.raises(ConditionError):
+            _eval(expr)

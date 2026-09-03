@@ -201,6 +201,60 @@ async def test_conditional_routing_picks_true_edge() -> None:
     assert left == [] and right == [{}]
 
 
+# ---------------------------------------------------------------------------
+#  M1: condition errors (sandbox refusal / timeout) escalate edge
+#  evaluation loudly — never a silent `False` routing decision.
+# ---------------------------------------------------------------------------
+
+
+async def test_condition_sandbox_refusal_fails_run_not_silently_false() -> None:
+    engine, _, registry, _, _ = _engine()
+    _register_recorder(registry, "probe")
+    doc = {
+        "workflow": "cond-refusal",
+        "nodes": [{"id": "probe", "type": "action", "action": "probe"}],
+        "edges": [
+            # a condition the sandbox refuses at evaluation time (not
+            # compile time): oversized `*`, M1.
+            {"from": "probe", "to": "done", "if": "('a' * 10**10) == 'x'"},
+        ],
+        "limits": _limits(),
+    }
+    _, handle = await _run(engine, doc)
+    assert handle.status == "failed"
+    assert handle.reason is not None
+    assert handle.reason.startswith("condition_error:probe->done[0]")
+
+
+async def test_condition_timeout_fails_run_not_silently_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as time_mod
+
+    import d3bs.core.workflow.engine as engine_mod
+
+    def _slow_eval(expr: str, *, trigger: Any, nodes: Any, run: Any) -> bool:
+        time_mod.sleep(0.2)
+        return True
+
+    monkeypatch.setattr(engine_mod, "evaluate_condition", _slow_eval)
+    monkeypatch.setattr(engine_mod, "_CONDITION_TIMEOUT_SECONDS", 0.02)
+
+    engine, _, registry, _, _ = _engine()
+    _register_recorder(registry, "probe")
+    doc = {
+        "workflow": "cond-timeout",
+        "nodes": [{"id": "probe", "type": "action", "action": "probe"}],
+        "edges": [{"from": "probe", "to": "done", "if": "true"}],
+        "limits": _limits(),
+    }
+    _, handle = await _run(engine, doc)
+    assert handle.status == "failed"
+    assert handle.reason is not None
+    assert handle.reason.startswith("condition_error:probe->done[0]")
+    assert "exceeded" in handle.reason
+
+
 async def test_fan_out_runs_both_branches_and_or_join_coalesces() -> None:
     engine, store, registry, _, _ = _engine()
     _register_recorder(registry, "split")
@@ -471,6 +525,26 @@ async def test_llm_cap_counts_retries_and_escalates() -> None:
     _, handle = await _run(engine, doc)
     assert handle.status == "escalated"
     assert handle.reason == "limit_breached:max_llm_calls"
+    assert len(runner.calls) == 3  # 4th attempt never reached the runner
+
+
+async def test_retry_attempts_count_toward_max_node_executions() -> None:
+    """M2: a hot-retrying node's later attempts pay into
+    max_node_executions too, not just max_llm_calls — otherwise
+    `retry.max=9` could keep re-invoking a node well past the run's own
+    execution budget within ONE `_execute_with_retry` call."""
+    engine, _, _, runner, _ = _engine()
+    runner.script["chatty"] = [_failed("x")] * 10
+    doc = {
+        "workflow": "execcap",
+        "nodes": [{"id": "chatty", "type": "agent", "agent": "c", "retry": {"max": 9}}],
+        "edges": [{"from": "chatty", "to": "done"}],
+        # max_llm_calls generously high so max_node_executions trips first.
+        "limits": _limits(max_node_executions=3, max_llm_calls=100),
+    }
+    _, handle = await _run(engine, doc)
+    assert handle.status == "escalated"
+    assert handle.reason == "limit_breached:max_node_executions"
     assert len(runner.calls) == 3  # 4th attempt never reached the runner
 
 
