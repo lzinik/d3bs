@@ -723,7 +723,24 @@ async def test_heartbeat_cancels_an_active_drive(
         cancel_store = PostgresWorkflowStore(pg_dsn)
         await cancel_store.init()
         new_status = await cancel_store.request_cancel(run_id, reason="cancelled:test")
-        assert new_status == "running"  # a worker is driving it; flag only
+        # `request_cancel`'s returned status is a SNAPSHOT the instant the
+        # flag lands — 'running' here, since a live driver (not a parked
+        # row) owns this run and must notice the flag cooperatively. On a
+        # loaded/instrumented machine (reproduced in CI on PR #65's
+        # coverage-enabled Postgres leg) the heartbeat's own poll of
+        # `cancel_requested` can win the race and finalize the run to
+        # 'cancelled' before this coroutine even resumes past the
+        # `await` above — an implementation-timing snapshot, not part of
+        # the contract. What the contract actually promises: the flag
+        # landed on a live run (`new_status is not None`, i.e. the
+        # `UPDATE ... WHERE status IN ('running','parked')` matched) and
+        # is durably set; the DURABLE end state — the run reaching
+        # 'cancelled' — is asserted below via a bounded poll, not here.
+        assert new_status is not None
+        flag = await pool.fetchval(
+            "SELECT cancel_requested FROM workflow_runs WHERE run_id = $1", run_id
+        )
+        assert flag is True
 
         async def _wait_cancelled() -> str | None:
             while True:
