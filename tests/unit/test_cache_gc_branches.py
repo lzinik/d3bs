@@ -1,9 +1,14 @@
-"""Branch-coverage tests for `core.cache.gc`.
+"""Tests for `core.cache.gc`: parse_duration, measure_cache, clean_cache.
 
-The existing `test_security_hardening.py` covers the happy paths
-(parse_duration, measure_cache, basic clean_cache). This file fills in
-the harder-to-reach branches:
+Originally two files: this one had the branch coverage (the harder-to-reach
+paths below), while the happy paths (parse_duration, measure_cache, basic
+clean_cache) lived in test_security_hardening.py. Merged into one file here
+as part of the Phase 4.4 / M22 test-file fold — same module under test, no
+reason to keep them split.
 
+  - `parse_duration` — unit format parsing + rejections
+  - `measure_cache` / `clean_cache` happy paths (profiles + contexts tiers,
+    dry-run, older-than, tier filter, symlink-escape safety)
   - Clone-tier sweep: HEAD-mtime path, dry-run path, locked-clone skip
   - `_safe_rmtree` path-escape protection (dir + file)
   - `measure_cache` with a populated clones tier
@@ -28,6 +33,7 @@ from d3bs.core.cache.gc import (
     _safe_rmtree,
     clean_cache,
     measure_cache,
+    parse_duration,
 )
 from d3bs.core.cache.locks import LockTimeoutError
 
@@ -277,3 +283,146 @@ def test_clean_report_defaults() -> None:
     assert r.bytes_freed == 0
     assert r.entries_removed == 0
     assert r.skipped == []
+
+
+# ===========================================================================
+#  parse_duration (round-2 audit)
+#  (folded from test_security_hardening.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+class TestParseDuration:
+    def test_seconds(self) -> None:
+        assert parse_duration("90s") == 90.0
+
+    def test_minutes(self) -> None:
+        assert parse_duration("5m") == 300.0
+
+    def test_hours(self) -> None:
+        assert parse_duration("2h") == 7200.0
+
+    def test_days(self) -> None:
+        assert parse_duration("30d") == 30 * 86400.0
+
+    def test_weeks(self) -> None:
+        assert parse_duration("1w") == 604800.0
+
+    def test_rejects_unitless(self) -> None:
+        with pytest.raises(ValueError):
+            parse_duration("30")
+
+    def test_rejects_negative(self) -> None:
+        with pytest.raises(ValueError):
+            parse_duration("-3d")
+
+    def test_rejects_unknown_unit(self) -> None:
+        with pytest.raises(ValueError):
+            parse_duration("3y")
+
+    def test_rejects_empty(self) -> None:
+        with pytest.raises(ValueError):
+            parse_duration("")
+
+
+# ===========================================================================
+#  measure_cache / clean_cache happy paths (round-2 audit)
+#  (folded from test_security_hardening.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+async def test_measure_cache_empty(tmp_path: Path) -> None:
+    stats = measure_cache(cache_root_override=tmp_path)
+    assert stats.total_bytes == 0
+    assert stats.total_entries == 0
+
+
+async def test_clean_cache_all(tmp_path: Path) -> None:
+    # Lay down a fake cache layout
+    profiles = tmp_path / "profiles" / "host" / "ns"
+    profiles.mkdir(parents=True)
+    (profiles / "repo.json").write_text('{"v": 1}')
+
+    contexts = tmp_path / "contexts" / "host" / "ns" / "repo"
+    contexts.mkdir(parents=True)
+    (contexts / "TICK-1.json").write_text('{"v": 1}')
+
+    report = await clean_cache(policy="all", cache_root_override=tmp_path)
+    assert report.entries_removed == 2
+    assert report.bytes_freed > 0
+    assert not (profiles / "repo.json").exists()
+    assert not (contexts / "TICK-1.json").exists()
+
+
+async def test_clean_cache_dry_run_does_not_delete(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles" / "host"
+    profiles.mkdir(parents=True)
+    f = profiles / "x.json"
+    f.write_text('{"v": 1}')
+
+    report = await clean_cache(policy="all", cache_root_override=tmp_path, dry_run=True)
+    assert report.entries_removed == 1
+    assert f.exists()  # untouched
+
+
+async def test_clean_cache_older_than(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    profiles.mkdir(parents=True)
+
+    fresh = profiles / "fresh.json"
+    fresh.write_text("{}")
+
+    old = profiles / "old.json"
+    old.write_text("{}")
+    # Backdate "old" by 10 days
+    ten_days_ago = time.time() - 10 * 86400
+    os.utime(old, (ten_days_ago, ten_days_ago))
+
+    # Cutoff: 5 days. Only "old" should go.
+    report = await clean_cache(
+        policy="older-than",
+        older_than_seconds=5 * 86400,
+        cache_root_override=tmp_path,
+    )
+    assert report.entries_removed == 1
+    assert fresh.exists()
+    assert not old.exists()
+
+
+async def test_clean_cache_tier_filter(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    profiles.mkdir(parents=True)
+    (profiles / "p.json").write_text("{}")
+
+    contexts = tmp_path / "contexts"
+    contexts.mkdir(parents=True)
+    (contexts / "c.json").write_text("{}")
+
+    # Only clean profiles
+    report = await clean_cache(
+        policy="all",
+        tiers=["profiles"],
+        cache_root_override=tmp_path,
+    )
+    assert report.entries_removed == 1
+    assert not (profiles / "p.json").exists()
+    assert (contexts / "c.json").exists()
+
+
+async def test_clean_cache_refuses_to_escape_root(tmp_path: Path) -> None:
+    # Even if a symlink in the cache points outside, we should not follow it
+    # and delete the target. This is the safety property.
+    profiles = tmp_path / "profiles"
+    profiles.mkdir(parents=True)
+
+    outside = tmp_path.parent / "should_survive.txt"
+    outside.write_text("important")
+
+    sneaky = profiles / "sneaky.json"
+    try:
+        sneaky.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks not supported on this filesystem")
+
+    await clean_cache(policy="all", cache_root_override=tmp_path)
+    # The symlink can be removed; the actual outside file must stay.
+    assert outside.exists()

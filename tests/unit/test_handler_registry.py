@@ -25,7 +25,7 @@ class _StubSandbox(Sandbox):
     async def start(self) -> str:
         return "cid"
 
-    async def exec(self, command: str, timeout: float = 60.0, env=None) -> ExecResult:  # noqa: ARG002
+    async def exec(self, command: str, timeout: float = 60.0, env=None) -> ExecResult:
         return ExecResult(0, "", "")
 
     def workspace_path(self) -> str:
@@ -221,3 +221,39 @@ def test_structural_hooks_dedupes_against_declared_handlers() -> None:
 def test_structural_hooks_bash_without_sandbox_raises() -> None:
     with pytest.raises(ConfigError, match="requires a sandbox"):
         build_structural_hooks(["Bash"], RuntimeContext(sandbox=None))
+
+
+# ===========================================================================
+#  Slice-2 audit sanity — full BUILTIN_AGENTS hook whitelist still binds
+#  (folded from test_audit_fixes.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+def test_all_builtin_agents_reference_known_handlers() -> None:
+    """Every handler referenced by a built-in agent must resolve.
+
+    This catches the class of typo where a default prompt references a
+    handler name we later renamed or removed.
+    """
+    from d3bs.agents import BUILTIN_AGENTS
+
+    sandbox = _StubSandbox()
+    for name, defaults in BUILTIN_AGENTS.items():
+        for event, refs in (defaults.get("hooks") or {}).items():
+            for ref in refs:
+                handler_name = ref["handler"] if isinstance(ref, dict) else ref.handler
+                assert handler_name in HANDLER_REGISTRY, (
+                    f"Built-in agent {name!r} references unknown handler "
+                    f"{handler_name!r}"
+                )
+                # Also ensure factory binding works against a stub sandbox.
+                build_hooks(
+                    AgentSpec(
+                        name=name,
+                        description="t",
+                        prompt="p",
+                        tools=list(defaults.get("tools", [])),
+                        hooks={event: [HookRef(**ref) if isinstance(ref, dict) else ref]},
+                    ),
+                    RuntimeContext(sandbox=sandbox),
+                )

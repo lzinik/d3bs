@@ -22,7 +22,7 @@ from d3bs.core.webhooks.jira_handler import (
     JiraWebhookError,
     parse_jira_webhook,
 )
-from d3bs.core.webhooks.server import create_webhook_app
+from d3bs.core.webhooks.server import DaemonStartupError, create_webhook_app
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -379,3 +379,118 @@ class TestWebhookServer:
             headers={"Content-Type": "application/json"},
         )
         assert resp.status_code == 401
+
+
+# ===========================================================================
+#  Daemon: fail-secure on missing webhook_secret + Bearer gate on /status +
+#  /health degradation signalling from the worker pool
+#  (folded from test_security_hardening.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+def _config_with(provider_name: str, secret: str | None):
+    """Build a minimal DevflowConfig with one provider and a given secret."""
+    from d3bs.core.config import DevflowConfig, ProviderConfig
+
+    auth = {"type": "bearer", "token": "tok"}
+    return DevflowConfig(
+        providers={
+            provider_name: ProviderConfig(
+                url="https://example.com",
+                auth=auth,
+                webhook_secret=secret,
+            )
+        },
+    )
+
+
+class TestDaemonSecurity:
+    def test_refuses_to_start_without_jira_webhook_secret(self) -> None:
+        cfg = _config_with("jira", "")
+        with pytest.raises(DaemonStartupError, match="webhook_secret is empty"):
+            create_webhook_app(cfg, AsyncioEventQueue(), IdempotencyStore(":memory:"))
+
+    def test_refuses_to_start_without_gitlab_webhook_secret(self) -> None:
+        cfg = _config_with("gitlab", None)
+        with pytest.raises(DaemonStartupError, match="webhook_secret is empty"):
+            create_webhook_app(cfg, AsyncioEventQueue(), IdempotencyStore(":memory:"))
+
+    def test_starts_when_secrets_are_set(self) -> None:
+        cfg = _config_with("jira", "topsecret")
+        app = create_webhook_app(cfg, AsyncioEventQueue(), IdempotencyStore(":memory:"))
+        assert app is not None
+
+    def test_status_requires_bearer_when_api_token_is_set(self, monkeypatch) -> None:
+        monkeypatch.setenv("D3BS_DAEMON_API_TOKEN", "shhh")
+        cfg = _config_with("jira", "topsecret")
+        app = create_webhook_app(cfg, AsyncioEventQueue(), IdempotencyStore(":memory:"))
+        client = TestClient(app)
+
+        # No header → 401
+        r = client.get("/status")
+        assert r.status_code == 401
+
+        # Wrong token → 401
+        r = client.get("/status", headers={"Authorization": "Bearer wrong"})
+        assert r.status_code == 401
+
+        # Correct token → 200
+        r = client.get("/status", headers={"Authorization": "Bearer shhh"})
+        assert r.status_code == 200
+
+    def test_status_open_when_no_api_token_set(self, monkeypatch) -> None:
+        monkeypatch.delenv("D3BS_DAEMON_API_TOKEN", raising=False)
+        cfg = _config_with("jira", "topsecret")
+        app = create_webhook_app(cfg, AsyncioEventQueue(), IdempotencyStore(":memory:"))
+        client = TestClient(app)
+        r = client.get("/status")
+        assert r.status_code == 200
+
+    def test_health_is_public_even_with_api_token(self, monkeypatch) -> None:
+        monkeypatch.setenv("D3BS_DAEMON_API_TOKEN", "shhh")
+        cfg = _config_with("jira", "topsecret")
+        app = create_webhook_app(cfg, AsyncioEventQueue(), IdempotencyStore(":memory:"))
+        client = TestClient(app)
+        r = client.get("/health")
+        assert r.status_code == 200
+
+    def test_health_reports_degraded_when_workers_dead(self, monkeypatch) -> None:
+        monkeypatch.delenv("D3BS_DAEMON_API_TOKEN", raising=False)
+
+        class _FakePool:
+            expected_workers = 3
+            stopped = False
+
+            def live_workers(self) -> int:
+                return 1  # 2 of 3 dead
+
+        cfg = _config_with("jira", "topsecret")
+        app = create_webhook_app(
+            cfg, AsyncioEventQueue(), IdempotencyStore(":memory:"), worker_pool=_FakePool()
+        )
+        client = TestClient(app)
+        r = client.get("/health")
+        assert r.status_code == 503
+        body = r.json()
+        assert body["status"] == "degraded"
+        assert body["workers_live"] == 1
+        assert body["workers_expected"] == 3
+
+    def test_health_ok_when_all_workers_alive(self, monkeypatch) -> None:
+        monkeypatch.delenv("D3BS_DAEMON_API_TOKEN", raising=False)
+
+        class _FakePool:
+            expected_workers = 3
+            stopped = False
+
+            def live_workers(self) -> int:
+                return 3
+
+        cfg = _config_with("jira", "topsecret")
+        app = create_webhook_app(
+            cfg, AsyncioEventQueue(), IdempotencyStore(":memory:"), worker_pool=_FakePool()
+        )
+        client = TestClient(app)
+        r = client.get("/health")
+        assert r.status_code == 200
+        assert r.json()["status"] == "ok"

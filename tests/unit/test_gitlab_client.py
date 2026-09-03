@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 import httpx
@@ -13,7 +14,7 @@ from d3bs.core.providers import RepoRef, ReviewComment
 from d3bs.core.providers.gitlab import GitLabClient
 
 
-def _make_client(handler) -> GitLabClient:  # noqa: ANN001
+def _make_client(handler) -> GitLabClient:
     cfg = ProviderConfig(
         url="https://gitlab.example.com",
         auth=AuthConfig(type="token", token="glpat-abc"),
@@ -128,7 +129,7 @@ async def test_find_mr_by_source_branch_returns_match() -> None:
 
 
 async def test_find_mr_by_source_branch_returns_none_when_absent() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=[])
 
     gc = _make_client(handler)
@@ -139,7 +140,7 @@ async def test_find_mr_by_source_branch_returns_none_when_absent() -> None:
 async def test_find_mr_by_source_branch_rejects_invalid_branch() -> None:
     from d3bs.core.providers import ProviderError
 
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("should never reach the network")
 
     gc = _make_client(handler)
@@ -150,7 +151,7 @@ async def test_find_mr_by_source_branch_rejects_invalid_branch() -> None:
 async def test_find_mr_by_source_branch_refuses_host_mismatch() -> None:
     from d3bs.core.providers import ProviderError
 
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("should never reach the network")
 
     gc = _make_client(handler)
@@ -270,7 +271,7 @@ async def test_list_review_comments_includes_resolved_when_asked() -> None:
         }
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=discussions, headers={"X-Next-Page": ""})
 
     gc = _make_client(handler)
@@ -574,7 +575,7 @@ async def test_member_role_by_id_developer_is_member() -> None:
 
 
 async def test_member_role_by_id_guest_is_non_member() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"id": 7, "username": "alice", "access_level": 10})
 
     gc = _make_client(handler)
@@ -582,7 +583,7 @@ async def test_member_role_by_id_guest_is_non_member() -> None:
 
 
 async def test_member_role_by_id_404_is_non_member() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(404, json={"message": "404 Not found"})
 
     gc = _make_client(handler)
@@ -608,7 +609,7 @@ async def test_member_role_by_username_searches_members_all() -> None:
 
 
 async def test_member_role_by_username_not_found_is_non_member() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=[{"id": 1, "username": "someone-else", "access_level": 40}])
 
     gc = _make_client(handler)
@@ -616,7 +617,7 @@ async def test_member_role_by_username_not_found_is_non_member() -> None:
 
 
 async def test_member_role_network_failure_returns_none() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("boom")
 
     gc = _make_client(handler)
@@ -628,10 +629,43 @@ async def test_member_role_network_failure_returns_none() -> None:
 async def test_member_role_refuses_host_mismatch() -> None:
     from d3bs.core.providers import ProviderError
 
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("should never reach the network")
 
     gc = _make_client(handler)
     evil_repo = RepoRef(host="evil.example.com", namespace="a", name="b")
     with pytest.raises(ProviderError):
         await gc.member_role(evil_repo, 1)
+
+
+# ===========================================================================
+#  S6 (round-2 audit) — git-clone subprocess env excludes attacker-
+#  controlled vars (GIT_SSH_COMMAND, GIT_PROXY_COMMAND, ...)
+#  (folded from test_audit_round2.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+def test_s6_git_env_excludes_attacker_controlled_vars() -> None:
+    from d3bs.core.providers.gitlab import _minimal_git_env
+
+    # Poison the ambient env.
+    saved = {}
+    for k in ("GIT_SSH_COMMAND", "GIT_PROXY_COMMAND", "GIT_EDITOR", "GIT_PAGER"):
+        saved[k] = os.environ.get(k)
+        os.environ[k] = f"EVIL-{k}"
+    try:
+        env = _minimal_git_env()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    # None of the dangerous vars survive.
+    for dangerous in ("GIT_SSH_COMMAND", "GIT_PROXY_COMMAND", "GIT_EDITOR", "GIT_PAGER"):
+        assert dangerous not in env, f"{dangerous} must be filtered out"
+    # GIT_TERMINAL_PROMPT forced to 0.
+    assert env.get("GIT_TERMINAL_PROMPT") == "0"
+    # PATH still present.
+    assert "PATH" in env

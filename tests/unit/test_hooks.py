@@ -20,7 +20,8 @@ from pathlib import Path
 import pytest
 
 from d3bs.core.drivers.native_tools import check_workspace_containment
-from d3bs.core.hooks import guard_file_tools_to_workspace
+from d3bs.core.hooks import guard_file_tools_to_workspace, route_bash_to_sandbox
+from d3bs.core.sandbox import ExecResult, Sandbox
 
 
 class _FakeSandbox:
@@ -134,3 +135,124 @@ def test_native_containment_allows_normal_workspace_file(tmp_path: Path) -> None
     ws = _make_workspace(tmp_path)
     deny = check_workspace_containment("Read", {"file_path": "src/a.py"}, str(ws))
     assert deny is None
+
+
+# ===========================================================================
+#  S9 (round-2 audit) — hook hardening: reject non-string/None Bash
+#  commands outright, and require a recognisable target path before
+#  letting a file tool through (Grep with no `path` is the one legitimate
+#  no-target case — it falls back to cwd).
+#  (folded from test_audit_round2.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+class _HooksStub(Sandbox):
+    async def start(self) -> str:
+        return "cid"
+
+    async def exec(self, command, timeout=60.0, env=None):
+        return ExecResult(0, "", "")
+
+    def workspace_path(self) -> str:
+        return "/tmp/ws"
+
+    @property
+    def container_id(self) -> str | None:
+        return "abcdef123456"
+
+    async def destroy(self) -> None:
+        pass
+
+
+async def test_s9a_bash_hook_denies_non_string_command() -> None:
+    hook = route_bash_to_sandbox(_HooksStub())
+    out = await hook(
+        {"tool_name": "Bash", "tool_input": {"command": ["rm", "-rf", "/"]}},
+        "tid",
+        None,
+    )
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "must be a string" in out["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+async def test_s9a_bash_hook_denies_none_command() -> None:
+    hook = route_bash_to_sandbox(_HooksStub())
+    out = await hook(
+        {"tool_name": "Bash", "tool_input": {"command": None}},
+        "tid",
+        None,
+    )
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+async def test_s9b_file_guard_denies_targetless_read() -> None:
+    hook = guard_file_tools_to_workspace(_HooksStub())
+    out = await hook(
+        {"tool_name": "Read", "tool_input": {}},  # no file_path/path/notebook_path
+        "tid",
+        None,
+    )
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "recognisable target path" in out["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+async def test_s9b_file_guard_allows_grep_without_path() -> None:
+    """Grep with no `path` falls back to cwd (which the SDK sets to
+    workspace), so it's safe to pass through."""
+    hook = guard_file_tools_to_workspace(_HooksStub())
+    out = await hook(
+        {"tool_name": "Grep", "tool_input": {"pattern": "TODO"}},
+        "tid",
+        None,
+    )
+    # Pass-through ({} response).
+    assert out == {}
+
+
+# ===========================================================================
+#  Workspace guard — Glob/Grep relative-path resolution (round-2 audit)
+#  (folded from test_security_hardening.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+async def test_glob_with_absolute_outside_path_denied(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    sb = _FakeSandbox(str(workspace))
+    hook = guard_file_tools_to_workspace(sb)
+
+    out = await hook(
+        {"tool_name": "Glob", "tool_input": {"path": "/etc"}},
+        "tool-id",
+        None,
+    )
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+async def test_grep_with_relative_dot_dot_path_denied(tmp_path: Path) -> None:
+    workspace = tmp_path / "wks"
+    workspace.mkdir()
+    sb = _FakeSandbox(str(workspace))
+    hook = guard_file_tools_to_workspace(sb)
+
+    out = await hook(
+        {"tool_name": "Grep", "tool_input": {"path": "../escape"}},
+        "tool-id",
+        None,
+    )
+    # '../escape' relative to workspace resolves to tmp_path/escape — outside
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+async def test_grep_with_relative_inside_path_allowed(tmp_path: Path) -> None:
+    workspace = tmp_path / "wks"
+    (workspace / "src").mkdir(parents=True)
+    sb = _FakeSandbox(str(workspace))
+    hook = guard_file_tools_to_workspace(sb)
+
+    out = await hook(
+        {"tool_name": "Grep", "tool_input": {"path": "src"}},
+        "tool-id",
+        None,
+    )
+    assert out == {}

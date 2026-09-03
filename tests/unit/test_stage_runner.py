@@ -34,7 +34,7 @@ class _StubSandbox(Sandbox):
     async def start(self) -> str:
         return "cid"
 
-    async def exec(self, command: str, timeout: float = 60.0, env=None) -> ExecResult:  # noqa: ARG002
+    async def exec(self, command: str, timeout: float = 60.0, env=None) -> ExecResult:
         return ExecResult(0, "", "")
 
     def workspace_path(self) -> str:
@@ -86,7 +86,7 @@ def _agent_spec(hooks: dict | None = None, tools: list[str] | None = None) -> Ag
 
 
 async def test_success_path_returns_ok_with_empty_outputs() -> None:
-    async def fake_query(*, prompt: str, options) -> Any:  # noqa: ARG001
+    async def fake_query(*, prompt: str, options) -> Any:
         yield _result_msg(is_error=False)
 
     runner = DefaultStageRunner(sdk_query=fake_query)
@@ -103,7 +103,7 @@ async def test_success_path_returns_ok_with_empty_outputs() -> None:
 async def test_assistant_text_is_opt_in() -> None:
     """include_assistant_text=True must surface the LLM's free-form text."""
 
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         from claude_agent_sdk import AssistantMessage, TextBlock
 
         yield AssistantMessage(
@@ -130,7 +130,7 @@ async def test_timeout_from_agent_spec_fails_cleanly() -> None:
         timeout_seconds=0.05,  # 50ms
     )
 
-    async def slow_query(*, prompt, options):  # noqa: ARG001
+    async def slow_query(*, prompt, options):
         await asyncio.sleep(1.0)  # way past the timeout
         yield _result_msg()
 
@@ -141,7 +141,7 @@ async def test_timeout_from_agent_spec_fails_cleanly() -> None:
 
 
 async def test_no_agent_spec_returns_failed() -> None:
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         yield _result_msg()
         return
 
@@ -153,7 +153,7 @@ async def test_no_agent_spec_returns_failed() -> None:
 
 
 async def test_sdk_query_raises_is_captured_as_failure() -> None:
-    async def raising_query(*, prompt, options):  # noqa: ARG001
+    async def raising_query(*, prompt, options):
         raise RuntimeError("SDK exploded")
         yield  # pragma: no cover — unreachable, but makes it a generator
 
@@ -167,7 +167,7 @@ async def test_sdk_query_raises_is_captured_as_failure() -> None:
 
 
 async def test_is_error_result_propagates_as_failure() -> None:
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         yield _result_msg(is_error=True)
 
     runner = DefaultStageRunner(sdk_query=fake_query)
@@ -191,7 +191,7 @@ async def test_hook_binding_error_without_sandbox_returns_failed() -> None:
         tools=[],
     )
 
-    async def fake_query(*, prompt, options):  # noqa: ARG001 — not reached
+    async def fake_query(*, prompt, options):
         yield _result_msg()
         return
 
@@ -210,7 +210,7 @@ async def test_unknown_handler_name_is_rejected() -> None:
         tools=[],
     )
 
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         yield _result_msg()
         return
 
@@ -234,7 +234,7 @@ async def test_tool_call_capture_flows_into_stage_result(monkeypatch) -> None:
 
     monkeypatch.setattr(sr, "build_tool_server", intercept_build)
 
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         # Simulate the LLM having just called record_ticket_analysis — the
         # SDK would normally route that through our tool server; here we
         # write directly into the capture the runner made.
@@ -272,7 +272,7 @@ async def test_escalation_captured_terminates_stage_as_escalated(monkeypatch) ->
 
     monkeypatch.setattr(sr, "build_tool_server", intercept_build)
 
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         cap = captured_ref["cap"]
         cap.escalation = EscalationArgs(
             reason="asked to disable auth — refusing", severity="high"
@@ -296,7 +296,7 @@ async def test_options_pass_through_agent_spec_fields(monkeypatch) -> None:
     """Verify we actually pass through the fields we think we do."""
     seen_options: dict[str, Any] = {}
 
-    async def fake_query(*, prompt: str, options) -> Any:  # noqa: ARG001
+    async def fake_query(*, prompt: str, options) -> Any:
         seen_options["prompt"] = prompt
         seen_options["system_prompt"] = options.system_prompt
         seen_options["allowed_tools"] = options.allowed_tools
@@ -335,7 +335,7 @@ async def test_max_turns_defaults_when_agent_omits_max_iterations() -> None:
     that doesn't set max_iterations now gets the driver's default."""
     seen_options: dict[str, Any] = {}
 
-    async def fake_query(*, prompt: str, options) -> Any:  # noqa: ARG001
+    async def fake_query(*, prompt: str, options) -> Any:
         seen_options["max_turns"] = options.max_turns
         yield _result_msg()
 
@@ -351,7 +351,7 @@ async def test_per_node_request_budget_clamps_max_turns() -> None:
     clamps the only lever available."""
     seen_options: dict[str, Any] = {}
 
-    async def fake_query(*, prompt: str, options) -> Any:  # noqa: ARG001
+    async def fake_query(*, prompt: str, options) -> Any:
         seen_options["max_turns"] = options.max_turns
         yield _result_msg()
 
@@ -367,7 +367,7 @@ async def test_requests_made_reported_in_token_usage() -> None:
     """M3/17: even with no usage block, requests_made (the SDK's own
     turn count) is always reported."""
 
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         yield _result_msg()  # usage=None, num_turns=1
 
     runner = DefaultStageRunner(sdk_query=fake_query)
@@ -383,7 +383,7 @@ async def test_deadline_already_passed_fails_without_querying() -> None:
 
     queried = False
 
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         nonlocal queried
         queried = True
         yield _result_msg()
@@ -401,7 +401,7 @@ async def test_deadline_clamps_the_effective_timeout() -> None:
     import asyncio
     import time
 
-    async def slow_query(*, prompt, options):  # noqa: ARG001
+    async def slow_query(*, prompt, options):
         await asyncio.sleep(1.0)
         yield _result_msg()
 
@@ -418,7 +418,7 @@ async def test_deadline_clamps_the_effective_timeout() -> None:
 async def test_default_model_used_when_spec_has_none(monkeypatch) -> None:
     seen_model: dict[str, Any] = {}
 
-    async def fake_query(*, prompt, options) -> Any:  # noqa: ARG001
+    async def fake_query(*, prompt, options) -> Any:
         seen_model["model"] = options.model
         yield _result_msg()
 
@@ -439,7 +439,7 @@ async def test_disallowed_tools_is_builtins_minus_whitelist() -> None:
     whitelist — the primary C2 enforcement point."""
     seen: dict[str, Any] = {}
 
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         seen["disallowed_tools"] = options.disallowed_tools
         yield _result_msg()
 
@@ -458,7 +458,7 @@ async def test_disallowed_tools_is_builtins_minus_whitelist() -> None:
 async def test_default_permission_mode_is_default() -> None:
     seen: dict[str, Any] = {}
 
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         seen["permission_mode"] = options.permission_mode
         yield _result_msg()
 
@@ -476,7 +476,7 @@ async def test_can_use_tool_allows_whitelisted_denies_others() -> None:
 
     seen: dict[str, Any] = {}
 
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         seen["can_use_tool"] = options.can_use_tool
         yield _result_msg()
 
@@ -501,7 +501,7 @@ async def test_notebook_edit_is_denied_unless_whitelisted() -> None:
     finding's named unguarded tools."""
     seen: dict[str, Any] = {}
 
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         seen["disallowed_tools"] = options.disallowed_tools
         seen["can_use_tool"] = options.can_use_tool
         yield _result_msg()
@@ -526,7 +526,7 @@ async def test_structural_hooks_injected_for_bash_with_empty_declared_hooks() ->
     `scrub_secrets` injected structurally."""
     seen: dict[str, Any] = {}
 
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         seen["hooks"] = options.hooks
         yield _result_msg()
 
@@ -548,7 +548,7 @@ async def test_bash_without_sandbox_refuses_before_starting_sdk() -> None:
     WITHOUT ever invoking `sdk_query` — the SDK never starts."""
     called = False
 
-    async def fake_query(*, prompt, options):  # noqa: ARG001
+    async def fake_query(*, prompt, options):
         nonlocal called
         called = True
         yield _result_msg()  # pragma: no cover — must not run
@@ -564,3 +564,24 @@ async def test_bash_without_sandbox_refuses_before_starting_sdk() -> None:
     assert "danger" in result.error
     assert "workspace sandbox" in result.error
     assert "Bash" in result.error
+
+
+# ===========================================================================
+#  T2 (round-2 audit) — assistant_text is genuinely omitted (not just
+#  empty) when a stage opts out, even when the LLM did emit reasoning text
+#  (folded from test_audit_round2.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+async def test_t2_assistant_texts_not_collected_when_opt_out() -> None:
+    async def fake_query(*, prompt, options):
+        from claude_agent_sdk import AssistantMessage, TextBlock
+
+        yield AssistantMessage(content=[TextBlock(text="hidden")], model="x")
+        yield _result_msg()
+
+    runner = DefaultStageRunner(sdk_query=fake_query, include_assistant_text=False)
+    result = await runner(
+        _stage_spec(), _agent_spec(tools=[]), inputs={}, sandbox=None
+    )
+    assert "assistant_text" not in result.outputs

@@ -51,6 +51,6 @@ async def test_recorder_registers_and_captures() -> None:
     mcp_servers, _ = build_tool_server(
         capture, sandbox=None, allowed_tools=[CI_DIAGNOSIS_TOOL_NAME]
     )
-    from tests.unit.test_audit_fixes import _server_tool_names
+    from tests.unit.test_tool_server import _server_tool_names
 
     assert await _server_tool_names(mcp_servers) == ["record_ci_diagnosis"]

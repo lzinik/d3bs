@@ -28,7 +28,7 @@ from d3bs.core.workflow.schema import (
     RETRY_MAX_CAP,
 )
 
-from .test_api_auth import TOKEN, make_client, make_runtime_builder  # noqa: F401
+from .test_api_auth import TOKEN, make_client, make_runtime_builder
 from .test_api_events import _read_frames
 from .test_api_runs import AUTH, _registry
 from .test_openai_compat_driver import _driver_with, _resp, _spec, _stage, _tc
@@ -519,7 +519,7 @@ async def test_sdk_tool_server_registers_extra_tools() -> None:
     from d3bs.core.tool_server import build_tool_server
     from d3bs.core.toolcore import ToolCallCapture
 
-    from .test_audit_fixes import _server_tool_names
+    from .test_tool_server import _server_tool_names
 
     s = _session()
     mcp_servers, _server = build_tool_server(

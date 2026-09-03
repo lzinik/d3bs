@@ -118,7 +118,7 @@ class FakeSandbox(Sandbox):
         self.started = True
         return "fake-container-id"
 
-    async def exec(self, command: str, timeout: float = 60.0, env=None) -> ExecResult:  # noqa: ARG002
+    async def exec(self, command: str, timeout: float = 60.0, env=None) -> ExecResult:
         self.calls.append(command)
         for pattern, result in self.responses.items():
             if pattern in command:
@@ -178,7 +178,7 @@ def _make_fake_pipeline_runner(pipeline_result: PipelineResult):
     """Replace `run_pipeline` in the orchestrator with a fake that returns
     a pre-baked PipelineResult."""
 
-    async def fake_run(spec, *, event, agents, runner, sandbox=None, **_kwargs):  # noqa: ARG001
+    async def fake_run(spec, *, event, agents, runner, sandbox=None, **_kwargs):
         return pipeline_result
 
     return fake_run
@@ -600,7 +600,7 @@ async def test_sandbox_destroyed_even_on_unexpected_exception(monkeypatch) -> No
     sandbox = FakeSandbox()
     monkeypatch.setattr(orch_mod, "DockerSandbox", lambda **kwargs: sandbox)
 
-    async def boom(*args, **kwargs):  # noqa: ARG001
+    async def boom(*args, **kwargs):
         raise RuntimeError("fake crash inside pipeline")
 
     monkeypatch.setattr(orch_mod, "run_pipeline", boom)
@@ -704,3 +704,97 @@ def test_config_from_env_bearer_auth_when_no_email() -> None:
     )
     assert cfg.providers["jira"].auth.type == "bearer"
     assert cfg.providers["jira"].auth.token == "pat"
+
+
+# ===========================================================================
+#  S1 (round-2 audit) — repo.host validated against the configured GitLab
+#  host (credential-exfil defence)
+#  T5 (round-2 audit) — orchestrator only closes clients it created itself
+#  (folded from test_audit_round2.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+async def test_s1_rejects_repo_host_not_matching_gitlab_url() -> None:
+    from d3bs.core.config import ConfigError
+
+    config = _config()
+    bad_repo = RepoRef(host="evil.com", namespace="a", name="b")
+    with pytest.raises(ConfigError, match="does not match configured GitLab host"):
+        await solve_ticket("X-1", repo=bad_repo, config=config)
+
+
+def test_s1_accepts_matching_host_with_port_in_config() -> None:
+    """A URL `https://gitlab.example.com:8443` with repo `gitlab.example.com`
+    matches — port is stripped for comparison."""
+    from d3bs.orchestrator import _host_of, _normalize_host
+
+    assert _host_of("https://gitlab.example.com:8443") == "gitlab.example.com"
+    assert _normalize_host("gitlab.example.com") == "gitlab.example.com"
+    assert _normalize_host("https://gitlab.example.com") == "gitlab.example.com"
+
+
+async def test_t5_orchestrator_closes_only_its_own_clients(monkeypatch) -> None:
+    """When jira/gitlab are NOT supplied by caller, orchestrator builds them
+    and MUST close them. When supplied (test_happy_path_* above), MUST NOT
+    close — `closed is False` for the caller-supplied `FakeJira`/`FakeGitLab`
+    is already asserted there; this covers the owned-client path."""
+    config = _config()
+
+    # Track every Jira / GitLab client the orchestrator creates.
+    created_clients: list[object] = []
+
+    class _TrackedJira:
+        closed = False
+
+        def __init__(self, _cfg) -> None:
+            created_clients.append(self)
+            self.closed = False
+
+        async def fetch(self, _id):
+            return Ticket(id="PROJ-1", title="t", body="", labels=[], status="O")
+
+        async def post_comment(self, _id, _body):
+            pass
+
+        async def aclose(self):
+            self.closed = True
+
+    class _TrackedGitLab:
+        closed = False
+
+        def __init__(self, _cfg) -> None:
+            created_clients.append(self)
+            self.closed = False
+
+        def branch_name(self, _ticket, max_slug_len=40):
+            return "d3bs/t-slug"
+
+        async def clone(self, _repo, dest, branch=None):
+            pass
+
+        async def aclose(self):
+            self.closed = True
+
+    monkeypatch.setattr(orch_mod, "JiraClient", _TrackedJira)
+    monkeypatch.setattr(orch_mod, "GitLabClient", _TrackedGitLab)
+    monkeypatch.setattr(orch_mod, "DockerSandbox", lambda **_kw: FakeSandbox())
+    monkeypatch.setattr(
+        orch_mod,
+        "run_pipeline",
+        _make_fake_pipeline_runner(PipelineResult(pipeline_name="solve_ticket", status="ok")),
+    )
+
+    # Scenario: no jira/gitlab passed → orchestrator creates them → must close.
+    # Pipeline returns `ok` with NO stage results; orchestrator's
+    # "mr_author missing / skipped → escalate" branch (post-A1+A2 hardening)
+    # routes cleanly through `_post_needs_human` + returns status="escalated".
+    # The finally block runs regardless, closing owned clients.
+    result = await solve_ticket("PROJ-1", repo=REPO, config=config)
+    assert result.status == "escalated", (
+        "missing mr_author stage should route to requires_human escalation, "
+        "not to _finalize_mr"
+    )
+
+    # Exactly one Jira and one GitLab should have been created, both closed.
+    assert len(created_clients) == 2
+    assert all(getattr(c, "closed", None) is True for c in created_clients)

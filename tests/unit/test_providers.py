@@ -12,6 +12,7 @@ isolation.
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from d3bs.core.providers import (
     ProviderError,
@@ -188,3 +189,49 @@ def test_require_host_match_rejects_foreign_host() -> None:
     repo = RepoRef(host="attacker.example", namespace="team", name="app")
     with pytest.raises(ProviderError, match="does not match"):
         require_host_match(repo, "gitlab.example.com", provider_name="GitLab")
+
+
+# ===========================================================================
+#  M4 (round 4) — RepoRef validates host / namespace / name at construction
+#  (folded from test_round4_medium.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+def test_m4_host_rejects_url_like_inputs() -> None:
+    for bad in ("https://gitlab.example.com", "gitlab.com/extra", "user@gitlab.com"):
+        with pytest.raises(ValidationError):
+            RepoRef(host=bad, namespace="a", name="b")
+
+
+def test_m4_host_accepts_bare_hostname() -> None:
+    r = RepoRef(host="Gitlab.Example.com", namespace="a", name="b")
+    assert r.host == "gitlab.example.com"  # normalized lowercase
+
+
+def test_m4_host_rejects_internal_whitespace_and_newlines() -> None:
+    """Leading/trailing whitespace is normalized away; INTERNAL whitespace
+    (which could split a host into two) is rejected."""
+    for bad in ("gitlab.com\nevil.com", "gitlab\t.com", "git lab.com"):
+        with pytest.raises(ValidationError):
+            RepoRef(host=bad, namespace="a", name="b")
+
+
+def test_m4_host_normalizes_outer_whitespace() -> None:
+    """Trailing space is benign; we strip it rather than reject."""
+    r = RepoRef(host="  gitlab.example.com  ", namespace="a", name="b")
+    assert r.host == "gitlab.example.com"
+
+
+def test_m4_namespace_rejects_dotdot() -> None:
+    with pytest.raises(ValidationError):
+        RepoRef(host="gitlab.com", namespace="..", name="b")
+
+
+def test_m4_namespace_rejects_embedded_dotdot() -> None:
+    with pytest.raises(ValidationError):
+        RepoRef(host="gitlab.com", namespace="team/..", name="b")
+
+
+def test_m4_name_rejects_empty() -> None:
+    with pytest.raises(ValidationError):
+        RepoRef(host="gitlab.com", namespace="team", name="")
