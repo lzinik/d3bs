@@ -14,18 +14,22 @@ field aliases — dict docs use the YAML-shaped keys.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from ..config import _ENV_PATTERN, ConfigError, _read_yaml_bounded, _walk_and_expand
 from .conditions import ConditionError, compile_condition
+
+if TYPE_CHECKING:
+    from .actions import Idempotency
 
 _log = logging.getLogger(__name__)
 
@@ -745,6 +749,63 @@ def _check_reference_placement(raw: dict[str, Any]) -> list[dict[str, Any]]:
     return violations
 
 
+@functools.lru_cache(maxsize=1)
+def _builtin_action_classes() -> dict[str, Idempotency]:
+    """{action name: Idempotency} for every builtin action, built once.
+
+    Lazy + cached: importing ``.actions``/``.builtin_actions`` here (not
+    at module level) avoids coupling schema loading to the action
+    registry at import time — mirroring ``load_workflow``'s existing
+    lazy import of ``d3bs.workflows`` "to avoid import cycles"."""
+    from .actions import ActionRegistry
+    from .builtin_actions import register_builtin_actions
+
+    registry = ActionRegistry()
+    register_builtin_actions(registry)
+    return {name: registry.get(name).idempotency for name in registry.names()}
+
+
+RETRY_ON_NEVER_RERUN_MSG = "retry.max>0 is not allowed on a never_rerun action"
+
+
+def _check_retry_vs_idempotency(doc: WorkflowDoc) -> list[dict[str, Any]]:
+    """M13 / decision #8: a node with ``retry.max > 0`` whose action is
+    classed ``NEVER_RERUN`` asks the engine to blindly re-invoke a side
+    effect it must never repeat (a posted comment, an escalation, a
+    ticket transition). ``core/workflow/engine.py``'s
+    ``_execute_with_retry`` already refuses this at runtime (M13) — this
+    catches it at load time instead, with an anchored error naming the
+    node, the action, and the class, matching ``_check_reference_placement``'s
+    shape. A ``REPLAY_SAFE`` action keeps its ``retry.max``: the engine
+    only honors it for a PRE-issue failure (argument/secret resolution),
+    never once the action's journal ``pending`` row is written. Only
+    known (registered) actions are checked — an unknown action name is
+    a separate, existing validation concern."""
+    from .actions import Idempotency
+
+    classes = _builtin_action_classes()
+    violations: list[dict[str, Any]] = []
+    for idx, node in enumerate(doc.nodes):
+        if node.type != "action" or node.action is None or node.retry.max <= 0:
+            continue
+        cls = classes.get(node.action)
+        if cls is Idempotency.NEVER_RERUN:
+            violations.append(
+                {
+                    "loc": ["nodes", idx, "retry", "max"],
+                    "msg": (
+                        f"node {node.id!r}: {RETRY_ON_NEVER_RERUN_MSG} "
+                        f"(action {node.action!r})"
+                    ),
+                    "type": "value_error",
+                    "node_id": node.id,
+                    "edge_index": None,
+                    "field": "retry.max",
+                }
+            )
+    return violations
+
+
 # ----------------------------------------------------------------------
 #  Loaders
 # ----------------------------------------------------------------------
@@ -762,12 +823,21 @@ def load_workflow_doc(raw: dict[str, Any]) -> WorkflowDoc:
             f"{REF_PLACEMENT_MSG}: {locations}", structured=violations
         )
     try:
-        return WorkflowDoc.model_validate(raw)
+        doc = WorkflowDoc.model_validate(raw)
     except ValidationError as e:
         raise WorkflowValidationError(
             f"invalid workflow document: {e}",
             structured=structured_errors(e, raw),
         ) from e
+    retry_violations = _check_retry_vs_idempotency(doc)
+    if retry_violations:
+        locations = "; ".join(
+            f"node {v['node_id']!r} {v['field']}" for v in retry_violations
+        )
+        raise WorkflowValidationError(
+            f"{RETRY_ON_NEVER_RERUN_MSG}: {locations}", structured=retry_violations
+        )
+    return doc
 
 
 def load_workflow_yaml_text(text: str) -> WorkflowDoc:

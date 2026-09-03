@@ -12,9 +12,25 @@ Error contract:
 - raise :class:`ActionEscalation` -> node status ``escalated`` (routable)
 - any other exception             -> ``failed`` with ``action raised: <e>``
 
-Idempotency is declared at registration and consumed by the engine's
-crash-resume logic: a journaled ``pending`` action that is idempotent is
-re-executed; a non-idempotent one escalates the run for a human check.
+Idempotency is declared at registration as an :class:`Idempotency` class
+(M13 / decision #8 in ``tasks/review-2026-09-02.md``) and consumed by the
+engine's retry and crash-resume logic (``core/workflow/engine.py``,
+``_execute_with_retry`` / ``_execute_action`` / ``_resume_frontier_row``):
+
+- ``RETRY_SAFE``  -- pure/read/check actions. May be retried within a
+  live execution (``retry.max``) and re-run after a crash leaves the
+  journal row ``pending``.
+- ``REPLAY_SAFE`` -- has an external idempotency key (named in the
+  action's registration comment) that lets a fresh invocation notice the
+  side effect already happened. Safe to re-run after an unknown-state
+  crash, but NOT safe to retry within a live execution once the call was
+  actually issued (the journal ``pending`` row was written) -- only a
+  pre-issue failure (e.g. argument/secret resolution, before the action
+  ever ran) may still retry.
+- ``NEVER_RERUN`` -- no external key, or the side effect itself is
+  irreversible (a posted comment, an escalation, a ticket transition).
+  No retry once issued, ever; a ``pending`` journal row found at
+  crash-resume escalates the run for a human to verify.
 """
 
 from __future__ import annotations
@@ -22,6 +38,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 from urllib.parse import urlparse
 
@@ -29,6 +46,15 @@ from ..config import DevflowConfig
 from ..sandbox import Sandbox
 
 _log = logging.getLogger(__name__)
+
+
+class Idempotency(StrEnum):
+    """The three idempotency classes an action may declare. See the
+    module docstring for what each means to the engine."""
+
+    RETRY_SAFE = "retry_safe"
+    REPLAY_SAFE = "replay_safe"
+    NEVER_RERUN = "never_rerun"
 
 
 class ActionError(Exception):
@@ -129,8 +155,18 @@ class ActionContext:
 class RegisteredAction:
     name: str
     fn: ActionFn
-    idempotent: bool
+    idempotency: Idempotency
     description: str = ""
+
+    @property
+    def idempotent(self) -> bool:
+        """Bool shim for callers that predate the 3-way class split (M13):
+        ``api/agents.py`` and ``api/builder.py`` still read this for the
+        builder's action catalog. True for anything the engine may safely
+        re-run after an unknown-state crash (``RETRY_SAFE``/
+        ``REPLAY_SAFE``), False only for ``NEVER_RERUN``. Drop once those
+        callers move to the richer ``idempotency`` field."""
+        return self.idempotency is not Idempotency.NEVER_RERUN
 
 
 class ActionRegistry:
@@ -142,13 +178,28 @@ class ActionRegistry:
         name: str,
         fn: ActionFn,
         *,
-        idempotent: bool,
+        idempotency: Idempotency | None = None,
+        # Legacy bool shim (pre-M13 callers): True -> RETRY_SAFE, False ->
+        # NEVER_RERUN. Pass exactly one of `idempotency`/`idempotent`.
+        idempotent: bool | None = None,
         description: str = "",
     ) -> None:
         if name in self._actions:
             raise ValueError(f"action {name!r} already registered")
+        if idempotency is None and idempotent is None:
+            raise TypeError(
+                f"register({name!r}, ...) needs idempotency=Idempotency.* "
+                "(or the legacy idempotent=bool)"
+            )
+        if idempotency is not None and idempotent is not None:
+            raise TypeError(
+                f"register({name!r}, ...) got both idempotency= and the "
+                "legacy idempotent= — pass only one"
+            )
+        if idempotency is None:
+            idempotency = Idempotency.RETRY_SAFE if idempotent else Idempotency.NEVER_RERUN
         self._actions[name] = RegisteredAction(
-            name=name, fn=fn, idempotent=idempotent, description=description
+            name=name, fn=fn, idempotency=idempotency, description=description
         )
 
     def get(self, name: str) -> RegisteredAction:

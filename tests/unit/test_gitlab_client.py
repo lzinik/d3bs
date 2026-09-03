@@ -92,6 +92,73 @@ async def test_create_mr_draft_prefixes_title() -> None:
     assert captured["payload"]["title"].startswith("Draft: ")
 
 
+# ---------- find_mr_by_source_branch (M13 / decision #8) -------------------
+
+
+async def test_find_mr_by_source_branch_returns_match() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.raw_path.startswith(
+            b"/api/v4/projects/team%2Ffoo%2Fapp/merge_requests"
+        )
+        captured["params"] = dict(request.url.params)
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "iid": 9,
+                    "web_url": "https://gitlab.example.com/team/foo/app/-/merge_requests/9",
+                    "title": "Existing",
+                    "description": "",
+                    "source_branch": "d3bs/x",
+                    "target_branch": "main",
+                    "state": "opened",
+                }
+            ],
+        )
+
+    gc = _make_client(handler)
+    mr = await gc.find_mr_by_source_branch(REPO, "d3bs/x")
+    assert mr is not None
+    assert mr.id == "9"
+    assert mr.url.endswith("/9")
+    assert captured["params"] == {"source_branch": "d3bs/x", "state": "opened"}
+
+
+async def test_find_mr_by_source_branch_returns_none_when_absent() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        return httpx.Response(200, json=[])
+
+    gc = _make_client(handler)
+    mr = await gc.find_mr_by_source_branch(REPO, "d3bs/x")
+    assert mr is None
+
+
+async def test_find_mr_by_source_branch_rejects_invalid_branch() -> None:
+    from d3bs.core.providers import ProviderError
+
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        raise AssertionError("should never reach the network")
+
+    gc = _make_client(handler)
+    with pytest.raises(ProviderError):
+        await gc.find_mr_by_source_branch(REPO, ":main")
+
+
+async def test_find_mr_by_source_branch_refuses_host_mismatch() -> None:
+    from d3bs.core.providers import ProviderError
+
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        raise AssertionError("should never reach the network")
+
+    gc = _make_client(handler)
+    evil_repo = RepoRef(host="evil.example.com", namespace="a", name="b")
+    with pytest.raises(ProviderError):
+        await gc.find_mr_by_source_branch(evil_repo, "b")
+
+
 # ---------- update_mr ------------------------------------------------------
 
 

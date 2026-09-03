@@ -49,7 +49,14 @@ from ..config import DevflowConfig
 from ..log import log_event
 from ..pipeline import StageResult, StageRunner, StageSpec
 from ..sandbox import Sandbox
-from .actions import ActionContext, ActionError, ActionEscalation, ActionRegistry, ProviderRouter
+from .actions import (
+    ActionContext,
+    ActionError,
+    ActionEscalation,
+    ActionRegistry,
+    Idempotency,
+    ProviderRouter,
+)
 from .conditions import ConditionError, evaluate_condition
 from .refs import WorkflowRefError, resolve_structure
 from .schema import (
@@ -207,6 +214,20 @@ async def _resolve_bind_refs_leaf(text: str, resolver: SecretResolver | None) ->
         last = m.end()
     parts.append(text[last:])
     return "".join(parts)
+
+
+class _IssueTracker:
+    """M13: a mutable out-parameter ``_execute_action`` flips to True the
+    instant an action's side effect is ISSUED (its journal ``pending``
+    row is durably written, right before the registry call). A plain
+    return value can't carry this past a cancellation — the coroutine
+    that would return it is the one being aborted — so ``_execute_once``
+    passes one in and reads it back after the fact, cancelled or not."""
+
+    __slots__ = ("value",)
+
+    def __init__(self) -> None:
+        self.value = False
 
 
 @dataclass
@@ -678,6 +699,15 @@ class WorkflowEngine:
         finally:
             rs.active.discard(node.id)
 
+    def _action_class(self, action: str | None) -> Idempotency:
+        """M13: the action's declared class, defaulting to the strictest
+        (``NEVER_RERUN``) for an action name the registry doesn't know —
+        an unregistered/misspelled action is going to fail regardless,
+        but it must never be treated as safe to retry or replay."""
+        if action is not None and action in self._registry:
+            return self._registry.get(action).idempotency
+        return Idempotency.NEVER_RERUN
+
     async def _execute_with_retry(
         self, rs: _RunState, node: NodeSpec, *, seq: int, start_attempt: int
     ) -> tuple[str, dict[str, Any], str | None, dict[str, Any] | None]:
@@ -715,9 +745,17 @@ class WorkflowEngine:
                         )
                         return "failed", {}, "llm call budget exhausted", None
 
-            status, outputs, error, usage = await self._execute_once(rs, node, seq)
+            status, outputs, error, usage, retryable = await self._execute_once(rs, node, seq)
 
-            if status == "ok" or attempt > node.retry.max:
+            # M13: `retryable` is False for an action node whose call was
+            # already ISSUED (the journal `pending` row was written) and
+            # whose class is not RETRY_SAFE — a REPLAY_SAFE/NEVER_RERUN
+            # action never gets a blind in-execution retry, no matter how
+            # much of `node.retry.max` is left. It may still get a FRESH
+            # attempt later via crash-resume (`_resume_frontier_row`),
+            # which is a different, store-mediated path that a
+            # REPLAY_SAFE action's external key protects.
+            if status == "ok" or not retryable or attempt > node.retry.max:
                 return status, outputs, error, usage
             log_event(
                 _log, logging.INFO, "node.retry",
@@ -729,22 +767,87 @@ class WorkflowEngine:
 
     async def _execute_once(
         self, rs: _RunState, node: NodeSpec, seq: int
-    ) -> tuple[str, dict[str, Any], str | None, dict[str, Any] | None]:
+    ) -> tuple[str, dict[str, Any], str | None, dict[str, Any] | None, bool]:
+        """Runs one attempt. Returns ``(status, outputs, error, usage,
+        retryable)`` — ``retryable`` is always True for agent nodes
+        (unaffected by action idempotency classes) and for an action
+        whose failure happened before its side effect was issued; once
+        issued, only a RETRY_SAFE action stays retryable (M13)."""
+        if node.type == "agent":
+            body = self._execute_agent(rs, node)
+            try:
+                if node.timeout_seconds is not None:
+                    status, outputs, error, usage = await asyncio.wait_for(
+                        body, timeout=node.timeout_seconds
+                    )
+                else:
+                    status, outputs, error, usage = await body
+            except TimeoutError:
+                return (
+                    "failed", {},
+                    f"node {node.id!r} exceeded timeout_seconds={node.timeout_seconds}",
+                    None, True,
+                )
+            return status, outputs, error, usage, True
+
+        issued = _IssueTracker()
+        body = self._execute_action(rs, node, seq, issued=issued)
         try:
-            body = (
-                self._execute_agent(rs, node)
-                if node.type == "agent"
-                else self._execute_action(rs, node, seq)
-            )
             if node.timeout_seconds is not None:
-                return await asyncio.wait_for(body, timeout=node.timeout_seconds)
-            return await body
+                status, outputs, error, usage = await asyncio.wait_for(
+                    body, timeout=node.timeout_seconds
+                )
+            else:
+                status, outputs, error, usage = await body
         except TimeoutError:
+            # M13: `TimeoutError` here means `wait_for`'s OWN deadline
+            # fired — an external cancel of this same await (a drive
+            # cancel reaching in from outside) surfaces as
+            # `CancelledError` instead and is left alone (H7's contract:
+            # journal stays `pending`, crash-resume decides). So this
+            # branch is unambiguously "this node's own timeout_seconds
+            # elapsed", and it is the one place that both knows that AND
+            # still has `idem_key` in scope (the cancelled `_execute_action`
+            # frame is already gone) — the natural place to mark the
+            # journal, not `_execute_action` itself.
+            #
+            # A timeout AFTER the action's side effect was issued means
+            # we genuinely don't know whether it landed. For anything
+            # but RETRY_SAFE, silently re-running (via node.retry, or
+            # later via crash-resume treating this like a fresh
+            # `pending` row) risks a duplicate side effect, so escalate
+            # instead and let a human look — and mark the journal
+            # `failed` so it doesn't sit `pending` forever once this
+            # node itself has already resolved to `escalated` (crash-
+            # resume will never revisit a `complete_execution`-terminal
+            # row, so nothing else would ever clean this up).
+            # RETRY_SAFE has nothing to duplicate and nothing to mark —
+            # `journal_begin`'s `INSERT OR REPLACE` overwrites the stale
+            # `pending` row on the very next retry attempt (same
+            # `idem_key`, same `seq`) — falls through to the ordinary
+            # timeout `failed` below, retryable as today.
+            cls = self._action_class(node.action)
+            if issued.value and cls is not Idempotency.RETRY_SAFE:
+                await self._store.journal_complete(
+                    run_id=rs.run.run_id, idem_key=f"{node.id}:{seq}", status="failed"
+                )
+                return (
+                    "escalated", {},
+                    "timeout:unknown_side_effect_state "
+                    f"(node {node.id!r} action {node.action!r} timed out "
+                    f"after being issued; class={cls.value})",
+                    None, False,
+                )
             return (
                 "failed", {},
                 f"node {node.id!r} exceeded timeout_seconds={node.timeout_seconds}",
-                None,
+                None, True,
             )
+        if status == "ok":
+            return status, outputs, error, usage, True
+        cls = self._action_class(node.action)
+        retryable = (not issued.value) or cls is Idempotency.RETRY_SAFE
+        return status, outputs, error, usage, retryable
 
     async def _execute_agent(
         self, rs: _RunState, node: NodeSpec
@@ -785,7 +888,7 @@ class WorkflowEngine:
         return status, result.outputs, result.error, result.token_usage
 
     async def _execute_action(
-        self, rs: _RunState, node: NodeSpec, seq: int
+        self, rs: _RunState, node: NodeSpec, seq: int, *, issued: _IssueTracker
     ) -> tuple[str, dict[str, Any], str | None, dict[str, Any] | None]:
         assert node.action is not None
         # H5: resolve ${secret:KEY}/${VAR} against the injected resolver
@@ -820,20 +923,33 @@ class WorkflowEngine:
         await self._store.journal_begin(
             run_id=rs.run.run_id, idem_key=idem_key, exec_seq=seq, action=node.action
         )
+        # M13: the side effect is ISSUED from this point on — flip the
+        # out-parameter BEFORE the (possibly cancelled) call, since a
+        # CancelledError aborts this coroutine without ever reaching a
+        # `return` that could carry the flag back to the caller.
+        issued.value = True
         try:
-            # H7: a CancelledError from _cancel_tasks (drive cancelled,
-            # or this node lost a coalesced race) is a BaseException, so
-            # none of the `except` clauses below catch it — it propagates
-            # through _run_node's `except asyncio.CancelledError: raise`
-            # untouched, and the journal row this action began is
-            # deliberately LEFT `pending`, matching a mid-action crash
-            # (kill9). Resume's existing idempotency check on `pending`
-            # rows already does the right thing: re-run if the action is
-            # idempotent, escalate for manual review otherwise. Marking
-            # it `failed` here instead would bypass that non-idempotent
-            # escalation and let a cancelled side effect silently re-run.
-            # Real idempotency *classes* (safe-to-retry vs
-            # safe-after-unknown-state vs never) are PR 2.4's job.
+            # H7: a CancelledError here is deliberately NOT caught —
+            # it's a BaseException, so none of the clauses below touch
+            # it, and it propagates through `_execute_once` and
+            # `_run_node`'s own `except asyncio.CancelledError: raise`
+            # untouched. That is correct for an EXTERNAL cancellation
+            # (a drive cancel, H7/PR 2.3's path, or this node losing a
+            # coalesced race): the journal row stays `pending`,
+            # matching a mid-action crash (kill9) exactly, and
+            # crash-resume's idempotency check (`_resume_frontier_row`)
+            # decides re-run vs escalate from that `pending` row — the
+            # same decision this function's caller would otherwise have
+            # to guess at with no more information than crash-resume
+            # already has. M13's specifically-timeout journal marking
+            # (a `CancelledError` KNOWN to originate from THIS node's
+            # own `timeout_seconds`, not an ambient external cancel)
+            # happens one level up, in `_execute_once`, which is the
+            # only place that can tell the two apart (it owns the
+            # `asyncio.wait_for` call whose OWN deadline firing is
+            # `TimeoutError`, never `CancelledError`, at that level —
+            # an external cancel of the same await surfaces as
+            # `CancelledError` instead and is left alone here too).
             result = await self._registry.execute(node.action, ctx, args)
         except ActionEscalation as e:
             await self._store.journal_complete(
@@ -1015,20 +1131,27 @@ class WorkflowEngine:
                 )
                 return True
             if journal is not None and journal.status == "pending":
-                registered = (
-                    self._registry.get(node.action)
-                    if node.action is not None and node.action in self._registry
-                    else None
-                )
-                if registered is None or not registered.idempotent:
+                # M13: a `pending` row at crash-resume means the action
+                # was issued but we never learned whether it landed —
+                # exactly the state `RETRY_SAFE`/`REPLAY_SAFE` classes
+                # promise to survive: a fresh invocation either has
+                # nothing to duplicate (RETRY_SAFE) or notices the prior
+                # attempt via its own external key (REPLAY_SAFE). Only
+                # `NEVER_RERUN` — no key, or an irreversible effect —
+                # escalates for a human to check instead of replaying.
+                cls = self._action_class(node.action)
+                if cls is Idempotency.NEVER_RERUN:
                     rs.set_terminal(
                         "escalated",
-                        f"non-idempotent action {node.action!r} in unknown state "
-                        f"after crash (node {node.id}); verify manually",
+                        f"non-idempotent action {node.action!r} (class={cls.value}) "
+                        f"in unknown state after crash (node {node.id}); "
+                        "verify manually",
                     )
                     return False
             # no journal row (crashed pre-invoke), failed journal, or
-            # idempotent pending: safe to re-execute, reusing the seq.
+            # RETRY_SAFE/REPLAY_SAFE pending: safe to re-execute, reusing
+            # the seq — REPLAY_SAFE actions notice the earlier attempt
+            # via their own external key.
         return self._schedule(rs, row.node_id, seq=row.seq, start_attempt=row.attempt)
 
     async def _replay_unfired_edges(

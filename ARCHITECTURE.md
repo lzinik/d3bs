@@ -195,11 +195,36 @@ checkpoints:
   (`default_max_iterations`, `default_timeout_seconds`,
   `default_max_tokens`, `per_node_request_budget`), applied whenever an
   agent doesn't declare its own `max_iterations` / `timeout_seconds`.
-- **Exactly-once side effects** — a `started` execution row is persisted
-  *before* any work; action nodes additionally journal `pending` before
-  invocation and `done` + result after, keyed by `idem_key =
-  "<node_id>:<seq>"` which stays stable across crash-resume. Replays after
-  a crash consult the journal instead of re-invoking the action.
+- **Exactly-once side effects (by class)** — a `started` execution row is
+  persisted *before* any work; action nodes additionally journal `pending`
+  before invocation and `done` + result after, keyed by `idem_key =
+  "<node_id>:<seq>"` which stays stable across crash-resume. Every
+  registered action declares an `Idempotency` class
+  (`core/workflow/actions.py`), consumed by both the in-execution retry
+  loop and crash-resume:
+  - `RETRY_SAFE` (pure/read/check actions) retries within a live
+    execution (`retry.max`) and re-runs cleanly if a crash leaves its
+    journal row `pending`.
+  - `REPLAY_SAFE` actions carry an external idempotency key (e.g.
+    `gitlab.create_mr` looks up an existing open MR by source branch
+    before opening one; `git.commit_all` checks its own `D3bs-Run-Id`
+    trailer) that lets a fresh invocation notice the effect already
+    happened — safe to re-run after a crash leaves the journal `pending`,
+    but **not** blindly retried within one execution once the call was
+    actually issued (a `retry.max` on such a node only covers a
+    pre-issue failure, e.g. argument resolution).
+  - `NEVER_RERUN` actions (posting a comment, an escalation, a ticket
+    transition) have no key and no in-execution retry once issued; a
+    `pending` journal row found at crash-resume escalates the run for a
+    human to verify rather than risk a duplicate side effect. The schema
+    loader (`core/workflow/schema.py`) rejects `retry.max > 0` on a
+    `NEVER_RERUN` action node at load time.
+  A node timeout that fires **after** an action was issued follows the
+  same rule: `RETRY_SAFE` retries as any other timeout; `REPLAY_SAFE`/
+  `NEVER_RERUN` end the node `escalated` (`timeout:unknown_side_effect_state`)
+  instead of silently re-running an action whose outcome is unknown.
+  Replays after a crash consult the journal instead of blindly
+  re-invoking a completed action.
 - **Workspace never survives park or crash** — the live Docker `Sandbox`
   handle exists only in run-local memory; the engine's `finally` destroys
   any live workspace at park or terminal. `needs_workspace` nodes escalate
@@ -512,8 +537,10 @@ drivers as injected callables, and anything vendor-specific lives behind
 
 ## 13. Where to extend
 
-- **A new action:** register in `core/workflow/builtin_actions.py`
-  (idempotency declared per action; journaled automatically).
+- **A new action:** register in `core/workflow/builtin_actions.py` with
+  an `Idempotency` class (`RETRY_SAFE` / `REPLAY_SAFE` / `NEVER_RERUN` —
+  see §4) and a one-line comment justifying it — name the external key
+  for `REPLAY_SAFE`; journaled automatically.
 - **A new agent:** create it in the web app (Agents → New agent) — or,
   for a new *builtin*, add to `agents/__init__.py` + a Jinja2 prompt in
   `agents/prompts/` (file overlays via the overrides dir remain for

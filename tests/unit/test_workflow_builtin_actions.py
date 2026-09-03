@@ -10,7 +10,13 @@ import pytest
 from d3bs.core.config import AuthConfig, DevflowConfig, ProviderConfig
 from d3bs.core.providers import MR, Ticket
 from d3bs.core.sandbox import ExecResult
-from d3bs.core.workflow.actions import ActionContext, ActionError, ActionRegistry, ProviderRouter
+from d3bs.core.workflow.actions import (
+    ActionContext,
+    ActionError,
+    ActionRegistry,
+    Idempotency,
+    ProviderRouter,
+)
 from d3bs.core.workflow.builtin_actions import register_builtin_actions
 
 
@@ -104,9 +110,44 @@ def test_all_builtins_registered(registry: ActionRegistry) -> None:
         "workspace.setup",
         "workspace.teardown",
     ]
-    assert registry.get("gitlab.create_mr").idempotent is False
+
+
+# M13 / decision #8: the idempotency class of every registered action,
+# spelled out so this test breaks (not silently defaults to something)
+# the moment a new action is registered without an explicit entry here.
+EXPECTED_ACTION_CLASSES = {
+    "workspace.setup": Idempotency.REPLAY_SAFE,
+    "workspace.teardown": Idempotency.RETRY_SAFE,
+    "git.create_branch": Idempotency.REPLAY_SAFE,
+    "git.commit_all": Idempotency.REPLAY_SAFE,
+    "jira.fetch_ticket": Idempotency.RETRY_SAFE,
+    "jira.post_comment": Idempotency.NEVER_RERUN,
+    "jira.link_mr": Idempotency.NEVER_RERUN,
+    "gitlab.push_branch": Idempotency.REPLAY_SAFE,
+    "gitlab.create_mr": Idempotency.REPLAY_SAFE,
+    "gitlab.post_mr_comment": Idempotency.NEVER_RERUN,
+    "repo.check_mr": Idempotency.RETRY_SAFE,
+    "repo.post_mr_comment": Idempotency.NEVER_RERUN,
+    "escalate.post_needs_human": Idempotency.NEVER_RERUN,
+    "context.add": Idempotency.NEVER_RERUN,
+    "context.search": Idempotency.RETRY_SAFE,
+}
+
+
+def test_every_builtin_action_has_an_idempotency_class(registry: ActionRegistry) -> None:
+    assert set(registry.names()) == set(EXPECTED_ACTION_CLASSES), (
+        "a builtin action was registered without updating "
+        "EXPECTED_ACTION_CLASSES in this test"
+    )
+    for name, expected in EXPECTED_ACTION_CLASSES.items():
+        assert registry.get(name).idempotency is expected, name
+    # bool shim (api/agents.py, api/builder.py): True for anything but
+    # NEVER_RERUN.
+    assert registry.get("gitlab.create_mr").idempotent is True
     assert registry.get("repo.check_mr").idempotent is True
     assert registry.get("git.commit_all").idempotent is True
+    assert registry.get("gitlab.post_mr_comment").idempotent is False
+    assert registry.get("context.add").idempotent is False
 
 
 async def test_workspace_setup_cold_clone_and_identity(registry: ActionRegistry) -> None:
@@ -256,16 +297,67 @@ async def test_jira_fetch_and_comment(registry: ActionRegistry) -> None:
 
 async def test_gitlab_create_mr_forces_label(registry: ActionRegistry) -> None:
     mr = MR(id="7", url="https://gl/mr/7", title="T", body="B", source_branch="s", target_branch="main", state="opened")
-    gitlab = _client_with(create_mr=mr)
+    gitlab = _client_with(create_mr=mr, find_mr_by_source_branch=None)
     ctx = _ctx({"gitlab": gitlab})
     out = await registry.execute(
         "gitlab.create_mr", ctx,
         {**REPO_ARGS, "source_branch": "d3bs/x", "title": "T", "body": "B", "labels": ["team"]},
     )
-    assert out == {"mr_id": "7", "mr_url": "https://gl/mr/7", "title": "T"}
+    assert out == {
+        "mr_id": "7", "mr_url": "https://gl/mr/7", "title": "T", "already_created": False,
+    }
     assert gitlab.create_mr.await_args.kwargs["labels"] == ["d3bs", "team"]
     with pytest.raises(ActionError, match="missing required"):
         await registry.execute("gitlab.create_mr", ctx, {**REPO_ARGS, "title": "T"})
+
+
+async def test_gitlab_create_mr_string_label_is_one_label_not_spread(
+    registry: ActionRegistry,
+) -> None:
+    """L13: `labels: "urgent"` (a string, not a list) used to silently
+    turn into `["d3bs", 'u', 'r', 'g', 'e', 'n', 't']` — one label per
+    character."""
+    mr = MR(id="7", url="https://gl/mr/7", title="T", body="B", source_branch="s", target_branch="main", state="opened")
+    gitlab = _client_with(create_mr=mr, find_mr_by_source_branch=None)
+    ctx = _ctx({"gitlab": gitlab})
+    await registry.execute(
+        "gitlab.create_mr", ctx,
+        {**REPO_ARGS, "source_branch": "d3bs/x", "title": "T", "body": "B", "labels": "urgent"},
+    )
+    assert gitlab.create_mr.await_args.kwargs["labels"] == ["d3bs", "urgent"]
+
+
+async def test_gitlab_create_mr_rejects_non_string_labels(registry: ActionRegistry) -> None:
+    gitlab = _client_with(find_mr_by_source_branch=None)
+    ctx = _ctx({"gitlab": gitlab})
+    with pytest.raises(ActionError, match="labels must be"):
+        await registry.execute(
+            "gitlab.create_mr", ctx,
+            {**REPO_ARGS, "source_branch": "d3bs/x", "title": "T", "body": "B", "labels": [1, 2]},
+        )
+
+
+async def test_gitlab_create_mr_dedups_via_source_branch_lookup(
+    registry: ActionRegistry,
+) -> None:
+    """M13: a crash-resumed (or otherwise replayed) create_mr must not
+    open a duplicate MR — it looks up an existing open MR for the
+    source branch first and returns it instead of POSTing again."""
+    existing = MR(
+        id="9", url="https://gl/mr/9", title="T", body="B",
+        source_branch="d3bs/x", target_branch="main", state="opened",
+    )
+    gitlab = _client_with(find_mr_by_source_branch=existing, create_mr=None)
+    ctx = _ctx({"gitlab": gitlab})
+    out = await registry.execute(
+        "gitlab.create_mr", ctx,
+        {**REPO_ARGS, "source_branch": "d3bs/x", "title": "T", "body": "B"},
+    )
+    assert out == {
+        "mr_id": "9", "mr_url": "https://gl/mr/9", "title": "T", "already_created": True,
+    }
+    gitlab.find_mr_by_source_branch.assert_awaited_once()
+    gitlab.create_mr.assert_not_awaited()
 
 
 async def test_gitlab_post_mr_comment_empty_body_noop(registry: ActionRegistry) -> None:
