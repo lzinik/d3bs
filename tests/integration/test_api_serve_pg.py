@@ -219,6 +219,18 @@ async def test_read_path_redacts_non_pattern_tenant_token(
         run_id, seq, status="failed",
         error=f"401 from jira: token {SECRET} rejected",
     )
+    # The run row itself has its own status, separate from the
+    # execution's — `complete_execution` only touches `node_executions`.
+    # Bypassing the worker means nothing ever marks the RUN terminal, so
+    # `/events` would loop on heartbeats forever and its generator would
+    # never return. httpx's `ASGITransport` runs the whole ASGI app to
+    # completion before handing back anything (see
+    # `httpx._transports.asgi.ASGITransport.handle_async_request`), so
+    # `client.stream(...)` below would hang forever waiting on a
+    # response that never finishes. Mark the run terminal so the SSE
+    # generator's `if run.status in TERMINAL_STATUSES: ...; return`
+    # fires right after the snapshot frame.
+    await scoped.set_run_status(run_id, "failed", reason="test")
 
     async with _client(serve_app) as client:
         resp = await client.get(
