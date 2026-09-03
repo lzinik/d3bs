@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -243,6 +244,114 @@ async def test_v1_db_migrates_to_current(tmp_path: Path) -> None:
     conn = sqlite3.connect(db)
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     conn.close()
+
+
+#: A literal copy of the ORIGINAL v1 DDL (before the `workflows` and
+#: `agents` tables existed at all) — L12's regression test needs a
+#: database that never saw the current `_SCHEMA`, not one built by it
+#: and then partly torn down (see `test_v1_db_migrates_to_current`
+#: above, which — under the pre-fix code — passed for the wrong
+#: reason: `_SCHEMA`'s unconditional `CREATE TABLE IF NOT EXISTS`
+#: silently recreated the dropped table regardless of whether the
+#: version-gated `_MIGRATION_Vk` scripts ran at all).
+_V1_DDL = """
+CREATE TABLE workflow_runs (
+    run_id          TEXT PRIMARY KEY,
+    workflow_name   TEXT NOT NULL,
+    doc_json        TEXT NOT NULL,
+    trigger_json    TEXT NOT NULL DEFAULT '{}',
+    status          TEXT NOT NULL DEFAULT 'running',
+    status_reason   TEXT,
+    edge_fires_json TEXT NOT NULL DEFAULT '{}',
+    wake_at         TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+CREATE INDEX idx_wf_runs_status ON workflow_runs (status);
+CREATE INDEX idx_wf_runs_wake
+    ON workflow_runs (wake_at) WHERE wake_at IS NOT NULL;
+
+CREATE TABLE node_executions (
+    run_id          TEXT NOT NULL,
+    seq             INTEGER NOT NULL,
+    node_id         TEXT NOT NULL,
+    node_kind       TEXT NOT NULL,
+    attempt         INTEGER NOT NULL DEFAULT 1,
+    status          TEXT NOT NULL,
+    wake_at         TEXT,
+    started_at      TEXT NOT NULL,
+    finished_at     TEXT,
+    outputs_json    TEXT,
+    error           TEXT,
+    token_usage_json TEXT,
+    PRIMARY KEY (run_id, seq)
+);
+CREATE INDEX idx_wf_exec_run_node ON node_executions (run_id, node_id);
+
+CREATE TABLE action_journal (
+    run_id      TEXT NOT NULL,
+    idem_key    TEXT NOT NULL,
+    exec_seq    INTEGER NOT NULL,
+    action      TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    result_json TEXT,
+    created_at  TEXT NOT NULL,
+    finished_at TEXT,
+    PRIMARY KEY (run_id, idem_key)
+);
+"""
+
+
+async def test_v1_ddl_db_migrates_forward(tmp_path: Path) -> None:
+    """L12 regression: a database built from the ORIGINAL v1 DDL (no
+    `workflows`/`agents` tables at all — captured above, independent
+    of whatever `_SCHEMA` currently says) migrates forward through
+    every stepwise `_MIGRATION_Vk` when opened by the current store,
+    with its pre-existing data intact and the version check happening
+    BEFORE any DDL runs (not after, which made the old code's
+    migrations no-ops)."""
+    db = tmp_path / "v1.db"
+    now = datetime.now(UTC).isoformat()
+    conn = sqlite3.connect(db)
+    conn.executescript(_V1_DDL)
+    conn.execute(
+        "INSERT INTO workflow_runs (run_id, workflow_name, doc_json, created_at, updated_at)"
+        " VALUES ('r1', 'wf', '{}', ?, ?)",
+        (now, now),
+    )
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+
+    # Sanity: the v1 database genuinely lacks the later tables.
+    conn = sqlite3.connect(db)
+    tables = {
+        r[0]
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    assert "workflows" not in tables and "agents" not in tables
+    conn.close()
+
+    store = WorkflowStore(db)
+    await store.init()
+    run = await store.get_run("r1")
+    assert run is not None and run.workflow_name == "wf"  # pre-existing data survived
+    await store.put_workflow("wf", "workflow: wf\n")  # v2 migration actually ran
+    await store.put_agent(  # v3 migration actually ran
+        "a", description="", prompt_template="t", model=None,
+        tools=[], max_iterations=None, timeout_seconds=None, hooks={},
+    )
+    await store.close()
+
+    conn = sqlite3.connect(db)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    # v4 migration (PR 2.3, run cancel) actually ran too — the column
+    # didn't exist in the v1 DDL above, so this proves _MIGRATION_V4
+    # applied rather than being silently skipped.
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(workflow_runs)").fetchall()}
+    assert "cancel_requested" in cols
+    conn.close()
+
 
 # ---------------------------------------------------------------------------
 #  Backend contract (shared with the Postgres backend in tests/integration)

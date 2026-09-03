@@ -119,6 +119,10 @@ async def test_scoped_view_isolates_tenants(pg_dsn) -> None:  # type: ignore[no-
 
 
 async def test_newer_schema_version_refused(pg_dsn) -> None:  # type: ignore[no-untyped-def]
+    """See tests/integration/test_pg_migrations.py for the full
+    migrations-framework suite (bootstrap, concurrent-startup, status);
+    this one case stays here too since it exercises it through the
+    store's own `_pool()` -> `init_pg` path, not `init_pg` directly."""
     import asyncpg
 
     from d3bs.hosted.store import PostgresWorkflowStore
@@ -127,7 +131,7 @@ async def test_newer_schema_version_refused(pg_dsn) -> None:  # type: ignore[no-
     await first.init()
     await first.close()
     conn = await asyncpg.connect(pg_dsn)
-    await conn.execute("UPDATE schema_version SET version = 99")
+    await conn.execute("INSERT INTO schema_migrations (version, name) VALUES (99, 'future')")
     await conn.close()
     second = PostgresWorkflowStore(pg_dsn)
     with pytest.raises(RuntimeError, match="newer than supported"):

@@ -1060,6 +1060,71 @@ def worker(
 
 
 # ---------------------------------------------------------------------------
+#  `d3bs db` — hosted Postgres schema migrations (Phase 2.6)
+# ---------------------------------------------------------------------------
+
+db_app = typer.Typer(help="Hosted Postgres schema migrations.")
+app.add_typer(db_app, name="db")
+
+
+@db_app.command("status")
+def db_status(db_url: str | None = typer.Option(None, "--db-url")) -> None:
+    """List applied and pending schema migrations."""
+    url = _require_pg_url(db_url)
+
+    async def _run() -> None:
+        from .hosted.pg import create_pool, migration_status
+
+        pool = await create_pool(url)
+        try:
+            applied, pending = await migration_status(pool)
+        finally:
+            await pool.close()
+        typer.echo("applied:")
+        for m in applied:
+            typer.echo(f"  {m.label}")
+        if not applied:
+            typer.echo("  (none)")
+        typer.echo("pending:")
+        for m in pending:
+            typer.echo(f"  {m.label}")
+        if not pending:
+            typer.echo("  (none)")
+
+    asyncio.run(_run())
+
+
+@db_app.command("migrate")
+def db_migrate(db_url: str | None = typer.Option(None, "--db-url")) -> None:
+    """Apply pending schema migrations.
+
+    ``d3bs serve``/``d3bs worker`` auto-apply pending migrations at
+    boot unless ``D3BS_AUTO_MIGRATE=0`` — run this explicitly first in
+    that mode, or any time you want migrations applied without
+    starting a server/worker (e.g. ahead of a deploy).
+    """
+    url = _require_pg_url(db_url)
+
+    async def _run() -> None:
+        from .hosted.pg import create_pool
+        from .hosted.pg import migrate as run_migrate
+
+        pool = await create_pool(url)
+        try:
+            ran = await run_migrate(pool)
+        finally:
+            await pool.close()
+        if not ran:
+            typer.secho("already up to date", fg=typer.colors.GREEN)
+            return
+        for m in ran:
+            typer.echo(f"applied {m.label}")
+        typer.secho(f"{len(ran)} migration(s) applied", fg=typer.colors.GREEN)
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
 #  `d3bs tenant` — hosted-mode tenant administration (Phase 5)
 # ---------------------------------------------------------------------------
 
@@ -1103,18 +1168,23 @@ def _read_secret_value(value_env: str | None) -> str:
     return value
 
 
-def _master_key_or_exit() -> str:
-    key = os.environ.get("D3BS_MASTER_KEY")
-    if not key:
+def _master_keys_or_exit() -> list[str]:
+    """Ordered Fernet keys, newest first — see
+    ``core.config.resolve_master_keys`` for the ``D3BS_MASTER_KEYS``
+    (rotation) / ``D3BS_MASTER_KEY`` (single-key) precedence."""
+    from .core.config import resolve_master_keys
+
+    keys = resolve_master_keys()
+    if not keys:
         typer.secho(
-            "D3BS_MASTER_KEY is required for credential operations "
-            "(a Fernet key; python -c 'from cryptography.fernet import "
+            "D3BS_MASTER_KEYS (or D3BS_MASTER_KEY) is required for credential "
+            "operations (a Fernet key; python -c 'from cryptography.fernet import "
             "Fernet; print(Fernet.generate_key().decode())')",
             fg=typer.colors.RED,
             err=True,
         )
         raise typer.Exit(code=2)
-    return key
+    return keys
 
 
 @tenant_app.command("create")
@@ -1300,7 +1370,7 @@ def tenant_cred_set(
     ),
     db_url: str | None = typer.Option(None, "--db-url"),
 ) -> None:
-    master = _master_key_or_exit()
+    master = _master_keys_or_exit()
     value = _read_secret_value(value_env)
     # Mirror of tenant_runtime's guard: per-tenant anthropic keys cannot
     # share a worker process (process-global env injection).
@@ -1346,9 +1416,16 @@ def tenant_cred_set(
 @tenant_app.command("cred-list")
 def tenant_cred_list(
     tenant_id: str = typer.Argument(...),
+    key_version: bool = typer.Option(
+        False,
+        "--key-version",
+        help="Also show which D3BS_MASTER_KEYS position (0 = newest) each "
+        "credential is encrypted under — 0 for everything means a "
+        "`tenant reencrypt` is fully caught up.",
+    ),
     db_url: str | None = typer.Option(None, "--db-url"),
 ) -> None:
-    master = _master_key_or_exit()
+    master = _master_keys_or_exit()
 
     async def _run() -> None:
         from .hosted.secrets import PostgresCredentialStore
@@ -1356,8 +1433,17 @@ def tenant_cred_list(
         pool = await _tenant_pool(db_url)()
         try:
             store = PostgresCredentialStore(pool, master)
-            for name in await store.list_keys(tenant_id):
-                typer.echo(name)
+            if key_version:
+                rows = await pool.fetch(
+                    "SELECT key, key_version FROM tenant_credentials"
+                    " WHERE tenant_id = $1 ORDER BY key",
+                    tenant_id,
+                )
+                for r in rows:
+                    typer.echo(f"{r['key']}\tkey_version={r['key_version']}")
+            else:
+                for name in await store.list_keys(tenant_id):
+                    typer.echo(name)
         finally:
             await pool.close()
 
@@ -1370,7 +1456,7 @@ def tenant_cred_delete(
     key: str = typer.Argument(...),
     db_url: str | None = typer.Option(None, "--db-url"),
 ) -> None:
-    master = _master_key_or_exit()
+    master = _master_keys_or_exit()
 
     async def _run() -> None:
         from .hosted.secrets import PostgresCredentialStore
@@ -1382,6 +1468,66 @@ def tenant_cred_delete(
         finally:
             await pool.close()
         typer.secho(f"deleted {tenant_id}/{key}", fg=typer.colors.GREEN)
+
+    asyncio.run(_run())
+
+
+@tenant_app.command("reencrypt")
+def tenant_reencrypt(
+    tenant: str | None = typer.Option(
+        None, "--tenant", help="Limit to one tenant (default: every tenant)."
+    ),
+    db_url: str | None = typer.Option(None, "--db-url"),
+) -> None:
+    """Rewrite every stored credential under the newest key in
+    D3BS_MASTER_KEYS. Run this after adding a new key to the FRONT of
+    D3BS_MASTER_KEYS and deploying it; only remove an old key from the
+    list once this reports 0 rows left under it (see docs/hosted.md's
+    key-rotation runbook)."""
+    master = _master_keys_or_exit()
+
+    async def _run() -> None:
+        from .hosted.secrets import PostgresCredentialStore
+
+        pool = await _tenant_pool(db_url)()
+        try:
+            store = PostgresCredentialStore(pool, master)
+            counts = await store.reencrypt(tenant)
+        finally:
+            await pool.close()
+        typer.secho(
+            f"checked {counts['checked']} row(s), rewrote {counts['rewritten']}"
+            " under the newest key",
+            fg=typer.colors.GREEN,
+        )
+
+    asyncio.run(_run())
+
+
+@tenant_app.command("audit-prune")
+def tenant_audit_prune(
+    older_than: str = typer.Option(
+        "90d", "--older-than", help="Age threshold, e.g. '90d' (days only)."
+    ),
+    db_url: str | None = typer.Option(None, "--db-url"),
+) -> None:
+    """Delete credential_access_audit rows older than the threshold —
+    the table has no built-in retention and grows one row per
+    credential touch (including misses) forever otherwise."""
+    if not older_than.endswith("d") or not older_than[:-1].isdigit():
+        typer.secho("--older-than must look like '90d' (days)", fg="red", err=True)
+        raise typer.Exit(code=2)
+    days = int(older_than[:-1])
+
+    async def _run() -> None:
+        from .hosted.secrets import prune_audit
+
+        pool = await _tenant_pool(db_url)()
+        try:
+            deleted = await prune_audit(pool, days)
+        finally:
+            await pool.close()
+        typer.secho(f"deleted {deleted} audit row(s) older than {older_than}", fg="green")
 
     asyncio.run(_run())
 

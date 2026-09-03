@@ -53,12 +53,41 @@ webhook-url` manage the rest. Credential values are read from stdin or
 ## Credentials + the access audit
 
 Per-tenant credentials live Fernet-encrypted in `tenant_credentials`
-(`D3BS_MASTER_KEY` is the envelope key — swapping it for a KMS data key
-is the documented cloud adapter, not built here; **rotation is out of
-scope** and loss makes stored credentials unreadable). Recognized keys:
-`jira.url|token|email`, `gitlab.url|token`, `github.token|url`,
-`llm.provider|model|api_key|base_url`,
+(`D3BS_MASTER_KEYS`/`D3BS_MASTER_KEY` is the envelope key — swapping it
+for a KMS data key is the documented cloud adapter, not built here).
+Recognized keys: `jira.url|token|email`, `gitlab.url|token`,
+`github.token|url`, `llm.provider|model|api_key|base_url`,
 `embeddings.base_url|api_key|model`, `webhook.<provider>.secret`.
+
+**Key rotation.** `D3BS_MASTER_KEYS` is a comma-separated list of
+Fernet keys, NEWEST FIRST (`D3BS_MASTER_KEY`, a single key, is still
+accepted — it's the one-element case). New values always encrypt
+under the newest key; `resolve()` accepts a value encrypted under ANY
+listed key, so old ciphertext keeps working the moment its key is
+still in the list, and logs (never fails) when a row needed a
+non-newest key. Runbook:
+
+1. Generate a new key: `python -c 'from cryptography.fernet import
+   Fernet; print(Fernet.generate_key().decode())'`.
+2. Prepend it: `D3BS_MASTER_KEYS=<new>,<old>` and deploy (serve +
+   worker both need the updated env).
+3. Run `d3bs tenant reencrypt` (add `--tenant <id>` to scope it) —
+   rewrites every credential row under the new key and prints
+   `checked N row(s), rewrote M`. Re-run it any time; it's idempotent.
+4. Once a run of `d3bs tenant reencrypt` reports `rewrote 0` (or
+   `d3bs tenant cred-list <id> --key-version` shows `key_version=0`
+   for everything), drop `<old>` from `D3BS_MASTER_KEYS` and deploy
+   again.
+
+Losing every key in the list — not just rotating past one still in
+use — makes every stored credential permanently unreadable; see
+"Backups, restore, and key loss" below.
+
+The audit table (`credential_access_audit`) has no built-in retention
+and grows one row per credential touch (including misses) forever;
+run `d3bs tenant audit-prune --older-than 90d` periodically (a cron
+job, alongside the cache-hygiene one in docs/deployment.md) to keep it
+small.
 
 **Every** `set`/`resolve`/`delete` — including misses — writes a row to
 `credential_access_audit` (tenant, key, accessor, run_id when driving,
@@ -354,6 +383,82 @@ events. Caveats: exact scan (no vector index in v1 — per-tenant
 stores are small); text-search config hardcoded `english` for the
 lexical path. Web mode has no context store (the endpoints answer
 501).
+
+## Schema migrations
+
+The Postgres schema is versioned: numbered modules under
+`hosted/migrations/` (`_0001_baseline`, `_0002_key_rotation`, ...),
+each applying one migration inside its own transaction, tracked in
+`schema_migrations (version, name, applied_at)`. `0001_baseline`
+creates the full schema for a fresh database; an existing database
+from before this framework (no `schema_migrations` rows, but its
+tables already exist) is bootstrapped straight to version 1 without
+re-running that DDL — `hosted/pg.py`'s module docstring has the full
+detection rule. New schema changes always ship as a NEW numbered
+module; nothing already applied to a real database is ever edited in
+place.
+
+`d3bs serve` and `d3bs worker` auto-apply pending migrations at boot
+(`D3BS_AUTO_MIGRATE=1` by default). Set `D3BS_AUTO_MIGRATE=0` to
+require an explicit migration step first — with it unset/`1`, both
+commands apply pending migrations themselves; with it `0`, they
+refuse to start if any are pending instead of silently altering the
+schema on the way up. Either way:
+
+- `d3bs db status --db-url ...` — lists applied and pending
+  migrations.
+- `d3bs db migrate --db-url ...` — applies pending migrations and
+  exits; safe to run any time, including with `D3BS_AUTO_MIGRATE=1`
+  (a no-op if nothing is pending).
+
+Two processes racing migrations against the same fresh database use a
+non-blocking, polled advisory lock (not a blocking one) specifically
+because a blocking lock request enters Postgres's own lock-wait graph
+and can be swept into a deadlock alongside the DDL locks the winning
+session holds — see `hosted/pg.py`'s module docstring for the full
+analysis; `tests/integration/test_pg_migrations.py` asserts this with
+concurrent `init_pg` calls as a permanent regression guard.
+
+The `pgvector` extension stays outside the versioned migrations
+(applied, best-effort, on every boot) — it's genuinely
+environment-conditional (present or not), not a step in a fixed
+schema history.
+
+## Backups, restore, and key loss
+
+What to back up for hosted mode, and why each piece is load-bearing:
+
+- **The Postgres database.** Everything durable lives here: runs,
+  executions, the action journal, workflows, agents, tenants, API
+  keys, and the Fernet-encrypted `tenant_credentials`. A logical dump
+  is enough for a single-node deployment:
+
+  ```
+  pg_dump "$D3BS_DATABASE_URL" --format=custom --file=d3bs-$(date +%F).dump
+  ```
+
+  Restore with `pg_restore --create --clean -d postgres
+  d3bs-<date>.dump` against an empty target, then run `d3bs db migrate
+  --db-url ...` if the dump predates a migration that's since shipped.
+- **Every key ever in `D3BS_MASTER_KEYS`, not just the current one.**
+  `tenant_credentials.ciphertext` is only as restorable as the key
+  that encrypted it. Back the keys up somewhere OTHER than the
+  Postgres dump (a secrets manager, an offline vault) — losing a key
+  that's still encrypting live rows makes those specific credentials
+  permanently unreadable (the process, not a bug: there is no
+  recovery path around Fernet by design). This is why the rotation
+  runbook above says drop an old key only after `reencrypt` confirms
+  nothing is under it anymore.
+- **Sandbox run roots and the clone cache are disposable** — never
+  back these up. They're scratch state (`$D3BS_TENANT_RUN_ROOT`,
+  the clone cache directory); a fresh worker rebuilds what it needs
+  from the provider on demand.
+
+Self-hosted `d3bs web` (SQLite) has a different, simpler shape — there
+is no Fernet layer or `D3BS_MASTER_KEYS` there at all; credentials go
+through the OS keyring, not `tenant_credentials`. See
+docs/deployment.md's backup paragraph for what to back up in that
+mode.
 
 ## Known limitations (v0)
 

@@ -295,6 +295,33 @@ $ d3bs cache status
 
 ---
 
+## Backups
+
+What's durable state versus disposable scratch, for a `d3bs web`
+(self-hosted, SQLite) deployment:
+
+- **Back up**: the workflow database — `$D3BS_STATE_DIR/d3bs/workflows.db`
+  (default `~/.local/state/d3bs/workflows.db`; `$XDG_STATE_HOME` if
+  `D3BS_STATE_DIR` is unset) — runs, executions, the action journal,
+  stored workflows and agents all live there. It's a single SQLite
+  file in WAL mode; a plain file copy is a valid backup as long as you
+  copy the `-wal`/`-shm` sidecar files alongside it (or stop `d3bs
+  web` first, which checkpoints and removes them). Also back up
+  whatever holds your provider credentials — the OS keyring entry
+  (`d3bs auth login`) has no separate export; re-running `d3bs auth
+  login` on a fresh machine is the "restore" path for it.
+- **Disposable, never back up**: the on-disk clone cache
+  (`D3BS_CACHE_ROOT`, see "Cache disk hygiene" above) and any sandbox
+  run directories — both are scratch that gets rebuilt on demand.
+
+Running hosted mode (`d3bs serve`/`d3bs worker` against Postgres)
+instead of `d3bs web`? See docs/hosted.md's "Backups, restore, and key
+loss" section — it's a materially different story there (a Postgres
+dump, plus the `D3BS_MASTER_KEYS` Fernet key material, which — unlike
+the keyring here — has no re-run-a-command recovery path if lost).
+
+---
+
 ## Health & monitoring
 
 | Endpoint | Purpose | Auth |

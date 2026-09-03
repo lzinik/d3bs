@@ -864,3 +864,32 @@ def resolve_config(
         "  2. Set env vars             (JIRA_URL, JIRA_TOKEN, GITLAB_URL, GITLAB_TOKEN)\n"
         "  3. d3bs solve --config   (explicit YAML file)"
     )
+
+
+# ----------------------------------------------------------------------------
+#  Hosted-mode credential-encryption master keys (Fernet rotation)
+# ----------------------------------------------------------------------------
+
+
+def resolve_master_keys(env: Mapping[str, str] | None = None) -> list[str]:
+    """Ordered Fernet key material for hosted tenant-credential
+    encryption, newest first.
+
+    ``D3BS_MASTER_KEYS`` (comma-separated) takes precedence when set —
+    this is the rotation seam: prepend a new key, deploy, run
+    ``d3bs tenant reencrypt``, then drop the old key from the list.
+    ``D3BS_MASTER_KEY`` (a single key) is still accepted for
+    single-key deployments and is exactly the one-element case.
+
+    Returns ``[]`` if neither is set — callers decide whether that's
+    fatal (hosted `serve`/`worker` require at least one; a read-only
+    CLI helper might not).
+    """
+    e = os.environ if env is None else env
+    multi = e.get("D3BS_MASTER_KEYS")
+    if multi:
+        keys = [k.strip() for k in multi.split(",") if k.strip()]
+        if keys:
+            return keys
+    single = e.get("D3BS_MASTER_KEY")
+    return [single] if single else []

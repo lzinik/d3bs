@@ -39,7 +39,7 @@ import json
 import logging
 import os
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -210,19 +210,81 @@ CREATE TABLE IF NOT EXISTS agents (
 );
 """
 
-# v4 (PR 2.3 + Phase 2.1/2.2, merged): run cancel/stop
-# (`cancel_requested`, checked cooperatively by the engine and, in
-# hosted mode, the worker's heartbeat loop) + owner-epoch fencing
-# (`owner_epoch`) + fires-as-rows (the `edge_fires` table, already
-# declared in `_SCHEMA` above via `CREATE TABLE IF NOT EXISTS`, so a
-# fresh install needs no separate migration step for it). Unlike
-# `_MIGRATION_V2`/`_MIGRATION_V3`, this step has no `executescript`
-# constant: SQLite's `ALTER TABLE` has no `ADD COLUMN IF NOT EXISTS`
-# (unlike Postgres), so both new columns are added conditionally in
-# `init()`'s `_do()` instead, via a `PRAGMA table_info` check — see
-# there for why (a `workflow_runs` created fresh via the CURRENT
-# `_SCHEMA`, which already declares both columns, must not fail this
-# step just because `user_version` was left/forced below 4).
+_MIGRATION_V4 = """
+-- v4: run cancel/stop (PR 2.3) + owner-epoch fencing + fires-as-rows
+-- (Phase 2.1/2.2), merged into one migration step. `edge_fires` is a
+-- genuinely NEW table, so `CREATE TABLE IF NOT EXISTS` is safe to run
+-- unconditionally here even for an existing database being migrated
+-- forward (unlike `_SCHEMA` above, which only ever runs for a
+-- genuinely fresh database — see `_migrate`'s docstring). The
+-- `cancel_requested`/`owner_epoch` COLUMNS on the EXISTING
+-- `workflow_runs` table are a different story: `IF NOT EXISTS` cannot
+-- add a column, and SQLite has no `ADD COLUMN IF NOT EXISTS` — those
+-- are guarded explicitly in `_apply_migration_v4` below via a
+-- `PRAGMA table_info` check instead.
+CREATE TABLE IF NOT EXISTS edge_fires (
+    run_id             TEXT NOT NULL,
+    from_execution_seq INTEGER NOT NULL,
+    edge_index         INTEGER NOT NULL,
+    to_node_id         TEXT NOT NULL,
+    fired_at           TEXT NOT NULL,
+    epoch              INTEGER NOT NULL,
+    PRIMARY KEY (run_id, from_execution_seq, edge_index)
+);
+"""
+
+
+def _apply_migration_v2(conn: sqlite3.Connection) -> None:
+    conn.executescript(_MIGRATION_V2)
+
+
+def _apply_migration_v3(conn: sqlite3.Connection) -> None:
+    conn.executescript(_MIGRATION_V3)
+
+
+def _apply_migration_v4(conn: sqlite3.Connection) -> None:
+    """v4 = run cancel/stop (PR 2.3) + owner-epoch fencing/fires-as-rows
+    (Phase 2.1/2.2), merged into one step. ``edge_fires`` is a
+    genuinely NEW table, so the unconditional ``CREATE TABLE IF NOT
+    EXISTS`` in ``_MIGRATION_V4`` is always safe to run. ``cancel_requested``
+    and ``owner_epoch`` are new COLUMNS on the EXISTING ``workflow_runs``
+    table — SQLite has no ``ADD COLUMN IF NOT EXISTS``, so each is
+    guarded explicitly: a ``workflow_runs`` table created fresh via the
+    CURRENT ``_SCHEMA`` (which already declares both) already has them
+    even though ``user_version`` was left/forced below 4 (e.g. by a
+    test that partially resets a database without recreating every
+    table)."""
+    conn.executescript(_MIGRATION_V4)
+    cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(workflow_runs)").fetchall()
+    }
+    if "cancel_requested" not in cols:
+        conn.execute(
+            "ALTER TABLE workflow_runs ADD COLUMN"
+            " cancel_requested INTEGER NOT NULL DEFAULT 0"
+        )
+    if "owner_epoch" not in cols:
+        conn.execute(
+            "ALTER TABLE workflow_runs ADD COLUMN"
+            " owner_epoch INTEGER NOT NULL DEFAULT 0"
+        )
+
+
+#: Applied in order, starting from ``version + 1``, to bring an
+#: existing database up to ``_SCHEMA_VERSION`` — see
+#: ``SqliteWorkflowStore._migrate``. A NEW schema change always adds a
+#: new ``_apply_migration_vN`` entry here and bumps ``_SCHEMA_VERSION``;
+#: ``_SCHEMA`` above is the baseline for a fresh database and should
+#: also gain the equivalent change so a new install and a migrated one
+#: end up identical. Each entry is a callable (not a raw script) so a
+#: migration that needs SQLite-specific guarding — v4 has no
+#: ``ADD COLUMN IF NOT EXISTS`` to lean on — can do so without
+#: special-casing the loop in ``_migrate``.
+_MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
+    2: _apply_migration_v2,
+    3: _apply_migration_v3,
+    4: _apply_migration_v4,
+}
 
 
 def default_db_path() -> Path:
@@ -423,58 +485,39 @@ class SqliteWorkflowStore:
                 return
 
             def _do() -> None:
-                conn = self._ensure_conn()
-                conn.executescript(_SCHEMA)
-                version = conn.execute("PRAGMA user_version").fetchone()[0]
-                if version == 0:
-                    conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
-                elif version < _SCHEMA_VERSION:
-                    # Stepwise migrations, each additive.
-                    if version < 2:
-                        conn.executescript(_MIGRATION_V2)
-                    if version < 3:
-                        conn.executescript(_MIGRATION_V3)
-                    if version < 4:
-                        # v4 = run cancel/stop (PR 2.3) + owner-epoch
-                        # fencing/fires-as-rows (Phase 2.1/2.2), merged
-                        # into one step. edge_fires is a NEW table — the
-                        # unconditional `_SCHEMA` script above (CREATE
-                        # TABLE IF NOT EXISTS) already created it this
-                        # call, same as v2/v3's tables. cancel_requested
-                        # and owner_epoch are new COLUMNS on the
-                        # EXISTING workflow_runs table, which "IF NOT
-                        # EXISTS" cannot add and SQLite has no `ADD
-                        # COLUMN IF NOT EXISTS` for — guard each via
-                        # `PRAGMA table_info` instead: a workflow_runs
-                        # table created fresh via the CURRENT _SCHEMA
-                        # (which already declares both) already has
-                        # them even though user_version was left/forced
-                        # below 4.
-                        cols = {
-                            row["name"]
-                            for row in conn.execute(
-                                "PRAGMA table_info(workflow_runs)"
-                            ).fetchall()
-                        }
-                        if "cancel_requested" not in cols:
-                            conn.execute(
-                                "ALTER TABLE workflow_runs ADD COLUMN"
-                                " cancel_requested INTEGER NOT NULL DEFAULT 0"
-                            )
-                        if "owner_epoch" not in cols:
-                            conn.execute(
-                                "ALTER TABLE workflow_runs ADD COLUMN"
-                                " owner_epoch INTEGER NOT NULL DEFAULT 0"
-                            )
-                    conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
-                elif version > _SCHEMA_VERSION:
-                    raise RuntimeError(
-                        f"workflow db schema version {version} is newer than "
-                        f"supported {_SCHEMA_VERSION}"
-                    )
+                self._migrate(self._ensure_conn())
 
             await self._shielded_thread(_do)
             self._initialized = True
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """Version check happens BEFORE any DDL runs — this is the
+        fix for L12 (SQLite migrations were no-ops): the old code ran
+        the full ``_SCHEMA`` unconditionally, THEN checked the
+        version, so every stepwise migration below only ever saw
+        tables ``_SCHEMA`` had already created via its own
+        ``IF NOT EXISTS`` and applied nothing. A fresh database
+        (``user_version`` 0) gets the current baseline schema in one
+        shot; an existing database applies each stepwise migration
+        from its recorded version forward — the only path that
+        actually exercises those migration scripts (see
+        ``tests/unit/test_workflow_store.py::test_v1_ddl_db_migrates_forward``,
+        which opens a database built from a literal copy of the
+        original v1 DDL, not from ``_SCHEMA`` with tables dropped back
+        out)."""
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
+            conn.executescript(_SCHEMA)
+            conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+        elif version < _SCHEMA_VERSION:
+            for v in range(version + 1, _SCHEMA_VERSION + 1):
+                _MIGRATIONS[v](conn)
+            conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+        elif version > _SCHEMA_VERSION:
+            raise RuntimeError(
+                f"workflow db schema version {version} is newer than "
+                f"supported {_SCHEMA_VERSION}"
+            )
 
     async def close(self) -> None:
         """Idempotent; permanently retires this store instance (M12) —

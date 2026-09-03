@@ -326,3 +326,29 @@ def test_sandbox_config_max_output_bytes_must_be_positive() -> None:
 
     with _pytest.raises(ValidationError):
         SandboxConfig(max_output_bytes=0)
+
+
+def test_resolve_master_keys_multi_newest_first() -> None:
+    from d3bs.core.config import resolve_master_keys
+
+    keys = resolve_master_keys({"D3BS_MASTER_KEYS": "new-key, old-key ,  older-key"})
+    assert keys == ["new-key", "old-key", "older-key"]
+
+
+def test_resolve_master_keys_single_env_fallback() -> None:
+    from d3bs.core.config import resolve_master_keys
+
+    assert resolve_master_keys({"D3BS_MASTER_KEY": "solo-key"}) == ["solo-key"]
+
+
+def test_resolve_master_keys_multi_takes_precedence_over_single() -> None:
+    from d3bs.core.config import resolve_master_keys
+
+    keys = resolve_master_keys({"D3BS_MASTER_KEYS": "a,b", "D3BS_MASTER_KEY": "ignored"})
+    assert keys == ["a", "b"]
+
+
+def test_resolve_master_keys_empty_when_unset() -> None:
+    from d3bs.core.config import resolve_master_keys
+
+    assert resolve_master_keys({}) == []
