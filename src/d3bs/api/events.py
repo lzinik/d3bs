@@ -114,8 +114,14 @@ class RunEventHandler(logging.Handler):
                 if key not in _STDLIB_ATTRS and not key.startswith("_"):
                     # Engine error strings can carry provider/HTTP text;
                     # scrub every string before it reaches a subscriber.
-                    if redactor is not None and isinstance(val, str):
-                        val = redactor.scrub(val).text
+                    # A field can also be a nested dict/list (e.g. node
+                    # `outputs`) — recurse into those too, not just the
+                    # top-level value (M8).
+                    if redactor is not None:
+                        if isinstance(val, str):
+                            val = redactor.scrub(val).text
+                        elif isinstance(val, (dict, list)):
+                            val, _ = redactor.scrub_payload(val)
                     payload[key] = val
             payload["run_id"] = str(run_id)
             self._loop.call_soon_threadsafe(self._bus.publish, str(run_id), payload)

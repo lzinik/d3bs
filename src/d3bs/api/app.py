@@ -125,14 +125,22 @@ def create_app(
         app.state.runtime = runtime
         app.state.token = token if token is not None else load_or_create_token()
         app.state.run_tasks = {}
+        from ..core.log import register_known_secrets
         from ..core.secret_scrubber import SecretRedactor
+        from .auth import web_token_known_secrets
 
+        # M8: every credential this process holds — provider tokens, the
+        # LLM key, and the web bearer token itself — is a known literal.
         known = [
             secret
             for p in runtime.config.providers.values()
             if (secret := (p.auth.token or p.auth.password))
         ]
+        if runtime.config.llm.api_key:
+            known.append(runtime.config.llm.api_key)
+        known.extend(web_token_known_secrets(app.state.token))
         app.state.redactor = SecretRedactor(known)
+        register_known_secrets(known)
         bus = EventBus()
         app.state.bus = bus
         handler = install_handler(bus, asyncio.get_running_loop(), app.state.redactor)
@@ -244,11 +252,19 @@ def create_app(
         app.state.runtime = None  # no in-process engine: workers drive runs
         app.state.run_tasks = {}
         app.state.principal_cache = {}
+        from ..core.log import register_known_secrets
         from ..core.secret_scrubber import SecretRedactor
 
-        # Pattern-only here; per-tenant known-literal scrubbing happens
-        # where events originate (the worker, which resolves the creds).
-        app.state.redactor = SecretRedactor([])
+        # M8: the Fernet master key is a process-held credential too —
+        # register it even though most secrets here are per-tenant.
+        # Per-tenant known-literal scrubbing happens at write time in the
+        # worker (which resolves the tenant's creds — see
+        # hosted/worker.py); `_redactor_for` (api/runs.py) additionally
+        # builds a short-lived tenant-scoped redactor for the read path
+        # (belt and braces), cached in `tenant_redactor_cache` below.
+        app.state.redactor = SecretRedactor([master_key])
+        app.state.tenant_redactor_cache = {}
+        register_known_secrets([master_key])
         bus = EventBus()
         app.state.bus = bus
         from ..hosted.notify import NotifyRelay

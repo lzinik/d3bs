@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 from d3bs.api import create_app
+from d3bs.core.config import DevflowConfig, LLMConfig
 from d3bs.core.workflow.actions import ActionRegistry
 from d3bs.core.workflow.schema import load_workflow_doc
+from d3bs.workflow_runtime import build_runtime
 
 from .test_api_auth import TOKEN, _state_dir, make_client, make_runtime_builder  # noqa: F401
-from .test_workflow_engine import _limits, _register_recorder
+from .test_workflow_engine import ScriptedRunner, _limits, _register_recorder
 
 
 def _registry() -> ActionRegistry:
@@ -110,6 +113,44 @@ async def test_runs_listing_detail_and_channels(tmp_path: Path) -> None:
 
             for missing in ("/api/runs/ghost", "/api/runs/ghost/executions", "/api/runs/ghost/channels"):
                 assert (await client.get(missing, headers=AUTH)).status_code == 404
+
+
+async def test_web_mode_redactor_includes_llm_key_and_web_token(tmp_path: Path) -> None:
+    """M8: the web-mode redactor (`app.state.redactor`, built in
+    `api/app.py`) must know about every credential the process holds —
+    not just provider tokens. Seeds a failed execution whose error
+    contains BOTH `config.llm.api_key` and the process's own web bearer
+    token, then confirms the read path (`/executions`) redacts both."""
+    llm_key = "fake-llm-key-9876543210xyz"
+
+    def _build() -> Any:
+        return build_runtime(
+            DevflowConfig(llm=LLMConfig(provider="openai-compatible", api_key=llm_key)),
+            db_path=tmp_path / "wf.db",
+            providers={},
+            stage_runner=ScriptedRunner(),
+            sandbox_factory=lambda: MagicMock(),
+            registry=_registry(),
+        )
+
+    app = create_app(runtime_builder=_build, token=TOKEN)
+    async with app.router.lifespan_context(app):
+        store = app.state.runtime.store
+        run_id = "run-web-redact"
+        await store.create_run(run_id=run_id, workflow_name="wf", doc_json="{}", trigger={})
+        seq = await store.begin_execution(run_id=run_id, node_id="a", node_kind="action")
+        await store.complete_execution(
+            run_id, seq, status="failed",
+            error=f"401 using key {llm_key} and bearer {TOKEN} rejected",
+        )
+
+        async with make_client(app) as client:
+            resp = await client.get(f"/api/runs/{run_id}/executions", headers=AUTH)
+            assert resp.status_code == 200, resp.text
+            error = resp.json()["executions"][0]["error"]
+            assert llm_key not in error
+            assert TOKEN not in error
+            assert "401" in error
 
 
 async def test_resume_parked_run_via_api(tmp_path: Path) -> None:

@@ -30,6 +30,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ValidationError
 
 from .sandbox import Sandbox
+from .secret_scrubber import TRUNCATION_MARKER, SecretRedactor
 from .tools import (
     BUILDER_GRAPH_TOOL_NAME,
     BUILDER_INSTRUCTIONS_TOOL_NAME,
@@ -490,11 +491,21 @@ def is_allowed_test_command(cmd: str) -> bool:
     return _test_argv_error(argv) is None
 
 
-def tail(text: str, max_chars: int) -> str:
-    """Return the last `max_chars` characters of `text`, with a marker."""
+def tail(text: str, max_chars: int, *, redactor: SecretRedactor | None = None) -> str:
+    """Return the last `max_chars` characters of `text`, with a marker.
+
+    M8: scrub BEFORE truncating when a `redactor` is given — a known
+    literal straddling the cut point would otherwise survive as an
+    unmatched fragment on one side of the boundary. Callers without a
+    redactor at hand still get a fallback: `SecretRedactor.scrub`
+    recognizes `TRUNCATION_MARKER` and matches a literal's tail right
+    after it, even once this result is embedded inside a larger string.
+    """
+    if redactor is not None:
+        text = redactor.scrub(text).text
     if len(text) <= max_chars:
         return text
-    return "... [truncated] ...\n" + text[-max_chars:]
+    return TRUNCATION_MARKER + text[-max_chars:]
 
 
 async def detect_test_command(sandbox: Sandbox) -> str:
@@ -530,8 +541,15 @@ async def execute_run_tests(
     args: dict[str, Any],
     sandbox: Sandbox | None,
     detected_cache: dict[str, str],
+    *,
+    redactor: SecretRedactor | None = None,
 ) -> dict[str, Any]:
-    """Validate + execute one `run_tests` call; returns the tool payload."""
+    """Validate + execute one `run_tests` call; returns the tool payload.
+
+    ``redactor``, when given, scrubs stdout/stderr before the tail cap
+    (M8) — optional and unused by default so existing callers are
+    unaffected.
+    """
     result = validate_tool_args(RunTestsArgs, args)
     if isinstance(result, dict):
         return result
@@ -575,7 +593,7 @@ async def execute_run_tests(
         "passed": exec_result.ok,
         "exit_code": exec_result.exit_code,
         "command": cmd,
-        "stdout_tail": tail(exec_result.stdout, stdout_cap),
-        "stderr_tail": tail(exec_result.stderr, stderr_cap),
+        "stdout_tail": tail(exec_result.stdout, stdout_cap, redactor=redactor),
+        "stderr_tail": tail(exec_result.stderr, stderr_cap, redactor=redactor),
     }
     return ok_payload(json.dumps(response))

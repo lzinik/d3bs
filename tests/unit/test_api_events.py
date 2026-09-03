@@ -282,3 +282,38 @@ async def test_emit_scrubs_known_secrets(tmp_path: Path) -> None:
     payload = await asyncio.wait_for(queue.get(), 2)
     assert "fake-known-secret-0123456789" not in payload["error"]
     assert "401" in payload["error"]  # the rest of the message survives
+
+
+async def test_emit_scrubs_nested_dict_and_list_payload_values(tmp_path: Path) -> None:
+    """A field can be a nested dict/list (e.g. node `outputs`), not just
+    a top-level string — `emit` must recurse into those too (M8)."""
+    from d3bs.api.events import EventBus, RunEventHandler
+    from d3bs.core.secret_scrubber import SecretRedactor
+
+    bus = EventBus()
+    queue = bus.subscribe("r-scrub-nested")
+    handler = RunEventHandler(
+        bus, asyncio.get_running_loop(), SecretRedactor(["fake-nested-secret-987654321"])
+    )
+    logger = logging.getLogger("d3bs.test.scrub_nested")
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        log_event(
+            logger,
+            logging.INFO,
+            "node.complete",
+            run_id="r-scrub-nested",
+            node="check",
+            outputs={
+                "content": [
+                    {"type": "text", "text": "leaked fake-nested-secret-987654321 here"},
+                ],
+                "meta": {"nested": {"deep": "also fake-nested-secret-987654321"}},
+            },
+        )
+    finally:
+        logger.removeHandler(handler)
+    payload = await asyncio.wait_for(queue.get(), 2)
+    assert "fake-nested-secret-987654321" not in json.dumps(payload["outputs"])
+    assert payload["outputs"]["meta"]["nested"]["deep"] != "also fake-nested-secret-987654321"

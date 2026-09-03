@@ -46,6 +46,8 @@ import logging
 import time
 from typing import Any
 
+from .secret_scrubber import SecretRedactor
+
 # ---------------------------------------------------------------------------
 #  Formatters
 # ---------------------------------------------------------------------------
@@ -129,6 +131,74 @@ class JSONFormatter(logging.Formatter):
         )
 
 
+class ScrubbingFilter(logging.Filter):
+    """M8: run the process-wide known-literal + pattern redactor over
+    every record before it reaches a handler's formatter — the last
+    line of defense for anything logged outside `log_event`'s
+    `extra={}` path (a raw `logger.info(f"...{token}...")`,
+    `logger.exception(...)` over an httpx error whose text embeds a
+    URL, etc.).
+
+    A single module-level instance (`_log_filter`) is installed by
+    `setup_logging` on every configured handler and stays mutable via
+    `register_known_secrets` — callers feed it credentials as they're
+    resolved (provider tokens, `config.llm.api_key`, the Fernet master
+    key, the web bearer token, tenant credentials in serve mode) without
+    needing to reconfigure logging.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._redactor = SecretRedactor([])
+
+    def add_known_secrets(self, secrets: list[str]) -> None:
+        merged = self._redactor.known_secrets + [s for s in secrets if s]
+        self._redactor = SecretRedactor(merged)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.msg, str):
+                record.msg = self._redactor.scrub(record.msg).text
+            args = record.args
+            if isinstance(args, tuple):
+                record.args = tuple(
+                    self._redactor.scrub(a).text if isinstance(a, str) else a
+                    for a in args
+                )
+            elif isinstance(args, dict):
+                record.args = {
+                    k: self._redactor.scrub(v).text if isinstance(v, str) else v
+                    for k, v in args.items()
+                }
+            if record.exc_info and not record.exc_text:
+                # Compute it now (normally the Formatter's job) so our
+                # scrub runs before anything downstream reads it — the
+                # Formatter reuses `exc_text` verbatim once it's set,
+                # rather than recomputing from `exc_info` and skipping
+                # this filter entirely. Covers httpx exception text,
+                # which often embeds request URLs.
+                record.exc_text = logging.Formatter().formatException(
+                    record.exc_info
+                )
+            if record.exc_text:
+                record.exc_text = self._redactor.scrub(record.exc_text).text
+        except Exception:  # noqa: BLE001 — a filter must never raise
+            pass
+        return True
+
+
+#: Process-wide logging redactor, installed on every handler
+#: `setup_logging` configures. Persists across repeated `setup_logging`
+#: calls (tests) so registered secrets aren't lost on reconfiguration.
+_log_filter = ScrubbingFilter()
+
+
+def register_known_secrets(secrets: list[str]) -> None:
+    """Feed process-held credentials to the logging scrubber (M8). Call
+    as soon as each is resolved — see `ScrubbingFilter` for examples."""
+    _log_filter.add_known_secrets(secrets)
+
+
 # ---------------------------------------------------------------------------
 #  Public API
 # ---------------------------------------------------------------------------
@@ -154,6 +224,11 @@ def setup_logging(verbose: bool = False, json_format: bool = False) -> None:
         handler.setFormatter(
             logging.Formatter(fmt=_TEXT_FORMAT, datefmt=_DATE_FORMAT)
         )
+    # M8: scrub before anything reaches the formatter/stream. The filter
+    # itself is a persistent singleton (`register_known_secrets` keeps
+    # adding to it across `setup_logging` calls), so re-running this at
+    # startup never drops secrets registered by an earlier call.
+    handler.addFilter(_log_filter)
 
     root = logging.getLogger()
     # Remove any existing handlers so repeated calls (in tests) don't stack.
@@ -187,4 +262,10 @@ def log_event(
     logger.log(level, event, extra={"event": event, **fields})
 
 
-__all__ = ["JSONFormatter", "setup_logging", "log_event"]
+__all__ = [
+    "JSONFormatter",
+    "ScrubbingFilter",
+    "setup_logging",
+    "log_event",
+    "register_known_secrets",
+]

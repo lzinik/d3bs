@@ -59,6 +59,14 @@ def load_or_create_token() -> str:
     return token
 
 
+def web_token_known_secrets(token: str) -> list[str]:
+    """The web-mode bearer token is itself a process credential (M8) —
+    feed it to the process-wide ``SecretRedactor`` so it's caught if it
+    ever gets echoed back through tool output, an error message, or a
+    log line, exactly like any provider token."""
+    return [token]
+
+
 _bearer = HTTPBearer(auto_error=False)
 
 

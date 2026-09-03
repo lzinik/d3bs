@@ -36,7 +36,7 @@ from datetime import timedelta
 from typing import Any
 
 from ..api.events import EventBus, RunEventHandler, current_run_id, current_tenant_id
-from ..core.log import log_event
+from ..core.log import log_event, register_known_secrets
 from ..core.secret_scrubber import SecretRedactor
 from ..core.workflow.work_queue import QueueEvent
 from ..tenant_runtime import build_tenant_runtime
@@ -61,6 +61,70 @@ CAPTURE_LOGGER = "d3bs"
 
 #: H9: consecutive heartbeat-renewal failures before fail-stop.
 DEFAULT_HEARTBEAT_MAX_FAILURES = 3
+
+
+def _scrub_store_writes(store: Any, redactor: SecretRedactor) -> None:
+    """M8 write-time scrub hook: wrap the node-execution / run-status /
+    journal writes on `store` so outputs, errors, journal results, and
+    status reasons are redacted with `redactor` BEFORE they reach
+    Postgres — the serve read path is then safe even if a given reader
+    applies no redactor of its own.
+
+    `tenant_runtime.build_tenant_runtime` hands the SAME scoped-store
+    object to both `TenantRuntime.store` and the `WorkflowEngine` built
+    alongside it, so monkeypatching the three writes on that one
+    instance covers everything the engine persists — without touching
+    `store.py`/`engine.py`, which other Phase-1 PRs own.
+    """
+    original_complete = store.complete_execution
+    original_set_status = store.set_run_status
+    original_journal = store.journal_complete
+
+    async def complete_execution(
+        run_id: str,
+        seq: int,
+        *,
+        status: str,
+        outputs: dict[str, Any] | None = None,
+        error: str | None = None,
+        token_usage: dict[str, Any] | None = None,
+        edge_fires: dict[str, int] | None = None,
+    ) -> None:
+        if outputs is not None:
+            outputs, _ = redactor.scrub_payload(outputs)
+        if error is not None:
+            error = redactor.scrub(error).text
+        await original_complete(
+            run_id,
+            seq,
+            status=status,
+            outputs=outputs,
+            error=error,
+            token_usage=token_usage,
+            edge_fires=edge_fires,
+        )
+
+    async def set_run_status(run_id: str, status: str, *, reason: str | None = None) -> None:
+        if reason is not None:
+            reason = redactor.scrub(reason).text
+        await original_set_status(run_id, status, reason=reason)
+
+    async def journal_complete(
+        *,
+        run_id: str,
+        idem_key: str,
+        status: str,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        if result is not None:
+            result, _ = redactor.scrub_payload(result)
+        await original_journal(
+            run_id=run_id, idem_key=idem_key, status=status, result=result
+        )
+
+    store.complete_execution = complete_execution
+    store.set_run_status = set_run_status
+    store.journal_complete = journal_complete
 
 
 class HostedWorker:
@@ -123,7 +187,22 @@ class HostedWorker:
         logger.addHandler(handler)
         return handler
 
-    def _register_redactor(self, tenant_id: str, runtime: Any) -> None:
+    def _register_redactor(
+        self, tenant_id: str, runtime: Any, *, extra: list[str] | None = None
+    ) -> None:
+        """Build this run's known-literal redactor and install the
+        write-time scrub hook (M8) on the runtime's store before it
+        drives — so node executions/errors, journal results, and run
+        status_reason are scrubbed BEFORE they reach Postgres, and the
+        serve read path is safe regardless of its own redactor.
+
+        ``extra`` is every credential value `PostgresCredentialStore`
+        actually resolved while building this runtime (see the
+        `watch`/`unwatch` calls around `build_tenant_runtime` in
+        `_drive_event`/`_drive_resume`) — this catches embeddings keys
+        and anything else resolved beyond the providers/LLM config
+        walked below, with no need to keep this list in sync by hand.
+        """
         known = [
             secret
             for p in runtime.config.providers.values()
@@ -131,7 +210,15 @@ class HostedWorker:
         ]
         if runtime.config.llm.api_key:
             known.append(runtime.config.llm.api_key)
-        self._tenant_redactors[tenant_id] = SecretRedactor(known)
+        if extra:
+            known.extend(extra)
+        redactor = SecretRedactor(known)
+        self._tenant_redactors[tenant_id] = redactor
+        _scrub_store_writes(runtime.store, redactor)
+        # M8: this tenant's secrets are also fair game for a raw
+        # `logger.exception`/`_log.warning` call anywhere in the drive —
+        # feed them to the process-wide logging scrubber too.
+        register_known_secrets(known)
 
     def _cancel_active(self, run_id: str, *, reason: str) -> None:
         task = self._active.pop(run_id, None)
@@ -153,13 +240,20 @@ class HostedWorker:
         run_token = current_run_id.set(None)
         tenant_token = current_tenant_id.set(event.tenant_id)
         run_id_holder: list[str] = []
+        # M8: every credential `dispatch_event`'s `build_tenant_runtime`
+        # resolves for this tenant (LLM, git providers, embeddings, ...)
+        # lands here, so `_register_redactor` below can seed the run's
+        # redactor from what was ACTUALLY used, not just the config
+        # fields this file already knows to walk.
+        resolved: list[str] = []
+        self._cred_store.watch(event.tenant_id, resolved.append)
 
         async def on_run_started(run_id: str, runtime: Any) -> None:
             # dispatch_event already created this run leased-and-acked
             # in one insert (H11/C3) — nothing left to stamp here.
             run_id_holder.append(run_id)
             current_run_id.set(run_id)
-            self._register_redactor(event.tenant_id, runtime)
+            self._register_redactor(event.tenant_id, runtime, extra=resolved)
             if getattr(runtime, "llm_managed", False):
                 await self._store.mark_llm_managed(run_id)
             self._active[run_id] = asyncio.current_task()  # type: ignore[assignment]
@@ -207,6 +301,7 @@ class HostedWorker:
                     event.event_seq, retry_in=timedelta(seconds=60), error="crash"
                 )
         finally:
+            self._cred_store.unwatch(event.tenant_id)
             for run_id in run_id_holder:
                 self._active.pop(run_id, None)
                 await release_run(self._pool, run_id, owner=self.owner)
@@ -219,6 +314,10 @@ class HostedWorker:
         tenant_token = current_tenant_id.set(claimed.tenant_id)
         self._active[claimed.run_id] = asyncio.current_task()  # type: ignore[assignment]
         runtime = None
+        # M8: see `_drive_event` — capture every credential value this
+        # resume actually resolves, for the run's write-time redactor.
+        resolved: list[str] = []
+        self._cred_store.watch(claimed.tenant_id, resolved.append)
         try:
             runtime = await build_tenant_runtime(
                 claimed.tenant_id,
@@ -227,7 +326,7 @@ class HostedWorker:
                 accessor=f"worker:{self.owner}",
                 run_id=claimed.run_id,
             )
-            self._register_redactor(claimed.tenant_id, runtime)
+            self._register_redactor(claimed.tenant_id, runtime, extra=resolved)
             if runtime.llm_managed:
                 # M5: re-check admission on EVERY drive of an llm_managed
                 # run, not just ones already parked for quota — a run
@@ -266,6 +365,7 @@ class HostedWorker:
         except Exception:
             _log.exception("worker.resume_crashed")
         finally:
+            self._cred_store.unwatch(claimed.tenant_id)
             self._active.pop(claimed.run_id, None)
             await release_run(self._pool, claimed.run_id, owner=self.owner)
             if runtime is not None:

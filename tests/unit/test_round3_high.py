@@ -125,6 +125,173 @@ def test_h1_redactor_passes_through_clean_text() -> None:
     assert not out.found_any
 
 
+# ===========================================================================
+#  M8 — scrubber coverage gaps (2026-09-02 review)
+# ===========================================================================
+
+
+def test_m8_redactor_detects_jira_server_opaque_token_via_known_literal() -> None:
+    """Jira Server/DC PATs have no fixed prefix (unlike Jira Cloud's
+    ATATT3xFfGF0... tokens) — they're only ever caught via the
+    known-literal list, never a pattern."""
+    r = SecretRedactor(known_secrets=["9x7QkLmZpR2vN4wT8sB1cJ6hY3dF0eK5"])
+    out = r.scrub("Authorization: Bearer 9x7QkLmZpR2vN4wT8sB1cJ6hY3dF0eK5")
+    assert "9x7QkLmZpR2vN4wT8sB1cJ6hY3dF0eK5" not in out.text
+    assert out.found_any
+
+
+def test_m8_redactor_detects_authorization_basic_header() -> None:
+    """Jira Cloud's actual basic-auth wire form: email:token, base64."""
+    r = SecretRedactor()
+    out = r.scrub(
+        "Authorization: Basic ZW1haWxAZXhhbXBsZS5jb206QVRBVFQzeEZmR0Ywc2VjcmV0"
+    )
+    assert "basic_auth_header" in out.detections
+    assert "ZW1haWxAZXhhbXBsZS5jb206QVRBVFQzeEZmR0Ywc2VjcmV0" not in out.text
+
+
+def test_m8_redactor_detects_lowercase_bearer_without_colon() -> None:
+    r = SecretRedactor()
+    out = r.scrub("authorization bearer AbCdEfGhIjKlMnOpQrStUvWxYz123456")
+    assert "bearer_header" in out.detections
+    assert "AbCdEfGhIjKlMnOpQrStUvWxYz123456" not in out.text
+
+
+def test_m8_redactor_detects_d3bs_tenant_api_key() -> None:
+    r = SecretRedactor()
+    out = r.scrub("D3BS_API_KEY was d3bs_ab12cd_SuperSecretValue0123456789 in the log")
+    assert "d3bs_api_key" in out.detections
+    assert "d3bs_ab12cd_SuperSecretValue0123456789" not in out.text
+
+
+def test_m8_redactor_detects_secret_in_url_query_string() -> None:
+    r = SecretRedactor()
+    out = r.scrub(
+        "GET https://api.example.com/x?access_token=AbCdEfGh12345678901234 HTTP/1.1"
+    )
+    assert "url_query_secret" in out.detections
+    assert "AbCdEfGh12345678901234" not in out.text
+
+    out2 = SecretRedactor().scrub("callback?token=zZyYxXwWvVuUtTsSrRqQpP HTTP/1.1")
+    assert "url_query_secret" in out2.detections
+
+
+def test_m8_redactor_url_query_pattern_avoids_substring_false_positives() -> None:
+    """`key=` must not fire on a param name that merely contains "key"."""
+    r = SecretRedactor()
+    out = r.scrub("GET /x?monkey=1234567890123456789&primary_key=abcdefghijklmnopqrst")
+    assert "url_query_secret" not in out.detections
+
+
+def test_m8_redactor_detects_aws_secret_access_key_labelled() -> None:
+    r = SecretRedactor()
+    out = r.scrub(
+        "aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    )
+    assert "aws_secret_key" in out.detections
+    assert "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" not in out.text
+
+
+def test_m8_redactor_detects_labelled_fernet_master_key() -> None:
+    from cryptography.fernet import Fernet
+
+    key = Fernet.generate_key().decode()
+    r = SecretRedactor()
+    out = r.scrub(f"D3BS_MASTER_KEY={key}")
+    assert "fernet_key_labelled" in out.detections
+    assert key not in out.text
+
+    out2 = SecretRedactor().scrub(f"master_key: {key}")
+    assert "fernet_key_labelled" in out2.detections
+
+
+def test_m8_redactor_detects_labelled_jira_token() -> None:
+    r = SecretRedactor()
+    out = r.scrub("jira_token=abcASDkljASDlkjASD1234567890xyz")
+    assert "jira_token_labelled" in out.detections
+    assert "abcASDkljASDlkjASD1234567890xyz" not in out.text
+
+
+def test_m8_redactor_recovers_literal_split_at_truncation_boundary() -> None:
+    """A `tail()`-style cap keeps the END of the text — a known literal
+    whose head got dropped survives only as a fragment right after the
+    truncation marker; `scrub()` must still catch it."""
+    from d3bs.core.secret_scrubber import TRUNCATION_MARKER
+
+    literal = "supersecrettoken0123456789abcdefghij"  # 37 chars
+    r = SecretRedactor(known_secrets=[literal])
+
+    # simulate the exact shape `tail()` produces: everything before the
+    # cut point is gone, including part of the literal — but its last
+    # 16 chars (the fragment `scrub()` looks for) survived the cut.
+    truncated = TRUNCATION_MARKER + literal[-16:] + " rest of the output"
+    out = r.scrub(truncated)
+    assert literal[-16:] not in out.text
+    assert any(d.startswith("known-split") for d in out.detections)
+
+
+def test_m8_redactor_recovers_literal_truncated_mid_way() -> None:
+    """Same scenario, produced by the real `tail()` helper cutting
+    directly through the middle of the literal (not just leaving the
+    exact fragment `scrub()` looks for) — and with the truncated field
+    embedded inside a larger JSON string, the actual shape produced by
+    the Bash tool (`native_tools.py`: `{"stdout_tail": tail(...), ...}`).
+    A naive "is the fragment at the text's own start/end" check would
+    miss this; anchoring on `TRUNCATION_MARKER` does not."""
+    import json
+
+    from d3bs.core.toolcore import tail
+
+    literal = "supersecrettoken0123456789abcdefghij"  # 36 chars
+    stdout = f"prefix noise here then {literal} then more trailing noise"
+    # max_chars leaves more than the 16-char fragment of the literal in
+    # the kept tail (20 chars survive here), while still cutting INSIDE
+    # the literal rather than landing before or after it.
+    stdout_tail = tail(stdout, max_chars=45)
+    assert literal not in stdout_tail  # sanity: truncation really split it
+
+    wrapped = json.dumps({"exit_code": 1, "stdout_tail": stdout_tail, "stderr_tail": ""})
+
+    r = SecretRedactor(known_secrets=[literal])
+    out = r.scrub(wrapped)
+    assert literal[-16:] not in out.text
+
+
+def test_m8_redactor_unicode_padding_around_literal_does_not_crash() -> None:
+    """Documents current behaviour: unicode padding INSIDE what would
+    otherwise be a token isn't itself a real token, so it need not be
+    redacted — this only asserts scrubbing never raises."""
+    literal = "supersecrettoken0123456789abcdefghij"
+    padded = f"日本語{literal}日本語 more café naïve text 🎉"
+    r = SecretRedactor(known_secrets=[literal])
+    out = r.scrub(padded)  # must not raise
+    assert literal not in out.text  # the exact literal is still found whole
+
+    # A literal broken up BY unicode chars is not a real leaked token —
+    # scrubbing tolerates it without crashing, and (documented) does not
+    # attempt to reconstruct it.
+    broken = literal[:10] + "🎉" + literal[10:]
+    out2 = r.scrub(f"noise {broken} noise")
+    assert out2.text  # no crash; no assertion on redaction of `broken`
+
+
+def test_m8_tail_scrubs_before_truncating_when_redactor_given() -> None:
+    """The literal sits right at the end of the text, where `tail()`'s
+    cut point would otherwise land in the middle of it. Scrubbing
+    before truncating means the FULL tag survives in the kept tail
+    instead of an unmatched fragment."""
+    from d3bs.core.toolcore import tail
+
+    literal = "supersecrettoken0123456789abcdefghij"  # 37 chars
+    text = f"prefix noise here then more trailing noise here {literal}"
+    redactor = SecretRedactor(known_secrets=[literal])
+
+    with_redactor = tail(text, max_chars=30, redactor=redactor)
+    assert literal not in with_redactor
+    assert "<redacted:provider-token>" in with_redactor
+    assert len(with_redactor) <= 30 + len("... [truncated] ...\n")
+
+
 # -- scrub_secrets hook integration ----------------------------------------
 
 

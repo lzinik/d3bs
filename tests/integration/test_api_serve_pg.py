@@ -188,3 +188,88 @@ async def test_env_policy_hosted(serve_app: Any, two_tenants: dict[str, str]) ->
         ).json()
         assert "acme/private-repo" not in str(detail)
         assert detail["doc"]["nodes"][0]["with"]["repo_path"] == "${secret:repo.path}"
+
+
+async def test_read_path_redacts_non_pattern_tenant_token(
+    serve_app: Any, two_tenants: dict[str, str]
+) -> None:
+    """M8 belt-and-braces: `api/runs.py`'s read path (`/executions` and
+    the SSE snapshot) must redact a tenant's stored credential from an
+    execution error even when the value is opaque (no recognisable
+    pattern) and the row was written WITHOUT going through the worker's
+    write-time scrub hook (hosted/worker.py) — e.g. a row from before
+    that fix shipped, or written by some other path. `_redactor_for`
+    (api/runs.py) builds a tenant-scoped redactor from the credential
+    store for exactly this case."""
+    acme = two_tenants["acme"]
+    SECRET = "opaque-jira-server-pat-does-not-match-any-pattern-000111222"
+    await serve_app.state.cred_store.set(
+        "acme", "jira.token", SECRET, accessor="test"
+    )
+
+    # Seed a run + execution directly on the scoped store — bypassing
+    # the worker entirely, so nothing has scrubbed this error yet.
+    scoped = serve_app.state.base_store.scoped("acme")
+    run_id = "run-read-path-redact"
+    await scoped.create_run(
+        run_id=run_id, workflow_name="wf", doc_json="{}", trigger={}
+    )
+    seq = await scoped.begin_execution(run_id=run_id, node_id="check", node_kind="action")
+    await scoped.complete_execution(
+        run_id, seq, status="failed",
+        error=f"401 from jira: token {SECRET} rejected",
+    )
+    # The run row itself has its own status, separate from the
+    # execution's — `complete_execution` only touches `node_executions`.
+    # Bypassing the worker means nothing ever marks the RUN terminal, so
+    # `/events` would loop on heartbeats forever and its generator would
+    # never return. httpx's `ASGITransport` runs the whole ASGI app to
+    # completion before handing back anything (see
+    # `httpx._transports.asgi.ASGITransport.handle_async_request`), so
+    # `client.stream(...)` below would hang forever waiting on a
+    # response that never finishes. Mark the run terminal so the SSE
+    # generator's `if run.status in TERMINAL_STATUSES: ...; return`
+    # fires right after the snapshot frame.
+    await scoped.set_run_status(run_id, "failed", reason="test")
+
+    async with _client(serve_app) as client:
+        resp = await client.get(
+            f"/api/runs/{run_id}/executions", headers=_auth(acme)
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert SECRET not in str(body)
+        assert "401" in body["executions"][0]["error"]
+
+        chan = await client.get(f"/api/runs/{run_id}/channels", headers=_auth(acme))
+        assert SECRET not in str(chan.json())
+
+        async with client.stream(
+            "GET", f"/api/runs/{run_id}/events", headers=_auth(acme)
+        ) as stream:
+            async for line in stream.aiter_lines():
+                if line.startswith("data:"):
+                    assert SECRET not in line
+                    break
+
+    # A foreign tenant's redactor must NOT be seeded with acme's secret.
+    globex = two_tenants["globex"]
+    globex_scoped = serve_app.state.base_store.scoped("globex")
+    g_run_id = "run-read-path-globex"
+    await globex_scoped.create_run(
+        run_id=g_run_id, workflow_name="wf", doc_json="{}", trigger={}
+    )
+    g_seq = await globex_scoped.begin_execution(
+        run_id=g_run_id, node_id="check", node_kind="action"
+    )
+    await globex_scoped.complete_execution(
+        g_run_id, g_seq, status="failed", error=f"leaked {SECRET} unexpectedly"
+    )
+    async with _client(serve_app) as client:
+        resp = await client.get(
+            f"/api/runs/{g_run_id}/executions", headers=_auth(globex)
+        )
+        assert resp.status_code == 200, resp.text
+        # globex has no credential matching SECRET, so it isn't scrubbed
+        # here — proves the redactor really is tenant-scoped, not global.
+        assert SECRET in resp.json()["executions"][0]["error"]

@@ -118,12 +118,19 @@ def build_stage_runner(
     SDK, requires the `d3bs[claude]` extra) or ``openai-compatible``
     (the generic driver — any OpenAI-style endpoint, incl. Ollama)."""
     from .core.drivers import build_driver
+    from .core.log import register_known_secrets
 
     known_secrets = [
         secret
         for p in config.providers.values()
         if (secret := (p.auth.token or p.auth.password))
     ]
+    # M8: the LLM's own key is a credential too — an error body echoed
+    # back from the provider (auth failure, quota message) could contain
+    # it, and that text flows straight into the next turn's tool result.
+    if config.llm.api_key:
+        known_secrets.append(config.llm.api_key)
+    register_known_secrets(known_secrets)
     llm_runner = build_driver(
         config,
         known_secrets=known_secrets,
