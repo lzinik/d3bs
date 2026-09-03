@@ -130,6 +130,7 @@ async def test_real_ticket_reader_spec_through_generic_driver() -> None:
     assert result.outputs["summary"].startswith("Fix the README typo")
     assert result.token_usage == {
         "input_tokens": 50, "output_tokens": 9, "cache_read_input_tokens": 0,
+        "requests_made": 2,  # M3/17: always reported alongside token counts
     }
     # the real prompt rendered with the real ticket, and only the real
     # whitelist was offered. H6: the ticket title/body are untrusted Jira

@@ -18,12 +18,21 @@ import httpx
 _log = logging.getLogger(__name__)
 
 
-DEFAULT_MAX_ATTEMPTS = 4
+# M3: was 4 (3 retries) — a single LLM-driver turn stacking 4 attempts
+# on top of a 40+-turn agent loop was the worst-case multiplier the
+# 2026-09-02 review flagged. 3 (2 retries) still absorbs one 5xx blip
+# and a rate-limit backoff without amplifying a hot loop nearly as
+# much; the openai-compatible driver's own per-node request budget
+# (``LLMConfig.per_node_request_budget``) is the real ceiling on total
+# HTTP requests for a node regardless of this constant.
+DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BASE_DELAY_SECONDS = 0.5
 DEFAULT_MAX_DELAY_SECONDS = 30.0
 
 # HTTP status codes that merit an automatic retry. 429 is rate-limit (honour
-# Retry-After). 502/503/504 are typical transient upstream failures.
+# Retry-After). 502/503/504 are typical transient upstream failures. Every
+# other 4xx (400/401/403/404/422/...) is never retried — it means the
+# request itself is wrong, not that the server is transiently unavailable.
 RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
@@ -49,6 +58,7 @@ async def request_with_retry(
     base_delay: float = DEFAULT_BASE_DELAY_SECONDS,
     max_delay: float = DEFAULT_MAX_DELAY_SECONDS,
     label: str = "http request",
+    on_attempt: Callable[[int], None] | None = None,
 ) -> httpx.Response:
     """Run `send()` with retry on transient errors.
 
@@ -57,10 +67,18 @@ async def request_with_retry(
     `Retry-After` header on 429 responses. Exponential backoff with a small
     random jitter to avoid thundering herds when many workers hit the same
     provider simultaneously.
+
+    ``on_attempt(attempt_number)``, if given, fires just before every
+    physical send (the first try and every retry) — a caller-owned
+    counter hook. The OpenAI-compatible LLM driver uses it to enforce a
+    per-node HTTP request budget across a whole multi-turn stage, which
+    this function has no notion of on its own (M3).
     """
     attempt = 0
     while True:
         attempt += 1
+        if on_attempt is not None:
+            on_attempt(attempt)
         try:
             resp = await send()
         except httpx.TransportError as e:

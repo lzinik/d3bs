@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -340,14 +341,18 @@ async def test_token_usage_accumulated_and_mapped() -> None:
         "input_tokens": 250,
         "output_tokens": 30,
         "cache_read_input_tokens": 40,
+        "requests_made": 2,  # M3/17: always reported alongside token counts
     }
 
 
-async def test_no_usage_means_none() -> None:
+async def test_no_usage_still_reports_requests_made() -> None:
+    """M3/17: requests_made is reported even when the provider never
+    sent a usage block — token_usage is no longer bare None on the ok
+    branch, just missing the token keys."""
     driver, _ = _driver_with([_resp(text="done")])
     result = await driver(_stage(), _spec(tools=[]), {"ticket": "T"}, None)
     assert result.status == "ok"
-    assert result.token_usage is None
+    assert result.token_usage == {"requests_made": 1}
 
 
 # ---------------------------------------------------------------------------
@@ -457,3 +462,139 @@ async def test_run_tests_routes_to_toolbox(tmp_path: Path) -> None:
     payload = json.loads(requests[1]["messages"][3]["content"])
     assert payload["passed"] is True and payload["command"] == "pytest -q"
     assert sandbox.cmds == ["pytest -q"]
+
+
+# ---------------------------------------------------------------------------
+#  M3/17: driver budgets (max_tokens, timeout default, request budget,
+#  wall-clock deadline)
+# ---------------------------------------------------------------------------
+
+
+async def test_max_tokens_included_in_request_body() -> None:
+    driver, requests = _driver_with([_resp(text="done")], default_max_tokens=1234)
+    result = await driver(_stage(), _spec(tools=[]), {"ticket": "T"}, None)
+    assert result.status == "ok"
+    assert requests[0]["max_tokens"] == 1234
+
+
+async def test_default_timeout_applied_when_agent_omits_it() -> None:
+    """Previously `timeout_seconds=None` ran genuinely unbounded — now
+    it falls back to the driver's configured default."""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.3)
+        return httpx.Response(200, json=_resp(text="late"))
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    driver = OpenAICompatDriver(
+        base_url="http://llm.example/v1",
+        default_model="m",
+        client=client,
+        default_timeout_seconds=0.05,
+    )
+    spec = _spec(tools=[], timeout_seconds=None)
+    result = await driver(_stage("slow"), spec, {"ticket": "T"}, None)
+    assert result.status == "failed"
+    assert result.error == "Stage 'slow' exceeded agent timeout_seconds=0.05"
+
+
+async def test_per_node_request_budget_stops_the_loop() -> None:
+    """A harder ceiling than max_iterations: the loop bails once the
+    cumulative HTTP request count (not turn count) hits the budget."""
+    always_call = _resp(tool_calls=[_tc("record_ci_diagnosis", DIAG_ARGS)])
+    driver, requests = _driver_with([always_call] * 10, per_node_request_budget=2)
+    spec = _spec(tools=[CI_DIAGNOSIS_TOOL_NAME], max_iterations=10)
+    result = await driver(_stage(), spec, {"ticket": "T"}, None)
+    assert len(requests) == 2  # stopped well short of max_iterations=10
+    assert result.status == "failed"
+    assert result.error is not None
+    assert "request budget" in result.error
+
+
+async def test_deadline_already_passed_fails_without_any_request() -> None:
+    driver, requests = _driver_with([_resp(text="done")])
+    inputs = {"ticket": "T", "__deadline__": time.time() - 10}
+    result = await driver(_stage("d1"), _spec(tools=[]), inputs, None)
+    assert result.status == "failed"
+    assert result.error is not None and "wall-clock deadline" in result.error
+    assert requests == []
+
+
+async def test_deadline_clamps_the_effective_timeout() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(1.0)
+        return httpx.Response(200, json=_resp(text="late"))
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    driver = OpenAICompatDriver(
+        base_url="http://llm.example/v1", default_model="m", client=client
+    )
+    spec = _spec(tools=[], timeout_seconds=30.0)  # generous per-agent timeout
+    inputs = {"ticket": "T", "__deadline__": time.time() + 0.05}  # sooner
+    result = await driver(_stage("d2"), spec, inputs, None)
+    assert result.status == "failed"
+    assert result.error is not None and "timeout_seconds=" in result.error
+
+
+# ---------------------------------------------------------------------------
+#  M5: usage_sink — the caller-owned running-total mirror
+# ---------------------------------------------------------------------------
+
+
+async def test_usage_sink_mirrors_totals_after_each_completed_turn() -> None:
+    driver, _ = _driver_with(
+        [
+            _resp(
+                tool_calls=[_tc("record_ci_diagnosis", DIAG_ARGS)],
+                usage={"prompt_tokens": 100, "completion_tokens": 20},
+            ),
+            _resp(text="done", usage={"prompt_tokens": 50, "completion_tokens": 5}),
+        ]
+    )
+    sink: dict[str, Any] = {}
+    inputs = {"ticket": "T", "__usage_sink__": sink}
+    result = await driver(_stage(), _spec(tools=[CI_DIAGNOSIS_TOOL_NAME]), inputs, None)
+    assert result.status == "ok"
+    assert sink == result.token_usage  # fully caught up once the turn finishes
+
+
+async def test_usage_sink_keeps_partial_totals_when_cancelled_mid_turn() -> None:
+    """M5: the builder API's streaming endpoint cancels this coroutine
+    directly on client disconnect — usage_sink must already reflect
+    whatever completed before the cancellation lands, so a caller can
+    still bill it."""
+    turn2_started = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if len(body["messages"]) <= 2:  # first turn
+            return httpx.Response(
+                200,
+                json=_resp(
+                    tool_calls=[_tc("record_ci_diagnosis", DIAG_ARGS)],
+                    usage={"prompt_tokens": 10, "completion_tokens": 5},
+                ),
+            )
+        turn2_started.set()
+        await asyncio.sleep(10)  # never completes within the test
+        return httpx.Response(200, json=_resp(text="done"))
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    driver = OpenAICompatDriver(
+        base_url="http://llm.example/v1", default_model="m", client=client
+    )
+    sink: dict[str, Any] = {}
+    inputs = {"ticket": "T", "__usage_sink__": sink}
+    spec = _spec(tools=[CI_DIAGNOSIS_TOOL_NAME])
+    task = asyncio.create_task(driver(_stage(), spec, inputs, None))
+    await asyncio.wait_for(turn2_started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert sink == {
+        "requests_made": 1,
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "cache_read_input_tokens": 0,
+    }

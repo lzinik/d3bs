@@ -33,7 +33,7 @@ One parametrised test per class of check, per the brief:
   (b) suspended tenant -> 401 on every authenticated route
   (c) revoked key -> 401
   (d) principal-cache window contract
-  (e) 402 admission control (trigger, resume [xfail: PR 1.7], builder)
+  (e) 402 admission control (trigger, resume, builder)
   (f) unauthenticated -> 401 on every authenticated route
   (g) webhook ingress: bad token -> 404, bad signature -> 401
 """
@@ -430,12 +430,6 @@ async def test_trigger_402_when_managed_quota_exhausted(
         assert resp.status_code == 402, resp.text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="PR 1.7: POST /runs/{id}/resume does not admission-check quota yet "
-    "(api/runs.py:resume_run has no billing call at all on this branch) — "
-    "once PR 1.7 lands this flips to an unexpected pass; delete the marker then.",
-)
 async def test_resume_402_when_managed_quota_exhausted(app_ctx: AppCtx) -> None:
     token = app_ctx.registry.issue("acme")
     store = app_ctx.app.state.base_store.scoped("acme")

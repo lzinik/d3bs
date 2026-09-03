@@ -330,6 +330,91 @@ async def test_options_pass_through_agent_spec_fields(monkeypatch) -> None:
     assert seen_options["permission_mode"] == "default"
 
 
+async def test_max_turns_defaults_when_agent_omits_max_iterations() -> None:
+    """M3: max_turns=None used to mean genuinely unbounded — an agent
+    that doesn't set max_iterations now gets the driver's default."""
+    seen_options: dict[str, Any] = {}
+
+    async def fake_query(*, prompt: str, options) -> Any:  # noqa: ARG001
+        seen_options["max_turns"] = options.max_turns
+        yield _result_msg()
+
+    spec = AgentSpec(name="a", description="t", prompt="p", tools=[])
+    runner = DefaultStageRunner(sdk_query=fake_query, default_max_turns=17)
+    await runner(_stage_spec(), spec, inputs={}, sandbox=None)
+    assert seen_options["max_turns"] == 17
+
+
+async def test_per_node_request_budget_clamps_max_turns() -> None:
+    """A harder ceiling on top of max_iterations — the SDK gives this
+    driver no lower-level attempt count to enforce directly, so it
+    clamps the only lever available."""
+    seen_options: dict[str, Any] = {}
+
+    async def fake_query(*, prompt: str, options) -> Any:  # noqa: ARG001
+        seen_options["max_turns"] = options.max_turns
+        yield _result_msg()
+
+    spec = AgentSpec(
+        name="a", description="t", prompt="p", tools=[], max_iterations=100
+    )
+    runner = DefaultStageRunner(sdk_query=fake_query, per_node_request_budget=9)
+    await runner(_stage_spec(), spec, inputs={}, sandbox=None)
+    assert seen_options["max_turns"] == 9
+
+
+async def test_requests_made_reported_in_token_usage() -> None:
+    """M3/17: even with no usage block, requests_made (the SDK's own
+    turn count) is always reported."""
+
+    async def fake_query(*, prompt, options):  # noqa: ARG001
+        yield _result_msg()  # usage=None, num_turns=1
+
+    runner = DefaultStageRunner(sdk_query=fake_query)
+    result = await runner(
+        _stage_spec(), _agent_spec(tools=[]), inputs={}, sandbox=None
+    )
+    assert result.status == "ok"
+    assert result.token_usage == {"requests_made": 1}
+
+
+async def test_deadline_already_passed_fails_without_querying() -> None:
+    import time
+
+    queried = False
+
+    async def fake_query(*, prompt, options):  # noqa: ARG001
+        nonlocal queried
+        queried = True
+        yield _result_msg()
+
+    spec = AgentSpec(name="a", description="t", prompt="p", tools=[])
+    runner = DefaultStageRunner(sdk_query=fake_query)
+    inputs = {"__deadline__": time.time() - 10}
+    result = await runner(_stage_spec(), spec, inputs=inputs, sandbox=None)
+    assert result.status == "failed"
+    assert "wall-clock deadline" in result.error
+    assert queried is False
+
+
+async def test_deadline_clamps_the_effective_timeout() -> None:
+    import asyncio
+    import time
+
+    async def slow_query(*, prompt, options):  # noqa: ARG001
+        await asyncio.sleep(1.0)
+        yield _result_msg()
+
+    spec = AgentSpec(
+        name="a", description="t", prompt="p", tools=[], timeout_seconds=30.0
+    )
+    runner = DefaultStageRunner(sdk_query=slow_query)
+    inputs = {"__deadline__": time.time() + 0.05}
+    result = await runner(_stage_spec(), spec, inputs=inputs, sandbox=None)
+    assert result.status == "failed"
+    assert "timeout_seconds=" in result.error
+
+
 async def test_default_model_used_when_spec_has_none(monkeypatch) -> None:
     seen_model: dict[str, Any] = {}
 

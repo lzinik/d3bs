@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 from ..agents import BUILTIN_AGENTS
 from ..core.agent_loader import HookEvent, HookRef, derive_parameters, render_smoke_test
-from ..core.config import ConfigError
+from ..core.config import ConfigError, LLMConfig
 from ..core.drivers.native_tools import NATIVE_TOOL_NAMES
 from ..core.handler_registry import HANDLER_REGISTRY
 from ..core.toolcore import RECORDER_BEHAVIOR, TOOL_DESCRIPTIONS, TOOL_MODELS
@@ -243,6 +243,16 @@ async def get_agent(request: Request, name: str) -> dict[str, Any]:
     raise HTTPException(status_code=404, detail=f"unknown agent {name!r}")
 
 
+def _llm_defaults(request: Request) -> LLMConfig:
+    """The operator's configured LLM call-budget defaults where a
+    config object is reachable (web mode); otherwise an unconfigured
+    ``LLMConfig()`` — serve mode builds a fresh per-tenant config per
+    request/run, so there is no single one to read here."""
+    runtime = getattr(request.app.state, "runtime", None)
+    config = getattr(runtime, "config", None)
+    return config.llm if config is not None else LLMConfig()
+
+
 @router.put("/agents/{name}")
 async def put_agent(request: Request, name: str, body: PutAgentRequest) -> dict[str, Any]:
     """Upsert a custom agent, or customize a builtin in place (the
@@ -257,14 +267,29 @@ async def put_agent(request: Request, name: str, body: PutAgentRequest) -> dict[
             },
         )
     store = store_for(request)
+    # M3: never persist an omitted cap as NULL — a stored agent with no
+    # max_iterations/timeout_seconds used to reach the drivers as an
+    # unbounded stage (SDK max_turns=None) or fall on whatever
+    # constructor default happened to be wired in. Filling the operator
+    # default in explicitly here means the stored row is always the
+    # complete, authoritative spec agent_dict_from_row/AgentSpec expect.
+    llm_defaults = _llm_defaults(request)
     await store.put_agent(
         name,
         description=body.description,
         prompt_template=body.prompt_template,
         model=body.model,
         tools=body.tools,
-        max_iterations=body.max_iterations,
-        timeout_seconds=body.timeout_seconds,
+        max_iterations=(
+            body.max_iterations
+            if body.max_iterations is not None
+            else llm_defaults.default_max_iterations
+        ),
+        timeout_seconds=(
+            body.timeout_seconds
+            if body.timeout_seconds is not None
+            else llm_defaults.default_timeout_seconds
+        ),
         hooks={
             event: [ref.model_dump(exclude_none=True) for ref in refs]
             for event, refs in body.hooks.items()

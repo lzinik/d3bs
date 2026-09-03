@@ -173,24 +173,38 @@ managed split, by-workflow and by-day rollups.
   monthly managed-token cap (NULL = unlimited; shown in
   `tenant list`). The cap gates ONLY the managed path — BYO tenants
   are never blocked.
-- **Enforcement is admission control**: manual triggers and
-  builder/copilot calls that would run managed answer **402** with
-  the reset date while the quota is spent; webhook-dispatched runs
-  are created but **parked** with `wake_at` = the next period start
-  (`status_reason` "managed quota exhausted; resumes <date>") and the
-  workers' claim-due loop re-checks and drives them when quota
-  replenishes; in-flight runs finish (their own limits bound them);
-  managed embedding calls skip softly (`embedded: false`, lexical
-  search) rather than erroring.
+- **Enforcement is admission control**: manual triggers, `POST
+  /runs/{id}/resume` (`force` does not bypass it), and builder/copilot
+  calls that would run managed answer **402** with the reset date while
+  the quota is spent; webhook-dispatched runs are created but
+  **parked** with `wake_at` = the next period start (`status_reason`
+  "managed quota exhausted; resumes <date>") and the workers'
+  claim-due loop re-checks and drives them when quota replenishes;
+  in-flight runs finish (their own limits bound them); managed
+  embedding calls skip softly (`embedded: false`, lexical search)
+  rather than erroring. The worker independently re-checks admission on
+  **every** drive of an `llm_managed` run, not only ones already parked
+  for quota — the endpoint check and the worker check are two
+  independent gates on the same rule, so a run admitted at
+  trigger/resume time but exhausted by the time a worker actually
+  claims it still parks instead of driving.
+- **Partial billing on disconnect**: a builder/copilot streaming turn
+  cancelled mid-flight (client disconnect, server timeout) is still
+  billed for whatever the driver had accumulated before cancellation —
+  the `usage_events` row is written with `partial=true` rather than
+  silently dropped.
 
 Known limitations: managed attribution is run-scoped at runtime build
 (an action-only managed run bills zero; a run is never split
-BYO/managed); the openai-compatible driver reports usage only on
-successful turns, so failed attempts are unmetered (follow-up); with
-no platform env set, a credless tenant falls through to the driver's
-process-env key chain unflagged — keep `OPENAI_API_KEY`/`D3BS_API_KEY`
-out of worker environments (operational check in the release
-walkthrough).
+BYO/managed); a turn that fails outright (an HTTP error, not a
+disconnect) still reports no `token_usage` and stays unmetered —
+partial billing only covers the client-disconnect/cancellation case
+above; the SDK driver additionally has no incremental usage signal to
+feed a cancelled turn's partial billing (only the OpenAI-compatible
+driver does); with no platform env set, a credless tenant falls
+through to the driver's process-env key chain unflagged — keep
+`OPENAI_API_KEY`/`D3BS_API_KEY` out of worker environments
+(operational check in the release walkthrough).
 
 ## Agents + AI builder in serve mode
 

@@ -181,7 +181,20 @@ checkpoints:
   and continues.
 - **Limits are hard** — `max_node_executions` / `max_duration` /
   `max_llm_calls` (agent-backed attempts only); breach terminates the run
-  `escalated` with reason `limit_breached:<which>`.
+  `escalated` with reason `limit_breached:<which>`. `max_llm_calls` bounds
+  agent **attempts** as counted by the engine (unchanged by this section);
+  it does not bound HTTP requests. Each attempt can spend up to
+  `LLMConfig.per_node_request_budget` (default 60) actual HTTP requests —
+  enforced in the OpenAI-compatible driver's own request loop and, for the
+  Claude Agent SDK driver, via a `max_turns` clamp (no lower-level
+  per-request hook exists in `ClaudeAgentOptions`) — so the worst-case
+  request volume for one node is `max_llm_calls × per_node_request_budget`.
+  Drivers report the requests an attempt actually spent back as
+  `StageResult.token_usage["requests_made"]`. See `core/config.py`'s
+  `LLMConfig` for the full set of driver-level defaults
+  (`default_max_iterations`, `default_timeout_seconds`,
+  `default_max_tokens`, `per_node_request_budget`), applied whenever an
+  agent doesn't declare its own `max_iterations` / `timeout_seconds`.
 - **Exactly-once side effects** — a `started` execution row is persisted
   *before* any work; action nodes additionally journal `pending` before
   invocation and `done` + result after, keyed by `idem_key =
