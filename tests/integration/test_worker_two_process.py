@@ -93,12 +93,25 @@ def _spawn_worker(dsn: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
             dsn,
             "--tick-seconds",
             "0.3",
+            # lease/heartbeat/grace keep their original ~5:1 ratio but at
+            # 5x the absolute size: on a heavily loaded machine (load
+            # average 16+, reproduced 2026-09-03) the OLD 1s heartbeat
+            # cadence against a 3s lease left almost no slack — a single
+            # delayed heartbeat tick (very plausible when this process's
+            # own asyncio loop is starved of CPU) could miss its own
+            # lease window and self-reap a run it still legitimately
+            # owns, racing its own in-flight drive against its own
+            # reclaim. That is a genuine hazard of these test-only
+            # timings, not something these tests mean to characterize —
+            # widen the absolute margin so ordinary scheduling jitter
+            # can't manufacture it, while keeping the same relative
+            # cadence the park/reap tests rely on.
             "--lease-seconds",
-            "3",
+            "15",
             "--heartbeat-seconds",
-            "1",
+            "3",
             "--grace-seconds",
-            "1",
+            "5",
         ],
         env=env,
         stdout=subprocess.PIPE,
@@ -131,8 +144,8 @@ async def _spawn_ready_workers(
     env: dict[str, str],
     *,
     count: int = 2,
-    timeout: float = 25.0,
-    attempts: int = 4,
+    timeout: float = 40.0,
+    attempts: int = 5,
 ) -> list[subprocess.Popen[bytes]]:
     """Spawn ``count`` workers and wait until each has logged
     "worker.started" (setup done, ticking on its own cadence) before
@@ -187,7 +200,19 @@ async def _spawn_ready_workers(
     raise last_exc
 
 
-async def _wait_status(pool: Any, run_pred: str, want: str, timeout: float = 30) -> str:
+async def _wait_status(pool: Any, run_pred: str, want: str, timeout: float = 60) -> str:
+    """Bounded poll on durable state (never a fixed sleep): the deadline
+    is generous by design, not tuned to a specific timeline. A real
+    `d3bs worker` cold start (Python import, asyncpg pool, idempotent
+    schema DDL) plus a genuine drive competes with whatever else is
+    running on the machine — reproduced taking well over the previous
+    30s default under concurrent load (2026-09-03) with nothing stuck,
+    just slow. Callers pass an even larger timeout when the awaited
+    state additionally depends on a lease expiring/being reaped, or on
+    a SECOND worker's cold start (e.g. the post-handoff "done" wait in
+    test_park_kill_handoff).
+    """
+
     async def _poll() -> str:
         while True:
             row = await pool.fetchrow(
@@ -202,9 +227,11 @@ async def _wait_status(pool: Any, run_pred: str, want: str, timeout: float = 30)
 
 
 async def _wait_done_count(
-    pool: Any, workflow_name: str, want: int, timeout: float = 90
+    pool: Any, workflow_name: str, want: int, timeout: float = 180
 ) -> None:
-    """Poll until at least ``want`` runs of ``workflow_name`` are 'done'."""
+    """Poll until at least ``want`` runs of ``workflow_name`` are 'done'.
+    See `_wait_status` on why the default deadline is generous rather
+    than tuned to an expected timeline."""
 
     async def _poll() -> None:
         while True:
@@ -247,6 +274,17 @@ async def _store_workflow(pg_store, yaml_text: str, name: str) -> None:  # type:
 
 
 async def test_park_kill_handoff(env_stack: dict[str, Any], pg_store) -> None:  # type: ignore[no-untyped-def]
+    """The contract: a run parked mid-drive by a worker that is then
+    SIGKILLed (no drain, no release) completes EXACTLY ONCE, on the
+    surviving worker, once its lease (3s) + grace (1s) expire and the
+    reaper reclaims it — not that any particular wall-clock deadline is
+    hit. Both waits below are bounded polls on durable state (run
+    status), never a fixed sleep or single check, and their deadlines
+    are deliberately generous rather than tuned to worker_a's/worker_b's
+    expected cold-start time — a real `d3bs worker` start competes with
+    whatever else is on the machine, and this test's job is to prove
+    the handoff completes, not to prove it completes fast.
+    """
     pool = env_stack["pool"]
     await _store_workflow(pg_store, WF_PARKING, "parky")
     queue = PostgresWorkQueue(pool)
@@ -261,20 +299,27 @@ async def test_park_kill_handoff(env_stack: dict[str, Any], pg_store) -> None:  
 
     worker_a = _spawn_worker(env_stack["dsn"], env_stack["env"])
     try:
-        run_id = await _wait_status(pool, "workflow_name = 'parky'", "parked")
+        # cold start + drive through "check" before parking on "nap".
+        run_id = await _wait_status(pool, "workflow_name = 'parky'", "parked", timeout=90)
     finally:
         worker_a.kill()  # SIGKILL — no drain, no release
-        worker_a.wait(timeout=10)
+        worker_a.wait(timeout=30)
 
-    # Worker B picks up the wake and finishes the second half.
+    # Worker B picks up the wake and finishes the second half: its own
+    # cold start, PLUS waiting out worker_a's lease+grace before the
+    # reaper reclaims the run, PLUS the remaining drive — a generous
+    # deadline accounts for all three stacking under load.
     worker_b = _spawn_worker(env_stack["dsn"], env_stack["env"])
     try:
-        done_id = await _wait_status(pool, "workflow_name = 'parky'", "done")
+        done_id = await _wait_status(pool, "workflow_name = 'parky'", "done", timeout=150)
     finally:
         worker_b.send_signal(signal.SIGTERM)
-        worker_b.wait(timeout=30)
+        worker_b.wait(timeout=60)
     assert done_id == run_id
 
+    # completeness + exactly-once: the SAME run finished, having driven
+    # every node exactly once (no duplicate/replayed execution from the
+    # killed worker_a re-surfacing after the handoff).
     execs = await pg_store.scoped("acme").list_executions(run_id)
     assert [(e.node_id, e.status) for e in execs] == [
         ("check", "ok"), ("nap", "ok"), ("check2", "ok"),
@@ -297,10 +342,12 @@ async def test_reap_and_recover(env_stack: dict[str, Any], pg_store) -> None:  #
     )
     worker = _spawn_worker(env_stack["dsn"], env_stack["env"])
     try:
-        await _wait_status(pool, f"run_id = '{run_id}'", "done")
+        # cold start + reap the planted stall + drive to done: generous
+        # deadline for the same reason as test_park_kill_handoff above.
+        await _wait_status(pool, f"run_id = '{run_id}'", "done", timeout=90)
     finally:
         worker.send_signal(signal.SIGTERM)
-        worker.wait(timeout=30)
+        worker.wait(timeout=60)
     row = await pool.fetchrow(
         "SELECT status, owner_id FROM workflow_runs WHERE run_id = $1", run_id
     )
@@ -428,12 +475,12 @@ async def test_two_workers_share_the_load(env_stack: dict[str, Any], pg_store) -
                              "workflow_name": "fasty", "body": {"n": i}},
                 )
             )
-        await _wait_done_count(pool, "fasty", n_events, timeout=90)
+        await _wait_done_count(pool, "fasty", n_events, timeout=180)
     finally:
         for w in workers:
             w.send_signal(signal.SIGTERM)
         for w in workers:
-            w.wait(timeout=30)
+            w.wait(timeout=60)
 
     rows = await pool.fetch(
         "SELECT claimed_by, attempts FROM queue_events WHERE event_id LIKE 'd-load-%'"
@@ -483,7 +530,7 @@ async def test_two_workers_both_participate(env_stack: dict[str, Any], pg_store)
                     )
                 )
             total_enqueued += batch
-            await _wait_done_count(pool, "fasty", total_enqueued, timeout=45)
+            await _wait_done_count(pool, "fasty", total_enqueued, timeout=120)
             rows = await pool.fetch(
                 "SELECT DISTINCT claimed_by FROM queue_events"
                 " WHERE event_id LIKE 'd-share-%' AND status = 'done'"
@@ -495,7 +542,7 @@ async def test_two_workers_both_participate(env_stack: dict[str, Any], pg_store)
         for w in workers:
             w.send_signal(signal.SIGTERM)
         for w in workers:
-            w.wait(timeout=30)
+            w.wait(timeout=60)
 
     assert len(seen_owners) >= 2, (
         f"only one owner ({seen_owners!r}) claimed events across "
