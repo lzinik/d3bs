@@ -125,3 +125,31 @@ async def test_run_forever_observes_heartbeat_failure_and_exits(
 
     assert worker.healthy is False
     assert worker._active == {}
+
+
+async def test_tick_sweeps_dead_letter_exhausted_every_cadence(
+    worker: HostedWorker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M14: ``dead_letter_exhausted`` (a claimed row stuck past its
+    attempts budget with an expired claim — see
+    ``tests/integration/test_pg_queue.py`` for the queue-level proof it
+    correctly dead-letters) must actually run from the worker's own
+    tick loop on its normal cadence, not merely be reachable by hand —
+    otherwise a poison event never gets resolved in a real deployment
+    that never calls it directly."""
+    calls = 0
+
+    class _CountingQueue(_EmptyQueue):
+        async def dead_letter_exhausted(self) -> list[int]:
+            nonlocal calls
+            calls += 1
+            return []
+
+    worker._pool = object()  # unused by the no-op reap/claim below
+    worker._queue = _CountingQueue()  # type: ignore[assignment]
+    monkeypatch.setattr("d3bs.hosted.worker.reap_expired", _noop_reap_expired)
+    monkeypatch.setattr("d3bs.hosted.worker.claim_due_runs", _noop_claim_due_runs)
+
+    await worker.tick()
+    await worker.tick()
+    assert calls == 2
