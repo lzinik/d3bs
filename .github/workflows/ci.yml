@@ -134,7 +134,12 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────────
   #  Postgres leg — the hosted store backend against a real Postgres:
   #  the shared StoreContract mixin plus pg-specific cases (journal
-  #  durability, seq concurrency, tenant scoping).
+  #  durability, seq concurrency, tenant scoping). Also the coverage gate
+  #  (PR 2.7 / M22): unit + integration together under one combined report
+  #  is the only way to see the WHOLE `src/d3bs` picture — `tests/unit`
+  #  structurally cannot import `d3bs.hosted` (see
+  #  test_workflow_import_clean.py's AST forbid list), so hosted/* code is
+  #  only reachable from here.
   # ─────────────────────────────────────────────────────────────────────────
 
   test-postgres:
@@ -166,11 +171,61 @@ jobs:
       - name: Install package with the postgres extra
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,postgres]" httpx
+          pip install -e ".[dev,postgres]" coverage[toml] httpx
 
-      - name: Run postgres integration tests
+      - name: Enable coverage for subprocesses
+        # `d3bs worker` child processes (spawned by
+        # tests/integration/test_worker_two_process.py and friends) are
+        # not run through `coverage run` directly — COVERAGE_PROCESS_START
+        # + this .pth (coverage.py's documented subprocess recipe) makes
+        # every Python process that starts with it set drop its own
+        # `.coverage.*` fragment, so `coverage combine` below picks up
+        # `hosted/worker.py` too instead of leaving it permanently 0%.
         run: |
-          pytest tests/integration/ -q --tb=short --strict-markers --strict-config
+          SITE_PACKAGES=$(python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+          echo "import coverage; coverage.process_startup()" > "$SITE_PACKAGES/coverage_subprocess.pth"
+          echo "COVERAGE_PROCESS_START=$GITHUB_WORKSPACE/pyproject.toml" >> "$GITHUB_ENV"
+
+      - name: Run unit tests (coverage)
+        run: |
+          coverage run -m pytest tests/unit/ tests/phase0/test_hook_unit.py \
+            -q --tb=short --strict-markers --strict-config
+
+      - name: Run postgres integration tests (coverage)
+        run: |
+          coverage run -m pytest tests/integration/ -q --tb=short --strict-markers --strict-config
+
+      - name: Report coverage fragment count
+        # Diagnostic only (M22 follow-up, 2026-09-03): confirms
+        # COVERAGE_PROCESS_START + the subprocess .pth actually produced
+        # a fragment per `d3bs worker` child that got a chance to flush
+        # (SIGTERM'd ones do, via [tool.coverage.run] sigterm=true;
+        # SIGKILL'd ones — several of these tests deliberately SIGKILL a
+        # worker — can never flush, by construction, since SIGKILL is
+        # unblockable at the OS level). A LOW count here is expected, not
+        # itself a bug: don't read "N fragments" as "N should equal the
+        # number of worker subprocesses spawned".
+        run: |
+          ls -la .coverage.* 2>/dev/null | wc -l
+
+      - name: Combine coverage and enforce the floor
+        # The floor lives in pyproject.toml's [tool.coverage.report]
+        # fail_under — one number, not one per workflow file. See that
+        # file's comment for why it's 82, not 85: this job's own install
+        # step (above) never adds the `claude` extra, so every unit test
+        # exercising `core/drivers/`'s claude-agent-sdk driver is entirely
+        # ABSENT here (not skipped — literally 116 fewer collected items
+        # than the full-extras `test (py3.12)`/`test (py3.13)` jobs measure,
+        # confirmed 2026-09-03 by diffing this job's own "1434 passed, 13
+        # skipped" against test-no-sdk's IDENTICAL count and py3.12/py3.13's
+        # "1563 passed" with nothing else different) — this job can
+        # structurally never reach the coverage % a full-extras run does,
+        # regardless of subprocess capture (which IS working: this job's
+        # fragment count matches a local repro of the same recipe exactly,
+        # and hosted/worker.py itself reports high-80s%, not near-zero).
+        run: |
+          coverage combine
+          coverage report
 
   # ─────────────────────────────────────────────────────────────────────────
   #  No-SDK leg — the vendor-neutrality gate: engine, workflow CLI, and the

@@ -35,6 +35,10 @@ dev = [
     "vcrpy>=6.0",
     "ruff>=0.6",
     "mypy>=1.11",
+    # Property-based / model-based testing (PR 2.7): strategies for
+    # refs/conditions/trigger_map/schema plus the RuleBasedStateMachine
+    # store-contract test.
+    "hypothesis>=6.100",
 ]
 
 [project.scripts]
@@ -65,6 +69,62 @@ markers = [
     "requires_postgres: needs a Postgres at $D3BS_TEST_POSTGRES_DSN (admin DSN; tests create scratch databases)",
     "requires_docker: needs a running Docker daemon",
 ]
+
+# ---------------------------------------------------------------------------
+#  Coverage (PR 2.7 / M22): one config shared by every leg that measures
+#  coverage — `ci.yml`'s postgres leg and `nightly.yml`'s dedicated job.
+#  `parallel = true` + `concurrency` let `d3bs worker` SUBPROCESSES (spawned
+#  by tests/integration/test_worker_two_process.py and friends) write their
+#  own `.coverage.<hostname>.<pid>` fragment via `COVERAGE_PROCESS_START`
+#  (see ci.yml/nightly.yml) instead of losing that process's coverage
+#  entirely; `coverage combine` merges every fragment before the report.
+#  `sigterm = true` flushes a fragment even when a leg kills a still-running
+#  worker at teardown (the integration suite does this routinely).
+# ---------------------------------------------------------------------------
+[tool.coverage.run]
+source = ["src/d3bs"]
+branch = true
+parallel = true
+concurrency = ["multiprocessing", "thread"]
+sigterm = true
+
+[tool.coverage.report]
+# No-regression floor (PR 2.7 / M22).
+#
+# 82, not 85/86 — corrected 2026-09-03 against a REAL `ci.yml` postgres-leg
+# run (subprocess capture confirmed working: 9 coverage fragments combined,
+# an exact match for the same recipe reproduced locally with the same
+# `.pth` mechanism; hosted/worker.py itself reported high-80s%, not
+# near-zero). The gap from the earlier 86% estimate isn't capture at all —
+# it's that THIS job's own install step (`pip install -e ".[dev,postgres]"`,
+# no `claude` extra) never installs claude-agent-sdk, so every unit test
+# that exercises `core/drivers/`'s claude-agent-sdk driver is entirely
+# ABSENT from what this job collects (not skipped — 116 fewer collected
+# items than `test (py3.12)`/`test (py3.13)`'s full-extras runs measure;
+# `test (postgres backend)`'s own "1434 passed, 13 skipped" is identical to
+# `test (no claude-agent-sdk)`'s count on the same run). That's this job's
+# pre-existing, intentional shape (a lean, fast, postgres-focused leg,
+# not meant to duplicate the SDK-extras jobs) — not something to fix by
+# widening its install here, and not a subprocess-capture bug. The
+# measured total on 2026-09-03 was 83%; this floor is that minus 1.
+# Follow-up: if `test (postgres backend)` ever gains the `claude` extra
+# (or a dedicated full-extras coverage job replaces it), re-measure and
+# raise this back toward the 86% a full-extras run actually achieves.
+# A floor, not a target: it exists to catch a regression, not to cap
+# improvement — raise it as coverage grows, never lower it to un-block a
+# red PR for a reason other than the one documented here.
+fail_under = 82
+skip_covered = false
+sort = "cover"
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "\\.\\.\\.",
+]
+
+[tool.coverage.html]
+directory = "htmlcov"
 
 [tool.ruff]
 line-length = 110

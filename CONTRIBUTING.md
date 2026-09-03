@@ -22,9 +22,26 @@ d3bs config-check
 
 ## Tests
 
+CI runs each of these as a separate leg (see `.github/workflows/ci.yml`);
+run whichever one touches what you changed before opening a PR.
+
 ```bash
-# Fast unit suite — runs in seconds, no network, no Docker.
+# Unit — fast, no network, no Docker, no d3bs.hosted import (see below).
 pytest tests/unit -q
+
+# Postgres integration — the hosted store/worker/queue backend, plus the
+# model-based store contract's Postgres twin. Needs an ADMIN dsn; each
+# test creates+drops its own scratch database, so this is safe to point
+# at a local Postgres.
+D3BS_TEST_POSTGRES_DSN=postgresql://localhost:5432/postgres pytest tests/integration -q
+
+# No-SDK leg — same unit suite, but installed WITHOUT the `claude` extra
+# (`pip install -e ".[dev]"` only): the vendor-neutrality gate.
+pytest tests/unit -q
+
+# CLI smoke — `d3bs --help` and friends still wire up (see ci.yml's
+# cli-smoke job for the exact command list).
+d3bs --help
 
 # Full suite — needs Docker daemon and may hit real Jira/GitLab if creds set.
 pytest tests/ -q
@@ -32,10 +49,61 @@ pytest tests/ -q
 # A single file or test:
 pytest tests/unit/test_config.py -q
 pytest tests/unit/test_config.py::test_config_from_env -q
+
+# Nightly-only legs (slow / expensive; not run on every PR — see
+# nightly.yml): tests/phase0/ (real Docker), tests/soak/ (Tier-1 fixture
+# soak), scripts/phase5_exit.py (the hosted multi-tenant exit harness),
+# and the coverage job below.
 ```
 
 `pytest-asyncio` is configured in `auto` mode — async tests don't need
 the `@pytest.mark.asyncio` decorator.
+
+### `tests/unit` may not import `d3bs.hosted`
+
+The hosted (multi-tenant Postgres) stack pulls in `asyncpg`/
+`cryptography` — dependencies the `dev` extra alone doesn't install.
+CI's `test`/`test-no-sdk` legs install `pip install -e ".[dev,claude]"` /
+`".[dev]"` (no `postgres` extra) and run `tests/unit/`; a module-level
+`import d3bs.hosted` anywhere under `tests/unit/` would fail those legs
+at COLLECTION time with an `ImportError`, before a single test runs. A
+test that genuinely needs `d3bs.hosted` — even a DB-free one, faking its
+Postgres pool in-memory (see
+`tests/integration/test_hosted_worker_unit.py`) — belongs in
+`tests/integration/` instead, which always installs the `postgres`
+extra. `tests/unit/test_workflow_import_clean.py` separately AST-scans
+`src/d3bs` itself for the analogous rule about `api/`'s module-level
+imports and the Claude SDK's single-import-site invariant — worth
+reading if you're touching either.
+
+### Property-based and model-based tests (hypothesis)
+
+`tests/unit/test_props_*.py` fuzz the workflow document's parsing/
+evaluation layer — `refs.py` ($-reference resolution), `conditions.py`
+(the native edge-condition sandbox), `trigger_map.py` (webhook `$payload`
+mapping), and `schema.py` (document validation, including every Phase-1
+numeric ceiling) — against generated inputs instead of hand-picked
+examples. `tests/unit/test_store_model_based.py` (SQLite) and
+`tests/integration/test_pg_store_model_based.py` (Postgres) drive the
+SAME `hypothesis.stateful.RuleBasedStateMachine`
+(`tests/store_model_machine.py`) — a random SEQUENCE of store calls
+checked against an in-memory model on each backend, catching
+divergence a single example never would.
+
+CI runs a fixed, derandomized seed (`tests/unit/conftest.py`'s
+`d3bs-ci` hypothesis profile) so a red build reproduces exactly, every
+time, with no flake-and-rerun. To explore MORE of the input space
+locally (randomized, not just the CI seed):
+
+```bash
+HYPOTHESIS_PROFILE=default pytest tests/unit/test_props_refs.py -q
+```
+
+A failure hypothesis finds is automatically shrunk to a minimal
+reproducing example in the failure output — paste that literal input
+into a regular example-based test once you've fixed the bug, so the
+specific case stays pinned even if the property itself is later
+loosened.
 
 ## Lint and typecheck
 

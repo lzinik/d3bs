@@ -31,6 +31,26 @@ from d3bs.hosted.tenants import create_tenant
 
 pytestmark = [pytest.mark.requires_postgres, pytest.mark.slow]
 
+# PR 2.7: when `COVERAGE_PROCESS_START` is set (ci.yml's/nightly.yml's
+# postgres leg — see pyproject.toml's [tool.coverage.*]), every `d3bs
+# worker` subprocess this module spawns starts under `coverage.
+# process_startup()` instrumentation: line-tracing every statement it
+# executes measurably slows both cold start (import + asyncpg pool +
+# schema DDL) and steady-state tick throughput. That's real, expected
+# overhead, not a hang — but it means the FIXED deadlines below (sized
+# for an uninstrumented worker) are too tight under coverage specifically;
+# a real regression they're meant to catch should still show up scaled,
+# just later. `COVERAGE_PROCESS_START` is inherited into `env_stack`'s
+# `env` (built from `**os.environ`) and so into every spawned worker's
+# own environment — checking it in THIS process is exactly checking
+# whether the workers this test is about to spawn will run instrumented.
+_COVERAGE_SCALE = 3.0 if os.environ.get("COVERAGE_PROCESS_START") else 1.0
+
+
+def _scaled(seconds: float) -> float:
+    return seconds * _COVERAGE_SCALE
+
+
 WF_PARKING = """\
 workflow: parky
 trigger:
@@ -144,7 +164,7 @@ async def _spawn_ready_workers(
     env: dict[str, str],
     *,
     count: int = 2,
-    timeout: float = 40.0,
+    timeout: float = _scaled(40.0),
     attempts: int = 5,
 ) -> list[subprocess.Popen[bytes]]:
     """Spawn ``count`` workers and wait until each has logged
@@ -200,7 +220,7 @@ async def _spawn_ready_workers(
     raise last_exc
 
 
-async def _wait_status(pool: Any, run_pred: str, want: str, timeout: float = 60) -> str:
+async def _wait_status(pool: Any, run_pred: str, want: str, timeout: float = _scaled(60)) -> str:
     """Bounded poll on durable state (never a fixed sleep): the deadline
     is generous by design, not tuned to a specific timeline. A real
     `d3bs worker` cold start (Python import, asyncpg pool, idempotent
@@ -227,7 +247,7 @@ async def _wait_status(pool: Any, run_pred: str, want: str, timeout: float = 60)
 
 
 async def _wait_done_count(
-    pool: Any, workflow_name: str, want: int, timeout: float = 180
+    pool: Any, workflow_name: str, want: int, timeout: float = _scaled(180)
 ) -> None:
     """Poll until at least ``want`` runs of ``workflow_name`` are 'done'.
     See `_wait_status` on why the default deadline is generous rather
@@ -493,7 +513,7 @@ async def test_two_workers_share_the_load(env_stack: dict[str, Any], pg_store) -
                              "workflow_name": "fasty", "body": {"n": i}},
                 )
             )
-        await _wait_done_count(pool, "fasty", n_events, timeout=180)
+        await _wait_done_count(pool, "fasty", n_events, timeout=_scaled(180))
     finally:
         for w in workers:
             w.send_signal(signal.SIGTERM)
@@ -527,13 +547,20 @@ async def test_two_workers_both_participate(env_stack: dict[str, Any], pg_store)
     batches — a persistent single-owner outcome stops being startup
     jitter and starts being a real regression (e.g. one worker wedged,
     or a fairness bug in `claim`), which is what still fails here.
+
+    PR 2.7: under `COVERAGE_PROCESS_START` (see `_COVERAGE_SCALE`'s
+    docstring at the top of this module) each `d3bs worker` subprocess
+    ticks measurably slower, so both the per-attempt done-count deadline
+    AND the retry budget are widened -- more real wall-clock time per
+    attempt, and more attempts, not a weaker assertion:
+    `len(seen_owners) >= 2` is unchanged either way.
     """
     pool = env_stack["pool"]
     await _store_workflow(pg_store, WF_FAST, "fasty")
     queue = PostgresWorkQueue(pool)
     workers = await _spawn_ready_workers(env_stack["dsn"], env_stack["env"])
     batch = 40
-    max_attempts = 3
+    max_attempts = int(3 * _COVERAGE_SCALE)
     seen_owners: set[str] = set()
     total_enqueued = 0
     try:
@@ -548,7 +575,7 @@ async def test_two_workers_both_participate(env_stack: dict[str, Any], pg_store)
                     )
                 )
             total_enqueued += batch
-            await _wait_done_count(pool, "fasty", total_enqueued, timeout=120)
+            await _wait_done_count(pool, "fasty", total_enqueued, timeout=_scaled(120))
             rows = await pool.fetch(
                 "SELECT DISTINCT claimed_by FROM queue_events"
                 " WHERE event_id LIKE 'd-share-%' AND status = 'done'"
