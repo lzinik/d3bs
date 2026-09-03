@@ -44,6 +44,13 @@ import httpx
 PORT = 8899
 BASE = f"http://127.0.0.1:{PORT}"
 
+# The harness's fake LLM/embeddings endpoints are plain-HTTP loopback servers.
+# Since PR #56 (outbound URL policy) tenant-supplied base URLs are rejected unless
+# the operator allows http:// and the loopback host explicitly; the serve/worker
+# children inherit these from os.environ. Real deployments never set them.
+os.environ.setdefault("D3BS_EGRESS_ALLOW_HTTP", "1")
+os.environ.setdefault("D3BS_EGRESS_ALLOW_HOSTS", "127.0.0.1,localhost")
+
 SECRETS = {"acme": "hook-acme-secret-0123456789", "globex": "hook-globex-secret-01234"}
 SENTINELS = {"acme": "tok-acme-sentinel-0123456789", "globex": "tok-globex-sentinel-0123"}
 #: Per-tenant llm.api_key sentinels the fake LLM must see (and no other).
