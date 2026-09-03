@@ -5,8 +5,10 @@ descendants of the kill9 test.
   a timer; A is SIGKILLed; worker B claims the wake and completes it.
 - reap: a planted stalled 'running' row (dead owner, expired lease) is
   reaped and driven to done by a real worker.
-- concurrency: 10 events, two live workers, all runs done, both owners
-  appear in the claim history.
+- concurrency: 40 events, two live workers, all runs done, disjoint and
+  complete (test_two_workers_share_the_load) with genuine cross-process
+  participation proven separately, retry-tolerant of the worker-startup
+  race (test_two_workers_both_participate).
 """
 
 from __future__ import annotations
@@ -129,8 +131,8 @@ async def _spawn_ready_workers(
     env: dict[str, str],
     *,
     count: int = 2,
-    timeout: float = 15.0,
-    attempts: int = 3,
+    timeout: float = 25.0,
+    attempts: int = 4,
 ) -> list[subprocess.Popen[bytes]]:
     """Spawn ``count`` workers and wait until each has logged
     "worker.started" (setup done, ticking on its own cadence) before
@@ -138,7 +140,12 @@ async def _spawn_ready_workers(
     sleep, which under load proved too short often enough that one
     worker could claim + drive an entire batch before the other's
     first tick ever fired (a startup race, not anything this module's
-    tests mean to assert on).
+    tests mean to assert on). ``timeout``/``attempts`` are generous on
+    purpose: a cold `d3bs worker` start (Python import, asyncpg pool,
+    full schema DDL) has been observed to take well over 15s on a
+    machine already under load (reproduced with a 7+ load average on
+    2026-09-03) without anything actually being stuck — a short gate
+    here just turns ordinary CPU contention into a spurious failure.
 
     Retries the whole batch (bounded) if a worker exits or the gate
     times out: a fresh-database `d3bs worker` startup runs
@@ -192,6 +199,25 @@ async def _wait_status(pool: Any, run_pred: str, want: str, timeout: float = 30)
             await asyncio.sleep(0.2)
 
     return await asyncio.wait_for(_poll(), timeout)
+
+
+async def _wait_done_count(
+    pool: Any, workflow_name: str, want: int, timeout: float = 90
+) -> None:
+    """Poll until at least ``want`` runs of ``workflow_name`` are 'done'."""
+
+    async def _poll() -> None:
+        while True:
+            n = await pool.fetchval(
+                "SELECT COUNT(*) FROM workflow_runs"
+                " WHERE workflow_name = $1 AND status = 'done'",
+                workflow_name,
+            )
+            if int(n) >= want:
+                return
+            await asyncio.sleep(0.3)
+
+    await asyncio.wait_for(_poll(), timeout)
 
 
 @pytest.fixture
@@ -368,19 +394,28 @@ async def test_stalled_driver_writes_rejected_after_reclaim_pg(pg_store) -> None
 
 
 async def test_two_workers_share_the_load(env_stack: dict[str, Any], pg_store) -> None:  # type: ignore[no-untyped-def]
+    """The contract two concurrent `d3bs worker` processes must uphold:
+    every enqueued event is claimed exactly once (disjointness) and
+    every one of them drives its run to completion (completeness).
+
+    Whether the SECOND worker happens to win any claims in THIS run is
+    scheduler timing, not part of the contract — see "Assert the
+    contract, not the implementation" in tasks/lessons.md. dispatch_event
+    acks (and hands the queue claim back) almost immediately instead of
+    holding it for the whole drive (C3), so a worker with even a modest
+    process-startup head start can drain a whole batch across a couple
+    of its own 0.3s ticks before the other worker's first tick ever
+    fires. `_spawn_ready_workers` proves both processes are PAST SETUP
+    and on their own tick cadence before any event exists to race over,
+    but it cannot prove either has completed a first tick — worker.py
+    has no such "ticked at least once" evidence to wait on (see the PR
+    body for the harness addition this proposes). Genuine cross-process
+    participation is proven separately, with retries tolerant of that
+    startup race, by test_two_workers_both_participate below.
+    """
     pool = env_stack["pool"]
     await _store_workflow(pg_store, WF_FAST, "fasty")
     queue = PostgresWorkQueue(pool)
-    # dispatch_event now acks (and hands the queue claim back) almost
-    # immediately instead of holding it for the whole drive (C3), so a
-    # worker with even a modest process-startup head start can drain a
-    # batch across a couple of its own 0.3s ticks before the other
-    # worker's first tick ever fires — a startup race, not something
-    # this test means to assert on. `_spawn_ready_workers` waits for
-    # both processes to report "worker.started" (past setup, on their
-    # own tick cadence) before any event exists to race over; a batch
-    # much larger than one worker's per-tick concurrency (default 4)
-    # adds margin against any residual scheduling jitter on top.
     workers = await _spawn_ready_workers(env_stack["dsn"], env_stack["env"])
     n_events = 40
     try:
@@ -393,30 +428,76 @@ async def test_two_workers_share_the_load(env_stack: dict[str, Any], pg_store) -
                              "workflow_name": "fasty", "body": {"n": i}},
                 )
             )
-
-        async def _all_done() -> None:
-            while True:
-                n = await pool.fetchval(
-                    "SELECT COUNT(*) FROM workflow_runs"
-                    " WHERE workflow_name = 'fasty' AND status = 'done'"
-                )
-                if int(n) == n_events:
-                    return
-                await asyncio.sleep(0.3)
-
-        await asyncio.wait_for(_all_done(), 90)
+        await _wait_done_count(pool, "fasty", n_events, timeout=90)
     finally:
         for w in workers:
             w.send_signal(signal.SIGTERM)
         for w in workers:
             w.wait(timeout=30)
 
-    owners = await pool.fetch(
-        "SELECT DISTINCT claimed_by FROM queue_events WHERE status = 'done'"
-    )
-    assert len(owners) >= 2  # both workers actually claimed events
-    # every event exactly once
     rows = await pool.fetch(
-        "SELECT attempts FROM queue_events WHERE event_id LIKE 'd-load-%'"
+        "SELECT claimed_by, attempts FROM queue_events WHERE event_id LIKE 'd-load-%'"
     )
-    assert len(rows) == n_events and all(r["attempts"] == 1 for r in rows)
+    # completeness: every enqueued event was claimed and acked (all 40
+    # rows exist and record a real claimant) and its run reached 'done'
+    # (already awaited above).
+    assert len(rows) == n_events
+    assert all(r["claimed_by"] is not None for r in rows)
+    # disjointness: `attempts == 1` means the `FOR UPDATE SKIP LOCKED`
+    # claim that won this row was never contested — no event was ever
+    # claimed by, or redelivered to, a second owner.
+    assert all(r["attempts"] == 1 for r in rows)
+
+
+async def test_two_workers_both_participate(env_stack: dict[str, Any], pg_store) -> None:  # type: ignore[no-untyped-def]
+    """Genuine cross-process load-sharing: both live `d3bs worker`
+    processes actually claim events — a stronger property than "never
+    double-claim" (that's test_two_workers_share_the_load above), and
+    one that a single racy batch cannot reliably prove (see that test's
+    docstring for why). Rather than accept the flake or paper over it
+    with a longer timeout, this test tolerates a single-owner outcome
+    on any individual batch and retries the enqueue+observe cycle: once
+    both workers are a few ticks into their cadence — true after the
+    very first batch drains, since neither process exits between
+    batches — a persistent single-owner outcome stops being startup
+    jitter and starts being a real regression (e.g. one worker wedged,
+    or a fairness bug in `claim`), which is what still fails here.
+    """
+    pool = env_stack["pool"]
+    await _store_workflow(pg_store, WF_FAST, "fasty")
+    queue = PostgresWorkQueue(pool)
+    workers = await _spawn_ready_workers(env_stack["dsn"], env_stack["env"])
+    batch = 40
+    max_attempts = 3
+    seen_owners: set[str] = set()
+    total_enqueued = 0
+    try:
+        for attempt in range(1, max_attempts + 1):
+            for i in range(batch):
+                await queue.put(
+                    QueueEvent(
+                        tenant_id="acme",
+                        event_id=f"d-share-{attempt}-{i}:fasty",
+                        payload={"provider": "github", "event_type": "x",
+                                 "workflow_name": "fasty", "body": {"n": i}},
+                    )
+                )
+            total_enqueued += batch
+            await _wait_done_count(pool, "fasty", total_enqueued, timeout=45)
+            rows = await pool.fetch(
+                "SELECT DISTINCT claimed_by FROM queue_events"
+                " WHERE event_id LIKE 'd-share-%' AND status = 'done'"
+            )
+            seen_owners = {r["claimed_by"] for r in rows}
+            if len(seen_owners) >= 2:
+                break
+    finally:
+        for w in workers:
+            w.send_signal(signal.SIGTERM)
+        for w in workers:
+            w.wait(timeout=30)
+
+    assert len(seen_owners) >= 2, (
+        f"only one owner ({seen_owners!r}) claimed events across "
+        f"{max_attempts} enqueue+observe attempts"
+    )
