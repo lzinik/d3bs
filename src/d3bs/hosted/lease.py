@@ -55,25 +55,55 @@ class ClaimedRun:
     force: bool
 
 
+#: The claim predicate's cap check (below) and `count_tenant_cap_deferrals`
+#: share this fragment: a tenant's currently-'running' row count against
+#: its own `max_concurrent_runs` (NULL falls back to the process-wide
+#: default, passed in as a param — see `core.config.
+#: resolve_tenant_max_concurrent_runs`). Deliberately a plain correlated
+#: subquery, not a JOIN + GROUP BY: `due`'s candidate set is normally
+#: tiny (parked-and-due rows), and `FOR UPDATE SKIP LOCKED` only needs
+#: to lock the rows actually selected after this filter — race-tolerant
+#: by design (plan §5/§3.10: "a small overshoot under contention is
+#: acceptable"), not a hard guarantee under concurrent claimers.
+_TENANT_AT_CAP_SQL = """
+    (SELECT COUNT(*) FROM workflow_runs x
+     WHERE x.tenant_id = r.tenant_id AND x.status = 'running')
+    >= COALESCE(
+        (SELECT t.max_concurrent_runs FROM tenants t WHERE t.tenant_id = r.tenant_id),
+        $__DEFAULT_CAP__
+    )
+"""
+
+
 async def claim_due_runs(
     pool: asyncpg.Pool,
     *,
     owner: str,
     limit: int,
     lease: timedelta = DEFAULT_LEASE,
+    default_max_concurrent_runs: int = 4,
 ) -> list[ClaimedRun]:
-    """Claim parked runs that are due (timer elapsed) or resume-requested."""
+    """Claim parked runs that are due (timer elapsed) or resume-requested.
+
+    Skips a tenant already at (or over) its concurrency cap (plan §5,
+    §3 item 10) — those rows stay `parked` and claimable, just not
+    claimed THIS tick; they are picked up as soon as one of the
+    tenant's other runs finishes. See `_TENANT_AT_CAP_SQL` for the
+    race-tolerance note.
+    """
+    cap_filter = _TENANT_AT_CAP_SQL.replace("$__DEFAULT_CAP__", "$4")
     rows = await pool.fetch(
-        """
+        f"""
         WITH due AS (
-            SELECT run_id, resume_force FROM workflow_runs
-            WHERE status = 'parked'
+            SELECT r.run_id, r.resume_force FROM workflow_runs r
+            WHERE r.status = 'parked'
               AND (
-                (wake_at IS NOT NULL AND wake_at <= now())
-                OR resume_requested_at IS NOT NULL
+                (r.wake_at IS NOT NULL AND r.wake_at <= now())
+                OR r.resume_requested_at IS NOT NULL
               )
-              AND (lease_expires_at IS NULL OR lease_expires_at < now())
-            ORDER BY wake_at ASC NULLS FIRST
+              AND (r.lease_expires_at IS NULL OR r.lease_expires_at < now())
+              AND NOT ({cap_filter})
+            ORDER BY r.wake_at ASC NULLS FIRST
             LIMIT $1
             FOR UPDATE SKIP LOCKED
         )
@@ -86,11 +116,42 @@ async def claim_due_runs(
         limit,
         owner,
         lease,
+        default_max_concurrent_runs,
     )
     return [
         ClaimedRun(run_id=r["run_id"], tenant_id=r["tenant_id"], force=r["force"])
         for r in rows
     ]
+
+
+async def count_tenant_cap_deferrals(
+    pool: asyncpg.Pool, *, default_max_concurrent_runs: int = 4
+) -> int:
+    """Best-effort count of due-and-claimable rows currently skipped by
+    the cap filter above — feeds `d3bs_tenant_cap_deferrals_total`
+    (plan §5/§3.10). Deliberately a SEPARATE query from `claim_due_runs`
+    rather than folded into it: it's purely observational (no lock, no
+    write), runs once per worker tick regardless of how many `claim_due_
+    runs` calls that tick makes, and keeps the hot claim path's SQL
+    simple. Same race-tolerance caveat as the claim predicate: a count
+    taken a moment apart from the claim itself, not a consistent
+    snapshot of it.
+    """
+    cap_filter = _TENANT_AT_CAP_SQL.replace("$__DEFAULT_CAP__", "$1")
+    row = await pool.fetchrow(
+        f"""
+        SELECT COUNT(*) AS n FROM workflow_runs r
+        WHERE r.status = 'parked'
+          AND (
+            (r.wake_at IS NOT NULL AND r.wake_at <= now())
+            OR r.resume_requested_at IS NOT NULL
+          )
+          AND (r.lease_expires_at IS NULL OR r.lease_expires_at < now())
+          AND ({cap_filter})
+        """,
+        default_max_concurrent_runs,
+    )
+    return int(row["n"]) if row is not None else 0
 
 
 async def heartbeat(

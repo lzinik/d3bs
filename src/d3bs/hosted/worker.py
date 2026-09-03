@@ -33,6 +33,7 @@ see them.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import secrets as pysecrets
@@ -41,7 +42,8 @@ from datetime import timedelta
 from typing import Any
 
 from ..api.events import EventBus, RunEventHandler, current_run_id, current_tenant_id
-from ..core.config import resolve_master_keys
+from ..core import telemetry
+from ..core.config import resolve_master_keys, resolve_tenant_max_concurrent_runs
 from ..core.log import log_event, register_known_secrets
 from ..core.secret_scrubber import SecretRedactor
 from ..core.workflow.work_queue import QueueEvent
@@ -52,6 +54,7 @@ from .lease import (
     DEFAULT_LEASE,
     ClaimedRun,
     claim_due_runs,
+    count_tenant_cap_deferrals,
     heartbeat,
     poll_cancel_requested,
     reap_expired,
@@ -441,6 +444,19 @@ class HostedWorker:
         free = max(0, self._concurrency - len(self._active))
         events: list[QueueEvent] = []
         runs: list[ClaimedRun] = []
+        # Phase 4 (plan §5, §3.10): per-tenant concurrency cap, applied
+        # in claim_due_runs' own claim predicate — a tenant already at
+        # its cap is simply skipped this tick, not an error. Read fresh
+        # each tick so an operator's env change takes effect without a
+        # restart. `d3bs_worker_active_drives` is a point-in-time gauge
+        # of this worker's own in-flight drives — NOT scrapable today
+        # (this process runs no HTTP server, and `telemetry.gauge()` is
+        # Prometheus-only by design, never mirrored to OTel — see
+        # `core/telemetry.py`'s module docstring); recorded anyway so a
+        # future worker-side `/metrics` (or a push-based OTel gauge
+        # equivalent) has nothing left to wire up at the call site.
+        default_cap = resolve_tenant_max_concurrent_runs()
+        telemetry.gauge("d3bs_worker_active_drives").set(len(self._active))
         if free:
             events = await self._queue.claim(
                 owner=self.owner, limit=free, lease=self._lease
@@ -450,10 +466,17 @@ class HostedWorker:
             free -= len(events)
         if free:
             runs = await claim_due_runs(
-                self._pool, owner=self.owner, limit=free, lease=self._lease
+                self._pool, owner=self.owner, limit=free, lease=self._lease,
+                default_max_concurrent_runs=default_cap,
             )
             for claimed in runs:
                 asyncio.create_task(self._drive_resume(claimed))
+        with contextlib.suppress(Exception):
+            deferred = await count_tenant_cap_deferrals(
+                self._pool, default_max_concurrent_runs=default_cap
+            )
+            if deferred:
+                telemetry.counter("d3bs_tenant_cap_deferrals_total").add(deferred)
         return {"reaped": len(reaped), "events": len(events), "runs": len(runs)}
 
     async def _heartbeat_forever(self) -> None:

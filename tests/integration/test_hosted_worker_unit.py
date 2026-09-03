@@ -85,16 +85,47 @@ class _FakePool:
     def __init__(self) -> None:
         self.runs: dict[str, _RunRow] = {}
         self.events: dict[int, _EventRow] = {}
+        # Phase 4 (plan §5/§3.10): explicit per-tenant cap override, mirroring
+        # `tenants.max_concurrent_runs` — absent means "use the
+        # `default_max_concurrent_runs` claim_due_runs/count_tenant_cap_
+        # deferrals was called with", matching the real NULL-falls-back-to-
+        # default column semantics (see core/config.py's docstring on it).
+        self.tenant_caps: dict[str, int] = {}
+
+    def _tenant_at_cap(self, tenant_id: str, default_cap: int) -> bool:
+        cap = self.tenant_caps.get(tenant_id, default_cap)
+        running = sum(
+            1 for r in self.runs.values()
+            if r.tenant_id == tenant_id and r.status == "running"
+        )
+        return running >= cap
+
+    def _due_candidates(self, now: datetime) -> list[_RunRow]:
+        return [
+            r for r in self.runs.values()
+            if r.status == "parked"
+            and ((r.wake_at is not None and r.wake_at <= now) or r.resume_requested_at is not None)
+            and (r.lease_expires_at is None or r.lease_expires_at < now)
+        ]
+
+    async def fetchrow(self, query: str, *args: Any) -> dict[str, Any] | None:
+        now = datetime.now(UTC)
+        if "SELECT COUNT(*) AS n FROM workflow_runs r" in query:  # lease.count_tenant_cap_deferrals
+            (default_cap,) = args
+            n = sum(
+                1 for r in self._due_candidates(now)
+                if self._tenant_at_cap(r.tenant_id, default_cap)
+            )
+            return {"n": n}
+        raise AssertionError(f"_FakePool.fetchrow: unrecognized query: {query[:120]!r}")
 
     async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
         now = datetime.now(UTC)
         if "due.resume_force AS force" in query:  # lease.claim_due_runs
-            limit, owner, lease = args
+            limit, owner, lease, default_cap = args
             candidates = [
-                r for r in self.runs.values()
-                if r.status == "parked"
-                and ((r.wake_at is not None and r.wake_at <= now) or r.resume_requested_at is not None)
-                and (r.lease_expires_at is None or r.lease_expires_at < now)
+                r for r in self._due_candidates(now)
+                if not self._tenant_at_cap(r.tenant_id, default_cap)
             ]
             candidates.sort(key=lambda r: (r.wake_at is None, r.wake_at or now))
             out = []

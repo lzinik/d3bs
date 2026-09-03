@@ -48,6 +48,7 @@ from . import (
     _0002_key_rotation,
     _0003_run_cancel,
     _0004_owner_epoch_edge_fires,
+    _0005_tenant_limits,
 )
 
 Up = Callable[[asyncpg.Connection], Awaitable[None]]
@@ -83,6 +84,10 @@ MIGRATIONS: list[Migration] = [
         name=_0004_owner_epoch_edge_fires.NAME,
         up=_0004_owner_epoch_edge_fires.up,
     ),
+    # NUMBERING NOTE: see _0005_tenant_limits.py's module docstring —
+    # this slot may need to become 6 at rebase time if PR 4.6 lands
+    # first and claims 0005 for something else.
+    Migration(version=5, name=_0005_tenant_limits.NAME, up=_0005_tenant_limits.up),
 ]
 
 assert [m.version for m in MIGRATIONS] == list(range(1, len(MIGRATIONS) + 1)), (
