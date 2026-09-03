@@ -8,6 +8,34 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Postgres schema migrations + Fernet key rotation** (L12, L7): the
+  hosted backend's schema is now versioned — numbered modules under
+  `hosted/migrations/`, each applying one migration in its own
+  transaction, tracked in `schema_migrations`; a database from before
+  this framework existed is bootstrapped to version 1 without
+  re-running the baseline DDL. `d3bs db status`/`d3bs db migrate`
+  inspect/apply migrations directly; `serve`/`worker` still auto-apply
+  at boot (`D3BS_AUTO_MIGRATE=1` by default, refuses to start with
+  pending migrations when set to `0`). Fixed a concurrent-startup
+  schema-lock deadlock class by switching from a blocking
+  `pg_advisory_lock` to a non-blocking, polled `pg_try_advisory_lock`
+  (a losing session now holds zero locks while it waits, so it can
+  never enter Postgres's deadlock-detection wait graph) plus one
+  transaction per migration instead of one giant multi-statement
+  script.
+  `D3BS_MASTER_KEYS` (comma-separated, newest first; `D3BS_MASTER_KEY`
+  still accepted as the single-key case) replaces the single-Fernet-key
+  model — `MultiFernet` decrypts under any listed key,
+  `tenant_credentials.key_version` records which one a row is under,
+  `resolve()` logs (never fails) when a row needs an older key, and
+  `d3bs tenant reencrypt [--tenant X]` rewrites every row under the
+  newest key. `d3bs tenant audit-prune --older-than 90d` bounds the
+  previously-unbounded `credential_access_audit` table. SQLite's
+  version check now runs BEFORE any DDL (previously the full schema
+  ran unconditionally first, making the stepwise `_MIGRATION_Vk`
+  scripts no-ops). docs/hosted.md gained migrations, key-rotation
+  (with a runbook), and backup/restore sections; docs/deployment.md
+  gained the self-hosted `d3bs web` equivalent.
 - **Codex + Gemini export verification**: live-driving both CLIs fixed
   the Gemini pack (a root-level `gemini-extension.json` registered
   nothing — replaced by `.gemini/settings.json`, verified to load out

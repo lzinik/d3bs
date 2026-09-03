@@ -41,6 +41,7 @@ from datetime import timedelta
 from typing import Any
 
 from ..api.events import EventBus, RunEventHandler, current_run_id, current_tenant_id
+from ..core.config import resolve_master_keys
 from ..core.log import log_event, register_known_secrets
 from ..core.secret_scrubber import SecretRedactor
 from ..core.workflow.work_queue import QueueEvent
@@ -150,9 +151,9 @@ class HostedWorker:
         grace: timedelta = DEFAULT_GRACE,
         heartbeat_max_failures: int = DEFAULT_HEARTBEAT_MAX_FAILURES,
     ) -> None:
-        master = os.environ.get("D3BS_MASTER_KEY")
+        master = resolve_master_keys()
         if not master:
-            raise RuntimeError("d3bs worker requires D3BS_MASTER_KEY")
+            raise RuntimeError("d3bs worker requires D3BS_MASTER_KEYS (or D3BS_MASTER_KEY)")
         self._master = master
         self._store = PostgresWorkflowStore(dsn)
         self._concurrency = concurrency

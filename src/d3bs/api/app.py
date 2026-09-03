@@ -196,24 +196,23 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def _serve_lifespan(app: FastAPI) -> AsyncIterator[None]:
-        import os as _os
-
+        from ..core.config import resolve_master_keys
         from ..hosted.secrets import PostgresCredentialStore
         from ..hosted.store import PostgresWorkflowStore
 
-        master_key = _os.environ.get("D3BS_MASTER_KEY")
-        if not master_key:
+        master_keys = resolve_master_keys()
+        if not master_keys:
             raise RuntimeError(
-                "serve mode requires D3BS_MASTER_KEY (a Fernet key; "
-                "generate with `python -c 'from cryptography.fernet import "
-                "Fernet; print(Fernet.generate_key().decode())'`)"
+                "serve mode requires D3BS_MASTER_KEYS (or D3BS_MASTER_KEY) — a "
+                "Fernet key; generate with `python -c 'from cryptography.fernet "
+                "import Fernet; print(Fernet.generate_key().decode())'`"
             )
         assert db_url is not None, "serve mode requires db_url"
         base_store = PostgresWorkflowStore(db_url)
         await base_store.init()
         app.state.base_store = base_store
         pool = await base_store._pool()
-        app.state.cred_store = PostgresCredentialStore(pool, master_key)
+        app.state.cred_store = PostgresCredentialStore(pool, master_keys)
         from ..hosted.queue import PostgresWorkQueue
 
         app.state.queue = PostgresWorkQueue(pool)
@@ -255,16 +254,17 @@ def create_app(
         from ..core.log import register_known_secrets
         from ..core.secret_scrubber import SecretRedactor
 
-        # M8: the Fernet master key is a process-held credential too —
-        # register it even though most secrets here are per-tenant.
-        # Per-tenant known-literal scrubbing happens at write time in the
-        # worker (which resolves the tenant's creds — see
-        # hosted/worker.py); `_redactor_for` (api/runs.py) additionally
-        # builds a short-lived tenant-scoped redactor for the read path
-        # (belt and braces), cached in `tenant_redactor_cache` below.
-        app.state.redactor = SecretRedactor([master_key])
+        # M8: every Fernet master key is a process-held credential too —
+        # register all of them (old + new, mid-rotation) even though
+        # most secrets here are per-tenant. Per-tenant known-literal
+        # scrubbing happens at write time in the worker (which resolves
+        # the tenant's creds — see hosted/worker.py); `_redactor_for`
+        # (api/runs.py) additionally builds a short-lived tenant-scoped
+        # redactor for the read path (belt and braces), cached in
+        # `tenant_redactor_cache` below.
+        app.state.redactor = SecretRedactor(master_keys)
         app.state.tenant_redactor_cache = {}
-        register_known_secrets([master_key])
+        register_known_secrets(master_keys)
         bus = EventBus()
         app.state.bus = bus
         from ..hosted.notify import NotifyRelay
