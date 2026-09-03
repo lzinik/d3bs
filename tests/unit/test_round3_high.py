@@ -292,6 +292,60 @@ def test_m8_tail_scrubs_before_truncating_when_redactor_given() -> None:
     assert len(with_redactor) <= 30 + len("... [truncated] ...\n")
 
 
+# -- extended scrubber patterns (round-2 audit) -----------------------------
+# (folded from test_security_hardening.py — Phase 4.4 / M22 test-file fold.
+# These fixtures are token-SHAPED, not real — same as the rest of this file,
+# which is the gitleaks-allowlisted home for that; see CONTRIBUTING.md.)
+
+
+class TestExtendedScrubber:
+    def setup_method(self) -> None:
+        self.r = SecretRedactor()
+
+    def test_anthropic_key(self) -> None:
+        text = "config: ANTHROPIC_API_KEY=sk-ant-api03-AAAA-BBBB-CCCC-" + "x" * 80
+        out = self.r.scrub(text)
+        assert "anthropic_key" in out.detections
+        assert "<redacted:anthropic_key>" in out.text
+
+    def test_openai_key(self) -> None:
+        text = "OPENAI=sk-proj-" + "A" * 60
+        out = self.r.scrub(text)
+        assert "openai_key" in out.detections
+        assert "sk-proj-" not in out.text
+
+    def test_atlassian_token(self) -> None:
+        text = "JIRA_TOKEN=ATATT3xFfGF0" + "B" * 60
+        out = self.r.scrub(text)
+        assert "atlassian_token" in out.detections
+
+    def test_slack_token(self) -> None:
+        text = "xoxb-1234567890-abcdef-XYZ"
+        out = self.r.scrub(text)
+        assert "slack_token" in out.detections
+
+    def test_npm_token(self) -> None:
+        text = "//registry.npmjs.org/:_authToken=npm_" + "X" * 36
+        out = self.r.scrub(text)
+        assert "npm_token" in out.detections
+
+    def test_google_api_key(self) -> None:
+        text = "GOOGLE_API_KEY=AIza" + "X" * 35
+        out = self.r.scrub(text)
+        assert "google_api_key" in out.detections
+
+    def test_stripe_live_key_redacted(self) -> None:
+        text = "sk_live_" + "A" * 30
+        out = self.r.scrub(text)
+        assert "stripe_live_key" in out.detections
+
+    def test_github_other_tokens(self) -> None:
+        for prefix in ("gho_", "ghu_", "ghs_", "ghr_"):
+            t = prefix + "X" * 40
+            out = self.r.scrub(t)
+            assert "github_other" in out.detections, f"missed {prefix}"
+
+
 # -- scrub_secrets hook integration ----------------------------------------
 
 
@@ -846,7 +900,7 @@ def test_h4_docker_argv_includes_resource_flags(monkeypatch: pytest.MonkeyPatch)
 
     captured: list[list[str]] = []
 
-    async def fake_run_host(self, argv, timeout=60.0, check=False):  # noqa: ARG001
+    async def fake_run_host(self, argv, timeout=60.0, check=False):
         captured.append(list(argv))
         # First call = `docker run` — return container id.
         return ExecResult(0, "cid-abc123def456\n", "")
@@ -877,7 +931,7 @@ def test_h4_none_values_skip_the_corresponding_flag(monkeypatch: pytest.MonkeyPa
 
     captured: list[list[str]] = []
 
-    async def fake_run_host(self, argv, timeout=60.0, check=False):  # noqa: ARG001
+    async def fake_run_host(self, argv, timeout=60.0, check=False):
         captured.append(list(argv))
         return ExecResult(0, "cid-xyz\n", "")
 

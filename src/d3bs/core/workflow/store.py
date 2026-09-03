@@ -416,7 +416,7 @@ class SqliteWorkflowStore:
         #: reopening the database out from under whatever closed it.
         self._closed = False
 
-    def scoped(self, tenant_id: str) -> SqliteWorkflowStore:
+    def scoped(self, tenant_id: str) -> SqliteWorkflowStore:  # noqa: ARG002 - Protocol parity; single-tenant store
         return self
 
     async def _raw_execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
@@ -565,8 +565,8 @@ class SqliteWorkflowStore:
         # Single-tenant SQLite has no distributed lease columns; these
         # exist only for Protocol parity with the hosted Postgres store
         # (see store_protocol.py) and are otherwise unused here.
-        lease_owner: str | None = None,
-        lease_expires_at: datetime | None = None,
+        lease_owner: str | None = None,  # noqa: ARG002 - Protocol parity, see comment above
+        lease_expires_at: datetime | None = None,  # noqa: ARG002 - Protocol parity, see comment above
     ) -> None:
         def _do() -> None:
             # The engine passes its (injectable) clock's time so semantic

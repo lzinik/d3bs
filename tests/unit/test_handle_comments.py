@@ -140,7 +140,7 @@ class _FakeGitLabClient:
     # behaviour; tests that exercise the gate set this explicitly.
     roles: dict[str, str] = field(default_factory=dict)
 
-    async def member_role(self, repo: RepoRef, user: object) -> str | None:  # noqa: ARG002
+    async def member_role(self, repo: RepoRef, user: object) -> str | None:
         return self.roles.get(str(user), "member")
 
     def _get_client(self):
@@ -203,7 +203,7 @@ class _FakeSandbox:
     async def destroy(self) -> None:
         self.destroyed = True
 
-    async def exec(self, command: str, timeout: float = 60.0, env=None):  # noqa: ARG002
+    async def exec(self, command: str, timeout: float = 60.0, env=None):
         from d3bs.core.sandbox import ExecResult
 
         self.calls.append(command)
@@ -231,7 +231,7 @@ async def test_no_comments_short_circuits(monkeypatch) -> None:
     gitlab = _FakeGitLabClient(mr=_fake_mr(), comments_by_call=[[]])
 
     # Patch _fetch_mr to return the MR without hitting HTTP.
-    async def fake_fetch_mr(gl, repo, mr_id):  # noqa: ARG001
+    async def fake_fetch_mr(gl, repo, mr_id):
         return gitlab.mr
 
     monkeypatch.setattr(orch_mod, "_fetch_mr", fake_fetch_mr)
@@ -260,13 +260,13 @@ async def test_question_decision_posts_reply(monkeypatch) -> None:
         comments_by_call=[[comment], [comment]],
     )
 
-    async def fake_fetch_mr(gl, repo, mr_id):  # noqa: ARG001
+    async def fake_fetch_mr(gl, repo, mr_id):
         return gitlab.mr
 
     def fake_sandbox(**kwargs):
         return _FakeSandbox()
 
-    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):  # noqa: ARG001
+    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):
         result = PipelineResult(pipeline_name="handle_comments", status="ok")
         result.stages["comment_handler"] = StageResult(
             status="ok",
@@ -316,13 +316,13 @@ async def test_code_change_decision_pushes_but_does_not_reply(monkeypatch) -> No
         }
     )
 
-    async def fake_fetch_mr(gl, repo, mr_id):  # noqa: ARG001
+    async def fake_fetch_mr(gl, repo, mr_id):
         return gitlab.mr
 
     def fake_sandbox_ctor(**kwargs):
         return sandbox
 
-    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):  # noqa: ARG001
+    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):
         result = PipelineResult(pipeline_name="handle_comments", status="ok")
         result.stages["comment_handler"] = StageResult(
             status="ok",
@@ -390,13 +390,13 @@ async def test_non_member_code_change_is_gated_not_pushed(monkeypatch) -> None:
         }
     )
 
-    async def fake_fetch_mr(gl, repo, mr_id):  # noqa: ARG001
+    async def fake_fetch_mr(gl, repo, mr_id):
         return gitlab.mr
 
     def fake_sandbox_ctor(**kwargs):
         return sandbox
 
-    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):  # noqa: ARG001
+    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):
         result = PipelineResult(pipeline_name="handle_comments", status="ok")
         result.stages["comment_handler"] = StageResult(
             status="ok",
@@ -456,13 +456,13 @@ async def test_unknown_role_disagreement_stylistic_is_gated(monkeypatch) -> None
         }
     )
 
-    async def fake_fetch_mr(gl, repo, mr_id):  # noqa: ARG001
+    async def fake_fetch_mr(gl, repo, mr_id):
         return gitlab.mr
 
     def fake_sandbox_ctor(**kwargs):
         return sandbox
 
-    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):  # noqa: ARG001
+    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):
         result = PipelineResult(pipeline_name="handle_comments", status="ok")
         result.stages["comment_handler"] = StageResult(
             status="ok",
@@ -509,13 +509,13 @@ async def test_safety_disagreement_posts_needs_human_no_push(monkeypatch) -> Non
         }
     )
 
-    async def fake_fetch_mr(gl, repo, mr_id):  # noqa: ARG001
+    async def fake_fetch_mr(gl, repo, mr_id):
         return gitlab.mr
 
     def fake_sandbox_ctor(**kwargs):
         return sandbox
 
-    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):  # noqa: ARG001
+    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):
         result = PipelineResult(pipeline_name="handle_comments", status="ok")
         result.stages["comment_handler"] = StageResult(
             status="ok",
@@ -567,13 +567,13 @@ async def test_stylistic_disagreement_both_replies_and_pushes(monkeypatch) -> No
         }
     )
 
-    async def fake_fetch_mr(gl, repo, mr_id):  # noqa: ARG001
+    async def fake_fetch_mr(gl, repo, mr_id):
         return gitlab.mr
 
     def fake_sandbox_ctor(**kwargs):
         return sandbox
 
-    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):  # noqa: ARG001
+    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):
         result = PipelineResult(pipeline_name="handle_comments", status="ok")
         result.stages["comment_handler"] = StageResult(
             status="ok",
@@ -613,13 +613,13 @@ async def test_pipeline_escalation_posts_needs_human_on_mr(monkeypatch) -> None:
     comment = _fake_comment()
     gitlab = _FakeGitLabClient(mr=_fake_mr(), comments_by_call=[[comment]])
 
-    async def fake_fetch_mr(gl, repo, mr_id):  # noqa: ARG001
+    async def fake_fetch_mr(gl, repo, mr_id):
         return gitlab.mr
 
     def fake_sandbox_ctor(**kwargs):
         return _FakeSandbox()
 
-    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):  # noqa: ARG001
+    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):
         result = PipelineResult(pipeline_name="handle_comments", status="escalated")
         result.stages["comment_handler"] = StageResult(
             status="escalated",

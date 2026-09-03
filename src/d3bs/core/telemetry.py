@@ -142,7 +142,7 @@ class MetricsBackend(Protocol):
 
 
 class _NullSpan:
-    def set_attribute(self, key: str, value: Any) -> None:  # noqa: ARG002
+    def set_attribute(self, key: str, value: Any) -> None:
         pass
 
 

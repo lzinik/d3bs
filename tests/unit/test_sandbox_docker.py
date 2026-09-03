@@ -42,7 +42,7 @@ def _fake_run_host_factory(
     captured: list[list[str]] = []
     responses = responses or {}
 
-    async def fake_run_host(self, argv, timeout=60.0, check=False):  # noqa: ARG001, ANN001
+    async def fake_run_host(self, argv, timeout=60.0, check=False):
         captured.append(list(argv))
         joined = " ".join(argv)
         for pattern, result in responses.items():
@@ -256,7 +256,7 @@ async def test_exec_host_timeout_fallback_kills_container_processes(
     """If the host-side asyncio timeout fires (in-container `timeout`
     didn't save us), exec() must attempt a best-effort in-container kill."""
 
-    async def fake_run_host(self, argv, timeout=60.0, check=False):  # noqa: ARG001, ANN001
+    async def fake_run_host(self, argv, timeout=60.0, check=False):
         calls.append(list(argv))
         if "timeout" in argv and "KILL" in argv:
             return ExecResult(124, "", "command timed out after 5s: ...")
@@ -326,7 +326,7 @@ async def test_gc_orphans_removes_only_old_containers(monkeypatch: pytest.Monkey
 
     calls: list[list[str]] = []
 
-    async def fake_run_host_cmd(argv, timeout=60.0, check=False, max_output_bytes=0):  # noqa: ARG001
+    async def fake_run_host_cmd(argv, timeout=60.0, check=False, max_output_bytes=0):
         calls.append(list(argv))
         if argv[:3] == ["docker", "ps", "-a"]:
             return ExecResult(0, ps_output, "")
@@ -350,7 +350,7 @@ async def test_gc_orphans_never_touches_young_containers(monkeypatch: pytest.Mon
     now = datetime(2026, 9, 2, 12, 0, 0, tzinfo=UTC)
     ps_output = _docker_ps_line("young3333333", timedelta(minutes=5), "young-run", now)
 
-    async def fake_run_host_cmd(argv, timeout=60.0, check=False, max_output_bytes=0):  # noqa: ARG001
+    async def fake_run_host_cmd(argv, timeout=60.0, check=False, max_output_bytes=0):
         if argv[:3] == ["docker", "ps", "-a"]:
             return ExecResult(0, ps_output, "")
         raise AssertionError(f"gc_orphans must not touch a young container: {argv}")
@@ -378,7 +378,7 @@ async def test_gc_orphans_sweeps_orphan_run_dirs(
     os.utime(old_dir, (old_ts, old_ts))
     os.utime(young_dir, (young_ts, young_ts))
 
-    async def fake_run_host_cmd(argv, timeout=60.0, check=False, max_output_bytes=0):  # noqa: ARG001
+    async def fake_run_host_cmd(argv, timeout=60.0, check=False, max_output_bytes=0):
         if argv[:3] == ["docker", "ps", "-a"]:
             return ExecResult(0, "", "")  # no containers at all
         raise AssertionError(f"unexpected docker call: {argv}")
@@ -397,7 +397,7 @@ async def test_gc_orphans_sweeps_orphan_run_dirs(
 async def test_gc_orphans_never_raises_on_docker_ps_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def fake_run_host_cmd(argv, timeout=60.0, check=False, max_output_bytes=0):  # noqa: ARG001
+    async def fake_run_host_cmd(argv, timeout=60.0, check=False, max_output_bytes=0):
         return ExecResult(1, "", "Cannot connect to the Docker daemon")
 
     import d3bs.core.sandbox.docker as dsmod
@@ -406,3 +406,89 @@ async def test_gc_orphans_never_raises_on_docker_ps_failure(
 
     result = await gc_orphans(timedelta(hours=6))
     assert result == GCResult()
+
+
+# ===========================================================================
+#  M1 (round 4) — image_digest pins the image reference Docker invokes
+#  M5 (round 4) — `docker stop` uses `-t 5` so destroy() can't block forever
+#  (folded from test_round4_medium.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+def test_m1_dockersandbox_pins_image_at_digest_when_set() -> None:
+    sb = DockerSandbox(
+        image="python:3.12-slim",
+        image_digest="sha256:" + "b" * 64,
+    )
+    # Internally the image reference is `<tag>@<digest>` — Docker refuses to
+    # use any image whose manifest digest differs.
+    assert sb._image == "python:3.12-slim@sha256:" + "b" * 64
+
+
+def test_m1_dockersandbox_no_digest_keeps_plain_tag() -> None:
+    sb = DockerSandbox(image="python:3.12-slim", image_digest=None)
+    assert sb._image == "python:3.12-slim"
+
+
+async def test_m5_docker_stop_uses_5s_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[list[str]] = []
+
+    async def fake_run_host(self, argv, timeout=60.0, check=False):
+        captured.append(list(argv))
+        return ExecResult(0, "cid-123\n", "")
+
+    import d3bs.core.sandbox.docker as dsmod
+
+    # monkeypatch.setattr saves and restores the class attribute — a manual
+    # `del` after a direct assignment loses the original method for the
+    # rest of the test session if it runs before another test needs it.
+    monkeypatch.setattr(dsmod.DockerSandbox, "_run_host", fake_run_host)
+    sb = DockerSandbox()
+    await sb.start()
+    await sb.destroy()
+
+    stop_call = next((c for c in captured if "stop" in c), None)
+    assert stop_call is not None
+    assert "-t" in stop_call and "5" in stop_call
+
+
+# ===========================================================================
+#  S7 (round-2 audit) — docker subprocess env excludes secrets/unrelated
+#  ambient vars (JIRA_TOKEN, CLAUDE_API_KEY, ...)
+#  (folded from test_audit_round2.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+def test_s7_docker_env_excludes_secrets_and_unrelated_vars() -> None:
+    from d3bs.core.sandbox.docker import _minimal_docker_env
+
+    # Poison the ambient env with unrelated and sensitive values.
+    saved = {}
+    for k in ("JIRA_TOKEN", "CLAUDE_API_KEY", "SOME_RANDOM_VAR"):
+        saved[k] = os.environ.get(k)
+        os.environ[k] = f"SECRET-{k}"
+    try:
+        env = _minimal_docker_env()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    for leaked in ("JIRA_TOKEN", "CLAUDE_API_KEY", "SOME_RANDOM_VAR"):
+        assert leaked not in env, f"{leaked} must not reach docker subprocess"
+
+
+# ===========================================================================
+#  SandboxConfig.network_mode threaded into DockerSandbox (round-2 audit)
+#  (folded from test_security_hardening.py — Phase 4.4 / M22 test-file fold.
+#  Validation of the field itself is in test_config.py.)
+# ===========================================================================
+
+
+def test_dockersandbox_threads_network_mode() -> None:
+    # Just verify the attribute makes it into the instance — we don't
+    # actually start a container in unit tests.
+    sb = DockerSandbox(network_mode="none")
+    assert sb._network_mode == "none"

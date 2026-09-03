@@ -38,7 +38,7 @@ from .toolcore import (
     is_allowed_test_command as _is_allowed_test_command,  # noqa: F401  (compat)
 )
 from .toolcore import (
-    ok_payload as _ok,  # noqa: F401  (compat)
+    ok_payload as _ok,
 )
 from .toolcore import (
     tail as _tail,  # noqa: F401  (compat)

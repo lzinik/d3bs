@@ -21,9 +21,11 @@ from d3bs.core.pipeline import (
     StageSpec,
     _eval_skip_if,
     _resolve_ref,
+    _skip_if_cache,
     load_pipeline_spec,
     run_pipeline,
 )
+from d3bs.core.providers import Ticket
 
 # ---------- reference resolution -------------------------------------------
 
@@ -77,9 +79,9 @@ def test_skip_if_negation() -> None:
 
 async def _simple_runner(
     stage: StageSpec,
-    agent: AgentSpec | None,  # noqa: ARG001
-    inputs: dict[str, Any],  # noqa: ARG001
-    sandbox: Any,  # noqa: ARG001
+    agent: AgentSpec | None,
+    inputs: dict[str, Any],
+    sandbox: Any,
 ) -> StageResult:
     """Default test runner: success, echoes stage.id into outputs."""
     return StageResult(
@@ -266,3 +268,66 @@ def test_load_pipeline_yaml(tmp_path: Path) -> None:
     assert len(spec.stages) == 2
     assert spec.stages[1].retry.max == 3
     assert spec.stages[1].needs_sandbox is True
+
+
+# ===========================================================================
+#  M9 (round 4) — skip_if templates are compiled once and cached
+#  (folded from test_round4_medium.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+def test_m9_skip_if_templates_cached() -> None:
+    _skip_if_cache.clear()
+    # First evaluation populates the cache.
+    _eval_skip_if(
+        "stages.x.outputs.requires_human",
+        {"stages": {"x": {"outputs": {"requires_human": True}}}},
+    )
+    assert "stages.x.outputs.requires_human" in _skip_if_cache
+
+    # Capture the template object; second eval should reuse it, not re-compile.
+    first = _skip_if_cache["stages.x.outputs.requires_human"]
+    _eval_skip_if(
+        "stages.x.outputs.requires_human",
+        {"stages": {"x": {"outputs": {"requires_human": False}}}},
+    )
+    assert _skip_if_cache["stages.x.outputs.requires_human"] is first
+
+
+# ===========================================================================
+#  S2 (round-2 audit) — skip_if uses SandboxedEnvironment: blocks
+#  `__class__`-style attribute escape even in a Jinja2 expression
+#  S4 (round-2 audit) — pipeline $ref rejects underscore/dunder path parts
+#  (folded from test_audit_round2.py — Phase 4.4 / M22 test-file fold. This
+#  is the LEGACY pipeline's own dunder guard on `_eval_skip_if`/
+#  `_resolve_ref`; the new workflow engine has the analogous guard on its
+#  own `refs.py`/`conditions.py`, covered separately in
+#  test_workflow_refs.py / test_workflow_conditions.py / test_props_refs.py
+#  — different modules, not duplicates of these.)
+# ===========================================================================
+
+
+def test_s2_skip_if_cannot_access_dunder_attributes() -> None:
+    """`SandboxedEnvironment` blocks `__class__` and friends even in a Jinja2
+    expression. A malicious pipeline YAML with `skip_if: obj.__class__` is
+    neutered."""
+
+    class Obj:
+        pass
+
+    with pytest.raises(PipelineError):
+        _eval_skip_if("obj.__class__", {"obj": Obj()})
+
+
+def test_s4_ref_with_dunder_part_is_rejected() -> None:
+    with pytest.raises(PipelineError, match="underscore-prefixed"):
+        _resolve_ref("$event.ticket.__class__", {"event": {"ticket": Ticket(id="X", title="t")}})
+
+
+def test_s4_ref_with_single_underscore_is_rejected() -> None:
+    with pytest.raises(PipelineError, match="underscore-prefixed"):
+        _resolve_ref("$event._private", {"event": {"_private": "secret"}})
+
+
+def test_s4_normal_ref_still_resolves() -> None:
+    assert _resolve_ref("$event.ticket.id", {"event": {"ticket": {"id": "PROJ-1"}}}) == "PROJ-1"

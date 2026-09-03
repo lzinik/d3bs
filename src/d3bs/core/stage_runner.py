@@ -133,7 +133,7 @@ def _make_precompact_hook(stage_id: str) -> Callable:
 
     instructions = _COMPACTION_INSTRUCTIONS.get(stage_id, _DEFAULT_COMPACTION_INSTRUCTIONS)
 
-    async def _hook(hook_input: dict, context: Any, agent: Any) -> dict:  # noqa: ARG001
+    async def _hook(hook_input: dict, context: Any, agent: Any) -> dict:
         trigger = hook_input.get("trigger", "auto")
         log_event(
             _log,
@@ -147,7 +147,7 @@ def _make_precompact_hook(stage_id: str) -> Callable:
     return _hook
 
 
-async def _stop_hook(hook_input: dict, context: Any, agent: Any) -> dict:  # noqa: ARG001
+async def _stop_hook(hook_input: dict, context: Any, agent: Any) -> dict:
     """Stop hook — logs token usage for observability. No compaction logic."""
     log_event(
         _log,
@@ -401,7 +401,7 @@ class DefaultStageRunner:
 
         async def _can_use_tool(
             tool_name: str, tool_input: dict[str, Any], ctx: Any
-        ) -> Any:  # noqa: ARG001 — tool_input/ctx required by SDK signature
+        ) -> Any:
             if tool_name in allowed_tool_set:
                 return sdk.PermissionResultAllow()
             return sdk.PermissionResultDeny(

@@ -74,7 +74,7 @@ class WakeScheduler:
                     _log, logging.WARNING, "scheduler.skip",
                     run_id=run.run_id, error=str(e),
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001 - one run's resume failure must not stop the whole tick
                 _log.exception("scheduler: resume of %s failed", run.run_id)
         return resumed
 
@@ -86,7 +86,7 @@ class WakeScheduler:
                 await self.tick()
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception:  # noqa: BLE001 - the loop must survive a bad tick and keep running
                 _log.exception("scheduler tick failed")
             try:
                 await asyncio.sleep(self._interval)

@@ -161,8 +161,8 @@ GATED_DOC: dict[str, Any] = {
 #  stack `d3bs web` uses.
 # ---------------------------------------------------------------------------
 
-import contextlib  # noqa: E402
-from collections.abc import AsyncIterator  # noqa: E402
+import contextlib
+from collections.abc import AsyncIterator
 
 
 @contextlib.asynccontextmanager

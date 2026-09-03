@@ -1065,7 +1065,7 @@ async def test_required_trigger_inputs_enforced() -> None:
     with pytest.raises(WorkflowEngineError, match="mr_id"):
         await engine.start_run(doc, {})
     run_id = await engine.start_run(doc, {"mr_id": "42"})
-    store_run = await (engine._store.get_run(run_id))  # noqa: SLF001
+    store_run = await (engine._store.get_run(run_id))
     assert store_run is not None
     assert store_run.trigger == {"mr_id": "42", "note": "hi"}
 
@@ -1515,12 +1515,12 @@ async def test_schedule_reserves_exec_slot_atomically_across_fan_out() -> None:
         }
     )
     run_id = await engine.start_run(doc, {})
-    rs = await engine._load(run_id)  # noqa: SLF001
-    assert engine._schedule(rs, "a") is True  # noqa: SLF001
+    rs = await engine._load(run_id)
+    assert engine._schedule(rs, "a") is True
     assert rs.exec_count == 1
-    assert engine._schedule(rs, "b") is True  # noqa: SLF001
+    assert engine._schedule(rs, "b") is True
     assert rs.exec_count == 2
-    assert engine._schedule(rs, "c") is False  # noqa: SLF001 — cap already spent
+    assert engine._schedule(rs, "c") is False
     assert rs.exec_count == 2
     assert rs.terminal == ("escalated", "limit_breached:max_node_executions")
     for t in rs.tasks:
@@ -1548,12 +1548,12 @@ async def test_schedule_reserves_llm_slot_atomically_across_fan_out() -> None:
         }
     )
     run_id = await engine.start_run(doc, {})
-    rs = await engine._load(run_id)  # noqa: SLF001
-    assert engine._schedule(rs, "a") is True  # noqa: SLF001
+    rs = await engine._load(run_id)
+    assert engine._schedule(rs, "a") is True
     assert rs.llm_calls == 1
-    assert engine._schedule(rs, "b") is True  # noqa: SLF001
+    assert engine._schedule(rs, "b") is True
     assert rs.llm_calls == 2
-    assert engine._schedule(rs, "c") is False  # noqa: SLF001
+    assert engine._schedule(rs, "c") is False
     assert rs.llm_calls == 2
     assert rs.terminal == ("escalated", "limit_breached:max_llm_calls")
     for t in rs.tasks:

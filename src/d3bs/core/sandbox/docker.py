@@ -557,7 +557,7 @@ class DockerSandbox(Sandbox):
             # can leak credentials from a prior run or silently fill disk.
             errors: list[tuple[str, Exception]] = []
 
-            def _onexc(_func, path, exc):  # noqa: ANN001 — shutil protocol
+            def _onexc(_func, path, exc):
                 errors.append((path, exc))
 
             shutil.rmtree(self._run_dir, onexc=_onexc)

@@ -79,7 +79,7 @@ def make_diff_capture_runner(*, timeout_seconds: float = 60.0):
     async def runner(
         stage: StageSpec,
         agent_spec: Any,  # unused — non-LLM stage
-        inputs: dict[str, Any],  # noqa: ARG001 — workspace path is on sandbox
+        inputs: dict[str, Any],
         sandbox: Sandbox | None,
     ) -> StageResult:
         if sandbox is None:

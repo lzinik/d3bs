@@ -6,12 +6,18 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
+from pydantic import ValidationError
 
 from d3bs.core.config import (
+    MAX_YAML_BYTES,
     WF_ENV_PREFIX,
+    AuthConfig,
     ConfigError,
+    ProviderConfig,
+    SandboxConfig,
     _expand_env,
     _is_allowed_wf_env_name,
+    _read_yaml_bounded,
     load_config,
 )
 
@@ -352,3 +358,128 @@ def test_resolve_master_keys_empty_when_unset() -> None:
     from d3bs.core.config import resolve_master_keys
 
     assert resolve_master_keys({}) == []
+
+
+# ===========================================================================
+#  M1 (round 4) — SandboxConfig.image_digest enforces `sha256:<64 hex>`
+#  (folded from test_round4_medium.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+def test_m1_digest_validator_accepts_well_formed_sha256() -> None:
+    cfg = SandboxConfig(image_digest="sha256:" + "a" * 64)
+    assert cfg.image_digest == "sha256:" + "a" * 64
+
+
+def test_m1_digest_validator_rejects_short_hex() -> None:
+    with pytest.raises(ValidationError, match="image_digest must be"):
+        SandboxConfig(image_digest="sha256:abcdef")
+
+
+def test_m1_digest_validator_rejects_wrong_algo() -> None:
+    with pytest.raises(ValidationError, match="image_digest must be"):
+        SandboxConfig(image_digest="md5:" + "a" * 32)
+
+
+def test_m1_digest_none_is_allowed() -> None:
+    cfg = SandboxConfig()
+    assert cfg.image_digest is None
+
+
+# ===========================================================================
+#  M2 (round 4) — ProviderConfig.url rejects non-http(s) schemes
+#  (folded from test_round4_medium.py)
+# ===========================================================================
+
+
+def test_m2_url_accepts_https() -> None:
+    p = ProviderConfig(
+        url="https://gitlab.example.com",
+        auth=AuthConfig(type="token", token="t"),
+    )
+    assert p.url == "https://gitlab.example.com"
+
+
+def test_m2_url_accepts_http() -> None:
+    p = ProviderConfig(
+        url="http://jira.internal",
+        auth=AuthConfig(type="bearer", token="t"),
+    )
+    assert p.url == "http://jira.internal"
+
+
+def test_m2_url_rejects_file_scheme() -> None:
+    with pytest.raises(ValidationError, match="http:// or https://"):
+        ProviderConfig(url="file:///etc/passwd", auth=AuthConfig(type="token", token="t"))
+
+
+def test_m2_url_rejects_bare_hostname() -> None:
+    with pytest.raises(ValidationError, match="http:// or https://"):
+        ProviderConfig(url="jira.example.com", auth=AuthConfig(type="token", token="t"))
+
+
+def test_m2_url_rejects_empty_string() -> None:
+    with pytest.raises(ValidationError):
+        ProviderConfig(url="", auth=AuthConfig(type="token", token="t"))
+
+
+# ===========================================================================
+#  M3 (round 4) — YAML loaders refuse files > 1 MB (DoS ceiling)
+#  (folded from test_round4_medium.py)
+# ===========================================================================
+
+
+def test_m3_bounded_reader_accepts_small_file(tmp_path: Path) -> None:
+    f = tmp_path / "ok.yaml"
+    f.write_text("key: value\n", encoding="utf-8")
+    assert _read_yaml_bounded(f) == "key: value\n"
+
+
+def test_m3_bounded_reader_rejects_oversized_file(tmp_path: Path) -> None:
+    f = tmp_path / "big.yaml"
+    # 1 byte over the cap.
+    f.write_text("x" * (MAX_YAML_BYTES + 1), encoding="utf-8")
+    with pytest.raises(ConfigError, match="max allowed"):
+        _read_yaml_bounded(f)
+
+
+def test_m3_load_config_refuses_giant_file(tmp_path: Path) -> None:
+    f = tmp_path / "huge.yaml"
+    f.write_text("x" * (MAX_YAML_BYTES + 100), encoding="utf-8")
+    with pytest.raises(ConfigError, match="max allowed"):
+        load_config(f, env={})
+
+
+# ===========================================================================
+#  SandboxConfig.network_mode (round-2 audit)
+#  (folded from test_security_hardening.py — Phase 4.4 / M22 test-file fold.
+#  The "default is none" case is NOT here — it's a true duplicate of
+#  test_sandbox_config_defaults_are_hardened above, which already asserts
+#  it as part of the full hardened-defaults set; removed rather than moved.
+#  DockerSandbox threading the value through is in test_sandbox_docker.py.)
+# ===========================================================================
+
+
+def test_network_mode_none_accepted() -> None:
+    cfg = SandboxConfig(network_mode="none")
+    assert cfg.network_mode == "none"
+
+
+def test_network_mode_named_network_accepted() -> None:
+    cfg = SandboxConfig(network_mode="my-isolated-net")
+    assert cfg.network_mode == "my-isolated-net"
+
+
+def test_network_mode_rejects_leading_dash() -> None:
+    with pytest.raises(ValidationError):
+        SandboxConfig(network_mode="-rm")
+
+
+def test_network_mode_rejects_whitespace() -> None:
+    with pytest.raises(ValidationError):
+        SandboxConfig(network_mode="bridge attacker")
+
+
+def test_network_mode_rejects_empty() -> None:
+    with pytest.raises(ValidationError):
+        SandboxConfig(network_mode="")

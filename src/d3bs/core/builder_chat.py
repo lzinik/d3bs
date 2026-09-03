@@ -539,7 +539,7 @@ def _mutation_tool(
             return payload_text(result)  # the standard bounce text
         try:
             return apply(result)
-        except Exception as e:  # noqa: BLE001 — surfaced to the model
+        except Exception as e:
             return f"Error: {e}"
 
     return SessionTool(name=name, description=description, schema=schema, execute=execute)

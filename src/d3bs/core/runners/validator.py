@@ -41,7 +41,7 @@ def make_validator_runner(
     async def runner(
         stage: StageSpec,
         agent_spec: Any,  # unused — this is a non-LLM runner
-        inputs: dict[str, Any],  # noqa: ARG001
+        inputs: dict[str, Any],
         sandbox: Sandbox | None,
     ) -> StageResult:
         if sandbox is None:

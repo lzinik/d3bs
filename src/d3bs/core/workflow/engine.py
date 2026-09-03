@@ -986,7 +986,7 @@ class WorkflowEngine:
             # handle it the same way rather than letting it propagate
             # and skip the escalation bookkeeping below.
             return node_id
-        except Exception:
+        except Exception:  # noqa: BLE001
             # `_run_node`/`_execute_with_retry` catch everything they
             # expect; a genuine engine bug here would already have
             # surfaced through `_drive`'s own `task.exception()` check
@@ -1417,7 +1417,7 @@ class WorkflowEngine:
             # `failed` exactly like the sync path.
             maybe_spec = self._agent_resolver(node.agent, params) if node.agent else None
             spec = await maybe_spec if inspect.isawaitable(maybe_spec) else maybe_spec
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - any load failure maps to a failed node, not a crash
             return "failed", {}, f"agent spec load failed: {e}", None
         if node.model is not None and spec is not None:
             # per-node override: drivers read spec.model or the config default
@@ -1427,7 +1427,7 @@ class WorkflowEngine:
         )
         try:
             result: StageResult = await self._stage_runner(stage, spec, params, workspace)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - any driver/runner failure maps to a failed node
             return "failed", {}, f"runner raised: {e}", None
         status = result.status if result.status in ("ok", "failed", "escalated") else "failed"
         return status, result.outputs, result.error, result.token_usage
@@ -1525,7 +1525,7 @@ class WorkflowEngine:
                 run_id=rs.run.run_id, idem_key=idem_key, status="failed", epoch=rs.epoch
             )
             return "failed", {}, str(e), None
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - any action failure maps to a failed node
             await self._store.journal_complete(
                 run_id=rs.run.run_id, idem_key=idem_key, status="failed", epoch=rs.epoch
             )
@@ -1589,7 +1589,9 @@ class WorkflowEngine:
             ) from e
 
     async def _fire_edges(
-        self, rs: _RunState, node: NodeSpec, seq: int, *,
+        self, rs: _RunState, node: NodeSpec,
+        seq: int,  # noqa: ARG002 - kept for the fire-record contract; see docstring
+        *,
         replay_skip_idx: set[int] | None = None,
     ) -> bool:
         """Evaluate outgoing edges in doc order; returns True if any fired.

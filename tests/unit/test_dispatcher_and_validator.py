@@ -26,7 +26,7 @@ class _FakeSandbox(Sandbox):
     async def start(self) -> str:
         return "cid"
 
-    async def exec(self, command: str, timeout: float = 60.0, env=None) -> ExecResult:  # noqa: ARG002
+    async def exec(self, command: str, timeout: float = 60.0, env=None) -> ExecResult:
         self.calls.append(command)
         for pattern, response in self.responses.items():
             if pattern in command:

@@ -789,7 +789,7 @@ def _print_context_report(outputs: dict) -> None:
     Emitted on stderr so stdout JSON remains pipe-friendly.
     """
     # Write to stderr-bound typer output by using err=True on every secho.
-    def w(msg: str = "", **kw) -> None:  # noqa: ANN001, ANN003
+    def w(msg: str = "", **kw) -> None:
         typer.secho(msg, err=True, **kw)
 
     # ── Header ───────────────────────────────────────────────────────────
@@ -2039,7 +2039,7 @@ def init(
                 # it — Typer uses the underlying function as the body.
                 from .cli import login as _login
 
-                _login(  # noqa: F841 — invoking for side effect
+                _login(
                     jira_only=False,
                     gitlab_only=False,
                     anthropic_only=False,
@@ -2052,7 +2052,7 @@ def init(
                     anthropic_key=None,
                     show_input=False,
                 )
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 typer.secho(
                     f"    ✗ auth login failed: {e}", fg=typer.colors.RED, err=True
                 )

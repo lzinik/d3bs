@@ -35,7 +35,9 @@ because:
 
 The discipline: **fixture-based runs first** (deterministic, cheap,
 diff-able), **real-world runs second** (quarterly, narrative, used as
-qualitative signal — not pass/fail).
+qualitative signal — not pass/fail). (The narrower, already-implemented,
+opt-in "does an export pack run under each real foreign harness" check is
+`tests/live/` — see `tests/live/README.md` — not this tiered methodology.)
 
 ---
 

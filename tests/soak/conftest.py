@@ -161,9 +161,9 @@ class MockGitLab:
 
     async def clone(
         self,
-        repo: RepoRef,  # noqa: ARG002 — interface parity
+        repo: RepoRef,
         dest: Path,
-        branch: str | None = None,  # noqa: ARG002
+        branch: str | None = None,
     ) -> None:
         dest.mkdir(parents=True, exist_ok=True)
         # Copy every entry under repo_path into dest. The fixture tarball
@@ -178,15 +178,15 @@ class MockGitLab:
 
     async def push_branch(
         self,
-        repo: RepoRef,  # noqa: ARG002
-        workspace: Path,  # noqa: ARG002
+        repo: RepoRef,
+        workspace: Path,
         branch: str,
     ) -> None:
         self.pushes.append((str(workspace), branch))
 
     async def create_mr(
         self,
-        repo: RepoRef,  # noqa: ARG002
+        repo: RepoRef,
         *,
         source_branch: str,
         target_branch: str,
@@ -217,7 +217,7 @@ class MockGitLab:
 
     async def post_mr_comment(
         self,
-        repo: RepoRef,  # noqa: ARG002
+        repo: RepoRef,
         mr_id: str,
         body: str,
     ) -> None:
@@ -293,8 +293,8 @@ class FakeStageRunner:
     async def __call__(
         self,
         stage: StageSpec,
-        agent_spec: Any,  # noqa: ARG002
-        inputs: dict[str, Any],  # noqa: ARG002
+        agent_spec: Any,
+        inputs: dict[str, Any],
         sandbox: Sandbox | None,
     ) -> StageResult:
         canned = self._canned.get(stage.id)
@@ -370,7 +370,7 @@ def mock_sdk_query(canned_responses_dir: Path):
 
     canned_responses_dir = Path(canned_responses_dir)
 
-    async def _query(*, prompt: str, options):  # noqa: ARG001
+    async def _query(*, prompt: str, options):
         # Future-tier hook. Tier 1 does not exercise this path.
         path = canned_responses_dir / "default.json"
         if not path.is_file():

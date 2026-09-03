@@ -10,6 +10,8 @@ import pytest
 from d3bs.core.http_retry import (
     DEFAULT_MAX_ATTEMPTS,
     RETRYABLE_STATUSES,
+    _backoff_delay,
+    _retry_after_seconds,
     request_with_retry,
 )
 
@@ -119,3 +121,41 @@ async def test_custom_max_attempts_overrides_default() -> None:
     resp = await request_with_retry(send, max_attempts=1, base_delay=0.0, max_delay=0.0)
     assert send.calls == 1
     assert resp.status_code == 500
+
+
+# ===========================================================================
+#  M10 (round 4) — `_retry_after_seconds` header parsing, `_backoff_delay`
+#  growth. The end-to-end "429/5xx eventually succeeds / gives up / never
+#  retries a plain 4xx / propagates a transport error" invariants are
+#  already covered above (test_429_retried_and_honours_retry_after,
+#  test_retries_5xx_up_to_max_attempts_then_returns_last,
+#  test_non_429_4xx_never_retried, test_transport_error_retried_up_to_max_attempts,
+#  test_retryable_statuses_shape) — round 4's versions of those five were
+#  true duplicates and were NOT moved here; see the Phase 4.4 fold notes.
+#  (folded from test_round4_medium.py)
+# ===========================================================================
+
+
+def test_m10_retry_after_parser_accepts_seconds() -> None:
+    r = httpx.Response(429, headers={"Retry-After": "2"})
+    assert _retry_after_seconds(r) == 2.0
+
+
+def test_m10_retry_after_parser_handles_missing_header() -> None:
+    r = httpx.Response(429)
+    assert _retry_after_seconds(r) is None
+
+
+def test_m10_retry_after_parser_handles_http_date() -> None:
+    # We don't parse HTTP-date; treat as unknown and fall back to backoff.
+    r = httpx.Response(429, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"})
+    assert _retry_after_seconds(r) is None
+
+
+def test_m10_backoff_delay_grows_exponentially() -> None:
+    d1 = _backoff_delay(1, base=1.0, ceiling=100.0)
+    d2 = _backoff_delay(2, base=1.0, ceiling=100.0)
+    d3 = _backoff_delay(3, base=1.0, ceiling=100.0)
+    # Each attempt should at least double (modulo jitter).
+    assert d1 <= d2 <= d3
+    assert d3 < 100.0  # ceiling respected

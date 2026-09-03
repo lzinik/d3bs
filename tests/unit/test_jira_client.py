@@ -16,7 +16,7 @@ from d3bs.core.providers.jira import JiraClient
 
 
 def _make_client(
-    handler,  # noqa: ANN001 — MockTransport handler
+    handler,
     *,
     auth_type: str = "basic",
     api_version: str = "3",
@@ -111,7 +111,7 @@ async def test_fetch_v2_plain_description() -> None:
 
 
 async def test_fetch_404_raises_keyerror() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(404, json={"errorMessages": ["Issue does not exist."]})
 
     jc = _make_client(handler)
@@ -120,7 +120,7 @@ async def test_fetch_404_raises_keyerror() -> None:
 
 
 async def test_fetch_500_raises() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, text="Server boom")
 
     jc = _make_client(handler)
@@ -256,3 +256,169 @@ async def test_bearer_auth_is_sent() -> None:
         headers={"Accept": "application/json"},
     )
     await jc.fetch("PROJ-1")
+
+
+# ===========================================================================
+#  M8 (round 4) — JiraClient.update_status caches transitions per project
+#  M10 (round 4) — JiraClient.fetch retries through request_with_retry
+#  (folded from test_round4_medium.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+async def test_m8_transitions_are_cached_per_project() -> None:
+    calls = {"get_transitions": 0, "post_transition": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/transitions"):
+            calls["get_transitions"] += 1
+            return httpx.Response(
+                200,
+                json={"transitions": [{"id": "31", "name": "Done"}]},
+            )
+        if request.method == "POST" and request.url.path.endswith("/transitions"):
+            calls["post_transition"] += 1
+            return httpx.Response(204)
+        raise AssertionError(f"unexpected: {request.method} {request.url.path}")
+
+    jc = _make_client(handler)
+    # Two consecutive updates in the same project ⇒ ONE GET /transitions.
+    await jc.update_status("PROJ-1", "Done")
+    await jc.update_status("PROJ-2", "Done")
+
+    assert calls["get_transitions"] == 1
+    assert calls["post_transition"] == 2
+
+
+async def test_m8_transitions_refetched_on_cache_miss() -> None:
+    """If a status isn't in the cached transitions, we refetch once."""
+    calls = {"get_transitions": 0, "post_transition": 0}
+    transition_lists = [
+        [{"id": "31", "name": "In Progress"}],  # initial
+        [
+            {"id": "31", "name": "In Progress"},
+            {"id": "41", "name": "Done"},  # new transition added by admin
+        ],
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/transitions"):
+            idx = min(calls["get_transitions"], len(transition_lists) - 1)
+            calls["get_transitions"] += 1
+            return httpx.Response(200, json={"transitions": transition_lists[idx]})
+        if request.method == "POST" and request.url.path.endswith("/transitions"):
+            calls["post_transition"] += 1
+            return httpx.Response(204)
+        raise AssertionError(f"unexpected: {request.method} {request.url.path}")
+
+    jc = _make_client(handler)
+    # First: `Done` doesn't exist yet; cache gets the 1-element list. We then
+    # refetch once and find it.
+    await jc.update_status("PROJ-1", "Done")
+    assert calls["get_transitions"] == 2
+
+
+async def test_m10_jira_fetch_retries_on_503() -> None:
+    """End-to-end integration: JiraClient.fetch uses request_with_retry."""
+    attempts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] < 2:
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            json={
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "fix",
+                    "description": "body",
+                    "labels": [],
+                    "status": {"name": "Open"},
+                },
+            },
+        )
+
+    jc = _make_client(handler)
+    ticket = await jc.fetch("PROJ-1")
+    assert ticket.id == "PROJ-1"
+    assert attempts["n"] == 2
+
+
+# ===========================================================================
+#  S8 (round-2 audit) — Jira issue key must match the expected pattern and
+#  is URL-encoded (path-traversal / injection defence)
+#  T1 (round-2 audit) — Ticket.extras is empty by default (no raw payload
+#  dump); opt in with `include_raw=True`
+#  (folded from test_audit_round2.py — Phase 4.4 / M22 test-file fold)
+# ===========================================================================
+
+
+def test_s8_rejects_path_traversal_in_ticket_key() -> None:
+    jc = _make_client(lambda request: httpx.Response(200))
+    with pytest.raises(ValueError, match="Invalid Jira issue key"):
+        jc._issue_path("PROJ-1/../admin/users")
+    with pytest.raises(ValueError, match="Invalid Jira issue key"):
+        jc._issue_path("PROJ-1/../../etc/passwd")
+    with pytest.raises(ValueError, match="Invalid Jira issue key"):
+        jc._issue_path("PROJ-1 OR 1=1")
+
+
+def test_s8_encoded_key_in_path() -> None:
+    jc = _make_client(lambda request: httpx.Response(200))
+    # Valid key passes through — quoted but alphanumerics+hyphen don't need escapes.
+    assert jc._issue_path("PROJ-123") == "/rest/api/3/issue/PROJ-123"
+
+
+async def test_t1_ticket_extras_empty_by_default() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "fix",
+                    "description": "body",
+                    "labels": [],
+                    "assignee": {"emailAddress": "a@b.com"},
+                    "status": {"name": "Open"},
+                    # Add a lot of extraneous fields the LLM doesn't need.
+                    "comment": {"total": 100, "comments": [{"body": "x" * 500}] * 10},
+                    "watchers": list(range(50)),
+                },
+            },
+        )
+
+    jc = _make_client(handler)
+    ticket = await jc.fetch("PROJ-1")
+    assert ticket.extras == {}  # T1: no raw dump
+
+
+async def test_t1_ticket_extras_raw_when_opted_in() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "fix",
+                    "description": "body",
+                    "labels": [],
+                    "status": {"name": "Open"},
+                },
+            },
+        )
+
+    cfg = ProviderConfig(
+        url="https://jira.example.com",
+        auth=AuthConfig(type="bearer", token="pat-xyz"),
+        extras={"api_version": "3"},
+    )
+    jc = JiraClient(cfg, include_raw=True)
+    jc._client = httpx.AsyncClient(
+        base_url=cfg.url,
+        transport=httpx.MockTransport(handler),
+        headers={"Accept": "application/json"},
+    )
+    ticket = await jc.fetch("PROJ-1")
+    assert "raw" in ticket.extras
+    assert ticket.extras["raw"]["key"] == "PROJ-1"

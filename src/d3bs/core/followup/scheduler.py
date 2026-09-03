@@ -287,7 +287,7 @@ class FollowupScheduler:
             )
             try:
                 ok = await self._dispatcher.dispatch(kind, record, action)
-            except Exception:  # noqa: BLE001 — dispatcher errors must not crash the loop
+            except Exception:
                 _log.exception(
                     "Remediation dispatcher raised for MR %s task %s",
                     record.mr_id, task.name,
