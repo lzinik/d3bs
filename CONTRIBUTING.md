@@ -29,6 +29,13 @@ d3bs --help
 d3bs config-check
 ```
 
+Prefer shortcuts? `make install` runs the `--extra dev` sync above; `make
+help` lists every other target (`lint`, `typecheck`, `test`, `test-pg`,
+`test-all`, `harness`, `web`, `clean`) — each is a thin wrapper around a
+command documented below, so read the relevant section if a target's exact
+behavior matters. `make` needs nothing beyond what's already on a normal
+dev machine.
+
 ## Tests
 
 CI runs each of these as a separate leg (see `.github/workflows/ci.yml`);
@@ -64,6 +71,23 @@ pytest tests/unit/test_config.py::test_config_from_env -q
 # soak), scripts/phase5_exit.py (the hosted multi-tenant exit harness),
 # and the coverage job below.
 ```
+
+`make test` / `make test-pg` (needs `D3BS_TEST_POSTGRES_DSN`) / `make
+test-all` (unit + the Docker-free half of phase0 + Postgres integration if
+a DSN is set) / `make harness` (the Phase 5 exit harness, same DSN) wrap
+the equivalent commands above. `-m "not slow"` on any `pytest` invocation
+skips tests tagged `@pytest.mark.slow` (>10s / hits a real external
+service) — every `tests/live/`, `tests/e2e/`, and the Docker-heavy
+`tests/phase0/`/`tests/integration` file already carries it.
+
+### `tests/live/` — opt-in, real foreign-harness verification
+
+Exported packs actually running under a real Claude Code / Codex / Gemini
+CLI, plus a local-Ollama generic-driver leg. Manual by design: never run on
+a PR, only via `.github/workflows/live.yml`'s `workflow_dispatch`, or
+locally with the right opt-in env var set (`CLAUDE_LIVE=1`, etc.). See
+[`tests/live/README.md`](tests/live/README.md) for what each leg needs and
+costs.
 
 `pytest-asyncio` is configured in `auto` mode — async tests don't need
 the `@pytest.mark.asyncio` decorator.
@@ -117,25 +141,56 @@ loosened.
 ## Lint and typecheck
 
 ```bash
-ruff check src tests        # required to pass on every PR
-ruff format src tests       # auto-fix style
-mypy src                    # smoke-level typecheck (not strict)
+ruff check src tests scripts   # required to pass on every PR
+ruff format src tests scripts  # auto-fix style
+mypy src                       # smoke-level typecheck outside the ratchet below
 ```
 
-CI runs all three. A clean local run is the bar for opening a PR.
+(`make lint` / `make typecheck` wrap these.) CI runs all three. A clean
+local run is the bar for opening a PR.
 
-## Pre-commit (recommended)
+`[tool.mypy]`'s top-level `check_untyped_defs = false` keeps mypy lenient
+repo-wide — most of the codebase isn't fully typed yet — but a
+`[[tool.mypy.overrides]]` block turns it back on for packages that HAVE
+earned it: `d3bs.core.workflow.*`, `d3bs.core.tools.*`,
+`d3bs.core.toolcore`, `d3bs.export.*`, `d3bs.runtime.*` (Phase 4.4). Every
+error those packages surface needs a real fix, not a blanket
+`# type: ignore` — an ignore there needs an error code and a one-line
+reason (`warn_unused_ignores` catches a stale one later). Widen the
+override list (never narrow it) as more packages get their own type-fix
+pass.
 
-Install the standard Python pre-commit hooks so formatting and lint
-errors never reach a PR. From the repo root:
+`ruff`'s `select` list also carries `ARG`/`BLE`/`SLF`/`RUF100` (Phase 4.4)
+on top of the long-standing `E`/`F`/`W`/`I`/`B`/`UP`/`SIM`. `RUF100`
+(unused `# noqa`) is why every suppression needs to name a real, currently
+firing code — a stale one fails CI, not just looks untidy.
+`[tool.ruff.lint.per-file-ignores]` carries two kinds of entries: a
+`tests/**/*.py` block for ARG/SLF/BLE (fixture-not-read, white-box
+private-attr access, and broad-except cleanup are all idiomatic in test
+code, not smells), and a short, explicitly-commented list of individual
+`src/` files this ratchet's own PR didn't own and so scoped out rather
+than fixed inline — each line names the file and rule, meant to shrink as
+that file's owner does their own pass; add a new entry the same way if a
+file you don't own trips one of these rules and fixing it isn't your
+call to make in that PR.
+
+## Pre-commit
 
 ```bash
-pip install pre-commit
-pre-commit install
+uv sync --extra dev && uv run pre-commit install
 ```
 
-A minimal `.pre-commit-config.yaml` running `ruff format` + `ruff
-check` + `mypy` works well; commit it if you create one.
+`.pre-commit-config.yaml` runs `ruff check --fix`, `ruff format`, `mypy
+src` (whole-tree, same as CI — not just staged files, since mypy's
+cross-module inference can miss or spuriously report on a file checked in
+isolation), and a small local `no-token-shaped-fixtures` hook
+(`scripts/check_no_token_fixtures.py`) that refuses a NEW token-shaped
+string literal (looks like a GitLab/GitHub/Anthropic/... token) in any
+test file unless it's already in `.gitleaks.toml`'s value-scoped
+allowlist — see that script's docstring and `.gitleaks.toml`'s own
+comments for the reasoning (M19: a whole-file path allowlist both misses
+fixtures elsewhere and is a hole if a real secret ever lands in the
+allowlisted file).
 
 ## Commit message convention
 

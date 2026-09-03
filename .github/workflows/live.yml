@@ -1,0 +1,93 @@
+name: live
+
+# tests/live/ — opt-in, real-service verification (exported packs actually
+# running under each real foreign harness: Claude Code, Codex, Gemini CLIs,
+# plus a local-Ollama generic-driver leg). See tests/live/README.md.
+#
+# Manual by design: `workflow_dispatch` ONLY, no `schedule:`, no `push:`/
+# `pull_request:` trigger. These tests spend real subscription/API tokens
+# and are not a regression signal in the deterministic sense tests/unit and
+# tests/integration are — a human runs this from the Actions tab when they
+# want to verify a foreign-harness leg is still wired up correctly (e.g.
+# after an export-format change), not on every PR.
+on:
+  workflow_dispatch:
+    inputs:
+      leg:
+        description: "Which live leg(s) to run"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - claude
+          - codex
+          - gemini
+          - generic
+          - ollama
+
+concurrency:
+  group: live-${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    name: tests/live (${{ inputs.leg }})
+    runs-on: ubuntu-latest
+    # Generous outer bound for `all`: each foreign-CLI subprocess call in
+    # these tests already carries its own timeout (e.g. 420s for the Claude
+    # leg); this just bounds the whole job if something hangs instead of a
+    # clean per-test timeout.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.11.23"
+          python-version: "3.12"
+
+      - name: Sync deps (dev + claude extras, locked)
+        run: uv sync --frozen --extra dev --extra claude
+
+      - name: Install foreign harness CLIs (claude, codex, gemini)
+        # Cheap regardless of which leg is selected (`all` needs all three
+        # anyway) — a leg whose CLI genuinely can't be installed or
+        # authenticated still skips itself cleanly at import time (see
+        # tests/live/README.md), it does not fail the job.
+        run: |
+          npm install -g @anthropic-ai/claude-code @openai/codex @google/gemini-cli
+
+      - name: Resolve pytest target for the selected leg
+        id: select
+        run: |
+          case "${{ inputs.leg }}" in
+            all)      echo "paths=tests/live" >> "$GITHUB_OUTPUT" ;;
+            claude)   echo "paths=tests/live/test_export_claude_harness.py" >> "$GITHUB_OUTPUT" ;;
+            codex)    echo "paths=tests/live/test_export_codex_harness.py" >> "$GITHUB_OUTPUT" ;;
+            gemini)   echo "paths=tests/live/test_export_gemini_harness.py" >> "$GITHUB_OUTPUT" ;;
+            generic)  echo "paths=tests/live/test_export_generic_harness.py" >> "$GITHUB_OUTPUT" ;;
+            ollama)   echo "paths=tests/live/test_ollama_driver.py" >> "$GITHUB_OUTPUT" ;;
+            *)        echo "unknown leg: ${{ inputs.leg }}" >&2; exit 1 ;;
+          esac
+
+      - name: Run the selected live leg(s)
+        # Secrets referenced by name, never inline. Each is optional at the
+        # workflow level — a secret that isn't configured in this repo just
+        # resolves to an empty string, and every test file already treats an
+        # empty/missing credential as "skip this module", not a failure.
+        # `generic`/`ollama` need a local Ollama server this runner does not
+        # have; they will skip for the same reason (see README) unless this
+        # job is later retargeted at a self-hosted runner with one running.
+        env:
+          CLAUDE_LIVE: "1"
+          CODEX_LIVE: "1"
+          GEMINI_LIVE: "1"
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: uv run pytest ${{ steps.select.outputs.paths }} -q -s --tb=short

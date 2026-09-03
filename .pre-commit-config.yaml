@@ -1,0 +1,46 @@
+# Local pre-commit hooks — install with:
+#   uv sync --extra dev && uv run pre-commit install
+# (or `pip install pre-commit && pre-commit install` if you're not using
+# uv for this one tool). See CONTRIBUTING.md.
+#
+# `ruff` and `mypy` run via `uv run` (`language: system`) rather than the
+# usual `repo: https://github.com/astral-sh/ruff-pre-commit` mirror, so
+# every hook resolves the SAME pinned version this repo's `uv.lock` already
+# locked (pyproject.toml's `dev` extra) instead of a second, independently
+# versioned copy pre-commit would otherwise manage in its own hook
+# environment — one fewer thing that can silently drift from what CI runs.
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check (changed files)
+        entry: uv run ruff check --fix
+        language: system
+        types: [python]
+        require_serial: true
+
+      - id: ruff-format
+        name: ruff format (changed files)
+        entry: uv run ruff format
+        language: system
+        types: [python]
+        require_serial: true
+
+      - id: mypy
+        name: mypy src
+        # Runs on the whole `src/` tree, not just staged files — mypy's
+        # own cross-module inference means checking a file in isolation
+        # can miss (or spuriously report) errors a full-tree run wouldn't;
+        # this is also exactly the gate command CI runs (`mypy src`), so a
+        # local pass here is a real predictor of the CI result.
+        entry: uv run mypy src
+        language: system
+        types: [python]
+        pass_filenames: false
+        require_serial: true
+
+      - id: no-token-shaped-fixtures
+        name: no new token-shaped test fixtures outside test_round3_high.py
+        entry: uv run python scripts/check_no_token_fixtures.py
+        language: system
+        files: ^tests/.*\.py$
