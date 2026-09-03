@@ -224,7 +224,12 @@ checkpoints:
   `NEVER_RERUN` end the node `escalated` (`timeout:unknown_side_effect_state`)
   instead of silently re-running an action whose outcome is unknown.
   Replays after a crash consult the journal instead of blindly
-  re-invoking a completed action.
+  re-invoking a completed action. The same discipline applies when a
+  fan-out sibling wins the race to a terminal sentinel first:
+  `_finalize` cancels only siblings that have not yet issued anything,
+  giving an issued one a bounded wait (its own `timeout_seconds`, else
+  the config default) for its own durable write to land before treating
+  it like a post-issue timeout.
 - **Workspace never survives park or crash** — the live Docker `Sandbox`
   handle exists only in run-local memory; the engine's `finally` destroys
   any live workspace at park or terminal. `needs_workspace` nodes escalate

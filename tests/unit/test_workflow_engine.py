@@ -1930,24 +1930,22 @@ async def test_issued_sibling_completes_naturally_when_run_goes_terminal() -> No
 
     registry.register("act.slow", slow_action, idempotency=Idempotency.NEVER_RERUN)
     fast_calls = _register_recorder(registry, "act.fast")
-    doc = load_workflow_doc(
-        {
-            "workflow": "sibling-issued-completes",
-            "nodes": [
-                {"id": "a", "type": "action", "action": "act.a"},
-                {"id": "fast", "type": "action", "action": "act.fast"},
-                {"id": "slow", "type": "action", "action": "act.slow"},
-            ],
-            "edges": [
-                {"from": "a", "to": "fast"},
-                {"from": "a", "to": "slow"},
-                {"from": "fast", "to": "done"},
-            ],
-            "limits": _limits(),
-        }
-    )
+    doc_dict = {
+        "workflow": "sibling-issued-completes",
+        "nodes": [
+            {"id": "a", "type": "action", "action": "act.a"},
+            {"id": "fast", "type": "action", "action": "act.fast"},
+            {"id": "slow", "type": "action", "action": "act.slow"},
+        ],
+        "edges": [
+            {"from": "a", "to": "fast"},
+            {"from": "a", "to": "slow"},
+            {"from": "fast", "to": "done"},
+        ],
+        "limits": _limits(),
+    }
     _register_recorder(registry, "act.a")
-    run_id, handle = await _run(engine, doc)
+    run_id, handle = await _run(engine, doc_dict)
 
     assert handle.status == "done"
     assert fast_calls == [{}]
@@ -2007,23 +2005,21 @@ async def test_issued_sibling_escalates_when_bounded_wait_expires() -> None:
     registry.register("act.slow", slow_action, idempotency=Idempotency.NEVER_RERUN)
     fast_calls = _register_recorder(registry, "act.fast")
     _register_recorder(registry, "act.a")
-    doc = load_workflow_doc(
-        {
-            "workflow": "sibling-issued-expires",
-            "nodes": [
-                {"id": "a", "type": "action", "action": "act.a"},
-                {"id": "fast", "type": "action", "action": "act.fast"},
-                {"id": "slow", "type": "action", "action": "act.slow"},
-            ],
-            "edges": [
-                {"from": "a", "to": "fast"},
-                {"from": "a", "to": "slow"},
-                {"from": "fast", "to": "done"},
-            ],
-            "limits": _limits(),
-        }
-    )
-    run_id, handle = await _run(engine, doc)
+    doc_dict = {
+        "workflow": "sibling-issued-expires",
+        "nodes": [
+            {"id": "a", "type": "action", "action": "act.a"},
+            {"id": "fast", "type": "action", "action": "act.fast"},
+            {"id": "slow", "type": "action", "action": "act.slow"},
+        ],
+        "edges": [
+            {"from": "a", "to": "fast"},
+            {"from": "a", "to": "slow"},
+            {"from": "fast", "to": "done"},
+        ],
+        "limits": _limits(),
+    }
+    run_id, handle = await _run(engine, doc_dict)
 
     assert handle.status == "escalated"
     assert handle.reason is not None
@@ -2065,26 +2061,24 @@ async def test_not_yet_issued_sibling_cancelled_cleanly() -> None:
     fast_calls = _register_recorder(registry, "act.fast")
     blocked_calls = _register_recorder(registry, "act.blocked")
     _register_recorder(registry, "act.a")
-    doc = load_workflow_doc(
-        {
-            "workflow": "sibling-not-issued",
-            "nodes": [
-                {"id": "a", "type": "action", "action": "act.a"},
-                {"id": "fast", "type": "action", "action": "act.fast"},
-                {
-                    "id": "blocked", "type": "action", "action": "act.blocked",
-                    "with": {"x": "${secret:GATE}"},
-                },
-            ],
-            "edges": [
-                {"from": "a", "to": "fast"},
-                {"from": "a", "to": "blocked"},
-                {"from": "fast", "to": "done"},
-            ],
-            "limits": _limits(),
-        }
-    )
-    run_id, handle = await _run(engine, doc)
+    doc_dict = {
+        "workflow": "sibling-not-issued",
+        "nodes": [
+            {"id": "a", "type": "action", "action": "act.a"},
+            {"id": "fast", "type": "action", "action": "act.fast"},
+            {
+                "id": "blocked", "type": "action", "action": "act.blocked",
+                "with": {"x": "${secret:GATE}"},
+            },
+        ],
+        "edges": [
+            {"from": "a", "to": "fast"},
+            {"from": "a", "to": "blocked"},
+            {"from": "fast", "to": "done"},
+        ],
+        "limits": _limits(),
+    }
+    run_id, handle = await _run(engine, doc_dict)
 
     assert handle.status == "done"
     assert fast_calls == [{}]

@@ -896,6 +896,18 @@ class WorkflowEngine:
             await asyncio.wait_for(task, timeout=bound)
         except TimeoutError:
             return node_id
+        except StaleOwnerError:
+            # Phase 2.1: this sibling's own write (begin_execution /
+            # journal_begin / complete_execution) was fenced — some
+            # LATER acquirer already holds this run. This driver has
+            # been fenced too (same rs.epoch everywhere), so it must
+            # write nothing further, including no escalation for this
+            # node. Propagate unhandled: `_settle_siblings`'s `gather`
+            # re-raises it to `_finalize` to `_drive`'s own
+            # `except StaleOwnerError` handler, which cancels whatever
+            # is left of `rs.tasks` and returns without a terminal
+            # write — exactly "stop, the new owner finishes this run".
+            raise
         except asyncio.CancelledError:
             # Not expected on this path (nothing else cancels `task`
             # here), but if it happens anyway there is exactly as much
@@ -931,7 +943,15 @@ class WorkflowEngine:
         silently re-runnable later), and its execution row — still
         `started`, since its own `_run_node` never reached
         `complete_execution` — is closed out `escalated` so it does not
-        sit `started` forever."""
+        sit `started` forever.
+
+        Phase 2.1: both writes carry ``epoch=rs.epoch`` like every
+        other run-keyed write in this module, and neither is wrapped in
+        a swallow-errors guard — a ``StaleOwnerError`` here means a
+        LATER acquirer already holds this run, and must propagate
+        uncaught (same as `_await_issued_sibling`'s) so `_finalize`
+        writes no terminal status of its own and `_drive`'s
+        ``except StaleOwnerError`` handles the rest."""
         seq = rs.issued_actions.pop(node_id, None)
         error = (
             "cancelled_after_issue:unknown_side_effect_state "
@@ -943,15 +963,15 @@ class WorkflowEngine:
         if seq is None:
             return
         idem_key = f"{node_id}:{seq}"
-        with contextlib.suppress(Exception):
-            await self._store.journal_complete(
-                run_id=rs.run.run_id, idem_key=idem_key, status="failed",
-                result={"error": "cancelled_after_issue:unknown_side_effect_state"},
-            )
-        with contextlib.suppress(Exception):
-            await self._store.complete_execution(
-                rs.run.run_id, seq, status="escalated", outputs={}, error=error,
-            )
+        await self._store.journal_complete(
+            run_id=rs.run.run_id, idem_key=idem_key, status="failed",
+            result={"error": "cancelled_after_issue:unknown_side_effect_state"},
+            epoch=rs.epoch,
+        )
+        await self._store.complete_execution(
+            rs.run.run_id, seq, status="escalated", outputs={}, error=error,
+            epoch=rs.epoch,
+        )
 
     async def _park(self, rs: _RunState) -> RunHandle:
         await self._teardown_workspace(rs)
