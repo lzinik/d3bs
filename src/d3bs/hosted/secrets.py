@@ -1,5 +1,13 @@
 """Per-tenant credential store: Fernet-encrypted values in Postgres,
-with an access-audit row on EVERY operation (including misses).
+with an access-audit row on EVERY operation (including misses) — with
+one deliberate exception: ``resolve(..., audit=False)`` skips the row.
+It exists for the webhook signature-secret lookup (M7), which runs on
+every unauthenticated POST to ``/webhooks/{provider}/{token}`` and
+would otherwise let anyone with a valid tenant URL fill
+``credential_access_audit`` at will, hit or miss, for free. Callers on
+that path record a row explicitly via ``audit_verified`` once the
+HMAC/token check actually succeeds, so the audit trail still proves
+"this tenant's secret was used" — just not "someone tried".
 
 The audit table is the local stand-in for "audit Secrets Manager
 access" in the Phase 5 exit criterion — each resolve records who
@@ -22,10 +30,19 @@ from cryptography.fernet import Fernet, InvalidToken
 class TenantCredentialStore(Protocol):
     async def set(self, tenant_id: str, key: str, value: str, *, accessor: str) -> None: ...
     async def resolve(
-        self, tenant_id: str, key: str, *, accessor: str, run_id: str | None = None
+        self,
+        tenant_id: str,
+        key: str,
+        *,
+        accessor: str,
+        run_id: str | None = None,
+        audit: bool = True,
     ) -> str | None: ...
     async def delete(self, tenant_id: str, key: str, *, accessor: str) -> None: ...
     async def list_keys(self, tenant_id: str) -> list[str]: ...
+    async def audit_verified(
+        self, tenant_id: str, key: str, *, accessor: str, run_id: str | None = None
+    ) -> None: ...
 
 
 class PostgresCredentialStore:
@@ -69,7 +86,13 @@ class PostgresCredentialStore:
         await self._audit(tenant_id, key, accessor, "store")
 
     async def resolve(
-        self, tenant_id: str, key: str, *, accessor: str, run_id: str | None = None
+        self,
+        tenant_id: str,
+        key: str,
+        *,
+        accessor: str,
+        run_id: str | None = None,
+        audit: bool = True,
     ) -> str | None:
         row = await self._pool.fetchval(
             "SELECT ciphertext FROM tenant_credentials"
@@ -77,9 +100,10 @@ class PostgresCredentialStore:
             tenant_id,
             key,
         )
-        await self._audit(
-            tenant_id, key, accessor, "resolve", run_id=run_id, found=row is not None
-        )
+        if audit:
+            await self._audit(
+                tenant_id, key, accessor, "resolve", run_id=run_id, found=row is not None
+            )
         if row is None:
             return None
         try:
@@ -89,6 +113,15 @@ class PostgresCredentialStore:
                 f"credential {tenant_id}/{key} cannot be decrypted — "
                 "was D3BS_MASTER_KEY rotated without re-encrypting?"
             ) from exc
+
+    async def audit_verified(
+        self, tenant_id: str, key: str, *, accessor: str, run_id: str | None = None
+    ) -> None:
+        """Explicit audit row for a credential resolved with
+        ``audit=False`` whose use was verified successfully out of
+        band (e.g. a webhook signature check passed). ``found`` is
+        always true here — a verified use is definitionally a hit."""
+        await self._audit(tenant_id, key, accessor, "resolve", run_id=run_id, found=True)
 
     async def delete(self, tenant_id: str, key: str, *, accessor: str) -> None:
         await self._pool.execute(

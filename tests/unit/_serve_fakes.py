@@ -295,7 +295,13 @@ class FakePool:
 
 class FakeCredStore:
     """``TenantCredentialStore`` duck-type (``hosted/secrets.py``'s
-    Protocol) — an in-memory ``{(tenant_id, key): value}`` map."""
+    Protocol) — an in-memory ``{(tenant_id, key): value}`` map.
+
+    ``resolve``'s ``audit`` kwarg and ``audit_verified`` exist only to
+    satisfy the Protocol shape (M7: the real store uses them to avoid
+    auditing the webhook route's unauthenticated secret lookups) — this
+    fake tracks no audit rows at all, real or otherwise.
+    """
 
     def __init__(self) -> None:
         self._values: dict[tuple[str, str], str] = {}
@@ -304,9 +310,20 @@ class FakeCredStore:
         self._values[(tenant_id, key)] = value
 
     async def resolve(
-        self, tenant_id: str, key: str, *, accessor: str, run_id: str | None = None
+        self,
+        tenant_id: str,
+        key: str,
+        *,
+        accessor: str,
+        run_id: str | None = None,
+        audit: bool = True,
     ) -> str | None:
         return self._values.get((tenant_id, key))
+
+    async def audit_verified(
+        self, tenant_id: str, key: str, *, accessor: str, run_id: str | None = None
+    ) -> None:
+        return None
 
     async def delete(self, tenant_id: str, key: str, *, accessor: str) -> None:
         self._values.pop((tenant_id, key), None)

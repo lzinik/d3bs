@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 from typing import Any
 
 import httpx
@@ -22,11 +23,18 @@ class FakeCredStore:
     def __init__(self, secrets: dict[tuple[str, str], str]) -> None:
         self._secrets = secrets
         self.resolves: list[tuple[str, str]] = []
+        #: (tenant_id, key, accessor) — only ``audit_verified`` calls
+        #: land here; ``resolve(..., audit=False)`` never does (M7).
+        self.audited: list[tuple[str, str, str]] = []
 
     async def resolve(self, tenant_id: str, key: str, *, accessor: str,
-                      run_id: str | None = None) -> str | None:
+                      run_id: str | None = None, audit: bool = True) -> str | None:
         self.resolves.append((tenant_id, key))
         return self._secrets.get((tenant_id, key))
+
+    async def audit_verified(self, tenant_id: str, key: str, *, accessor: str,
+                             run_id: str | None = None) -> None:
+        self.audited.append((tenant_id, key, accessor))
 
 
 class FakeQueue:
@@ -87,21 +95,37 @@ def app() -> FastAPI:
              "events_json": json.dumps(["pull_request.opened"])},
             {"_tenant": "acme", "_provider": "github",
              "workflow_name": "audit_all", "events_json": "[]"},
+            {"_tenant": "acme", "_provider": "jira",
+             "workflow_name": "jira_flow", "events_json": "[]"},
         ],
     )
     app.state.base_store = FakeBaseStore(pool)
-    app.state.cred_store = FakeCredStore({("acme", "webhook.github.secret"): SECRET})
+    app.state.cred_store = FakeCredStore({
+        ("acme", "webhook.github.secret"): SECRET,
+        ("acme", "webhook.jira.secret"): SECRET,
+    })
     app.state.queue = FakeQueue()
     return app
 
 
-def _signed(body: dict[str, Any], secret: str = SECRET) -> tuple[bytes, dict[str, str]]:
+def _signed(body: dict[str, Any], secret: str = SECRET,
+            delivery: str = "d-1") -> tuple[bytes, dict[str, str]]:
     raw = json.dumps(body).encode()
     sig = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
     return raw, {
         "X-Hub-Signature-256": f"sha256={sig}",
         "X-GitHub-Event": "pull_request",
-        "X-GitHub-Delivery": "d-1",
+        "X-GitHub-Delivery": delivery,
+        "Content-Type": "application/json",
+    }
+
+
+def _signed_jira(body: dict[str, Any], secret: str = SECRET) -> tuple[bytes, dict[str, str]]:
+    raw = json.dumps(body).encode()
+    sig = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    return raw, {
+        "X-Hub-Signature-256": f"sha256={sig}",
+        "X-Atlassian-Webhook-Identifier": "jira-uuid-1",
         "Content-Type": "application/json",
     }
 
@@ -113,6 +137,10 @@ def _client(app: FastAPI) -> httpx.AsyncClient:
 BODY = {"action": "opened", "pull_request": {"number": 7}}
 
 
+def _body_hash(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
 async def test_happy_path_enqueues_per_binding(app: FastAPI) -> None:
     raw, headers = _signed(BODY)
     async with _client(app) as client:
@@ -122,9 +150,14 @@ async def test_happy_path_enqueues_per_binding(app: FastAPI) -> None:
     assert resp.status_code == 200, resp.text
     assert sorted(resp.json()["workflows"]) == ["audit_all", "pr_triage"]
     queue: FakeQueue = app.state.queue
-    assert {e.event_id for e in queue.events} == {"d-1:pr_triage", "d-1:audit_all"}
+    # M6: the idempotency key is sha256(raw_body):{workflow}, not the
+    # (unsigned) delivery-id header.
+    h = _body_hash(raw)
+    assert {e.event_id for e in queue.events} == {f"{h}:pr_triage", f"{h}:audit_all"}
     assert all(e.tenant_id == "acme" for e in queue.events)
     assert queue.events[0].payload["body"] == BODY
+    # the delivery header survives as advisory metadata only
+    assert queue.events[0].payload["delivery_id"] == "d-1"
 
 
 async def test_duplicate_delivery_409(app: FastAPI) -> None:
@@ -137,6 +170,25 @@ async def test_duplicate_delivery_409(app: FastAPI) -> None:
             "/webhooks/github/wt-acme", content=raw, headers=headers
         )
     assert resp.status_code == 409
+
+
+async def test_replay_with_different_delivery_header_still_dedups(app: FastAPI) -> None:
+    """M6: a captured valid delivery replayed with a fresh
+    X-GitHub-Delivery value must still dedup — the header is no longer
+    part of the idempotency key."""
+    raw, headers1 = _signed(BODY, delivery="d-original")
+    _, headers2 = _signed(BODY, delivery="d-replayed")
+    async with _client(app) as client:
+        first = await client.post(
+            "/webhooks/github/wt-acme", content=raw, headers=headers1
+        )
+        assert first.status_code == 200
+        second = await client.post(
+            "/webhooks/github/wt-acme", content=raw, headers=headers2
+        )
+    assert second.status_code == 409
+    queue: FakeQueue = app.state.queue
+    assert len(queue.events) == 2  # one per matched workflow, not per POST
 
 
 async def test_event_filter_no_binding(app: FastAPI) -> None:
@@ -186,5 +238,106 @@ async def test_missing_secret_401_without_hmac(app: FastAPI) -> None:
         )
     assert resp.status_code == 401
     assert "no webhook secret" in resp.json()["detail"]
-    # the secret WAS looked up (audited), the signature never checked
+    # the secret WAS looked up, but never audited (M7 — a miss on an
+    # unauthenticated route writes nothing to credential_access_audit)
     assert ("acme", "webhook.github.secret") in cred.resolves
+    assert cred.audited == []
+
+
+async def test_audit_row_only_on_verified_success(app: FastAPI) -> None:
+    """M7: the signature-secret resolve itself is unaudited; exactly
+    one audit row is written, and only once verification succeeds."""
+    cred: FakeCredStore = app.state.cred_store
+
+    bad_raw, bad_headers = _signed(BODY, secret="wrong-secret-0123456789")  # gitleaks:allow
+    async with _client(app) as client:
+        bad = await client.post(
+            "/webhooks/github/wt-acme", content=bad_raw, headers=bad_headers
+        )
+    assert bad.status_code == 401
+    assert cred.audited == []
+
+    good_raw, good_headers = _signed(BODY)
+    async with _client(app) as client:
+        good = await client.post(
+            "/webhooks/github/wt-acme", content=good_raw, headers=good_headers
+        )
+    assert good.status_code == 200
+    assert cred.audited == [("acme", "webhook.github.secret", "webhook")]
+
+
+async def test_rate_limit_trips_after_repeated_failures(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("D3BS_WEBHOOK_RATE_LIMIT", "3")
+    raw, headers = _signed(BODY, secret="wrong-secret-0123456789")  # gitleaks:allow
+    async with _client(app) as client:
+        statuses = [
+            (await client.post(
+                "/webhooks/github/wt-acme", content=raw, headers=headers
+            )).status_code
+            for _ in range(4)
+        ]
+    assert statuses == [401, 401, 401, 429]
+
+
+async def test_rate_limit_clears_on_success(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("D3BS_WEBHOOK_RATE_LIMIT", "2")
+    bad_raw, bad_headers = _signed(BODY, secret="wrong-secret-0123456789")  # gitleaks:allow
+    good_raw, good_headers = _signed(BODY, delivery="d-clears")
+    async with _client(app) as client:
+        assert (await client.post(
+            "/webhooks/github/wt-acme", content=bad_raw, headers=bad_headers
+        )).status_code == 401
+        # a success in between resets the failure counter
+        assert (await client.post(
+            "/webhooks/github/wt-acme", content=good_raw, headers=good_headers
+        )).status_code == 200
+        assert (await client.post(
+            "/webhooks/github/wt-acme", content=bad_raw, headers=bad_headers
+        )).status_code == 401
+    # only 1 consecutive failure since the reset — must not be limited yet
+
+
+async def test_jira_stale_timestamp_rejected(app: FastAPI) -> None:
+    body = {
+        "webhookEvent": "jira:issue_updated",
+        "timestamp": int((time.time() - 1000) * 1000),  # ~16min old > 300s default
+        "issue": {"key": "X-1", "fields": {"labels": []}},
+    }
+    raw, headers = _signed_jira(body)
+    async with _client(app) as client:
+        resp = await client.post(
+            "/webhooks/jira/wt-acme", content=raw, headers=headers
+        )
+    assert resp.status_code == 400
+    assert "stale" in resp.json()["detail"]
+
+
+async def test_jira_fresh_timestamp_accepted(app: FastAPI) -> None:
+    body = {
+        "webhookEvent": "jira:issue_updated",
+        "timestamp": int(time.time() * 1000),
+        "issue": {"key": "X-1", "fields": {"labels": []}},
+    }
+    raw, headers = _signed_jira(body)
+    async with _client(app) as client:
+        resp = await client.post(
+            "/webhooks/jira/wt-acme", content=raw, headers=headers
+        )
+    assert resp.status_code == 200
+    assert resp.json()["workflows"] == ["jira_flow"]
+
+
+async def test_jira_missing_timestamp_not_rejected(app: FastAPI) -> None:
+    """No `timestamp` field at all (some Jira event shapes omit it) —
+    nothing to check against, so it must pass through."""
+    body = {"webhookEvent": "jira:issue_updated", "issue": {"key": "X-2", "fields": {"labels": []}}}
+    raw, headers = _signed_jira(body)
+    async with _client(app) as client:
+        resp = await client.post(
+            "/webhooks/jira/wt-acme", content=raw, headers=headers
+        )
+    assert resp.status_code == 200
