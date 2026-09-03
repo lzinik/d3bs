@@ -269,7 +269,10 @@ def create_app(
         app.state.bus = bus
         from ..hosted.notify import NotifyRelay
 
-        relay = NotifyRelay(db_url, bus)
+        # M15: `store=base_store` lets a LISTEN reconnect push fresh
+        # snapshots to any run with a live local subscriber — see
+        # NotifyRelay's docstring.
+        relay = NotifyRelay(db_url, bus, store=base_store)
         app.state.relay = relay
         relay_task = asyncio.create_task(relay.run())
         try:

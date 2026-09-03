@@ -49,6 +49,60 @@ async def test_bus_drop_oldest_and_unsubscribe() -> None:
 
 
 # ---------------------------------------------------------------------------
+#  M15: per-run seq stamping + terminal-never-dropped
+# ---------------------------------------------------------------------------
+
+
+async def test_bus_stamps_monotonic_per_run_seq() -> None:
+    bus = EventBus()
+    q = bus.subscribe("r1")
+    other = bus.subscribe("r2")
+    bus.publish("r1", {"event": "node.start"})
+    bus.publish("r1", {"event": "node.complete"})
+    bus.publish("r2", {"event": "node.start"})  # independent counter
+    assert [q.get_nowait()["seq"], q.get_nowait()["seq"]] == [1, 2]
+    assert other.get_nowait()["seq"] == 1
+
+
+async def test_bus_seed_seq_never_retreats() -> None:
+    bus = EventBus()
+    q = bus.subscribe("r1")
+    bus.publish("r1", {"event": "a"})  # seq=1
+    bus.seed_seq("r1", 0)  # lower than current: no-op
+    assert bus.current_seq("r1") == 1
+    bus.seed_seq("r1", 50)  # higher: bumps the floor
+    bus.publish("r1", {"event": "b"})
+    assert bus.current_seq("r1") == 51
+    assert [q.get_nowait()["seq"], q.get_nowait()["seq"]] == [1, 51]
+
+
+async def test_bus_preserves_pre_stamped_seq_and_bumps_watermark() -> None:
+    """Hosted mode: a payload arriving from NotifyRelay already carries
+    the worker's own per-run seq — the bus must not overwrite it, only
+    track it so a later purely-local publish still sorts after it."""
+    bus = EventBus()
+    q = bus.subscribe("r1")
+    bus.publish("r1", {"event": "node.start", "seq": 7})
+    bus.publish("r1", {"event": "node.complete"})  # no pre-stamped seq
+    assert [q.get_nowait()["seq"], q.get_nowait()["seq"]] == [7, 8]
+
+
+async def test_bus_never_drops_terminal_event_under_pressure() -> None:
+    """M15: fill a small queue past capacity with non-terminal events,
+    then publish `workflow.complete` — it must still be delivered (the
+    oldest non-terminal frame is evicted to make room, never the
+    terminal one)."""
+    bus = EventBus(maxsize=2)
+    q = bus.subscribe("r1")
+    for i in range(5):
+        bus.publish("r1", {"event": "node.start", "i": i})
+    bus.publish("r1", {"event": "workflow.complete", "status": "done"})
+    delivered = [q.get_nowait() for _ in range(q.qsize())]
+    # queue holds exactly maxsize items; the terminal one must be among them
+    assert any(d["event"] == "workflow.complete" for d in delivered)
+
+
+# ---------------------------------------------------------------------------
 #  SSE frame helpers
 # ---------------------------------------------------------------------------
 
@@ -228,6 +282,117 @@ async def test_sse_heartbeat_on_parked_run(
                 )
             assert frames[0][0] == "snapshot"
             assert frames[0][1]["run"]["status"] == "parked"
+
+
+async def test_sse_frames_carry_ids(tmp_path: Path) -> None:
+    """M15: every SSE frame is tagged `id: <run_id>:<seq>`."""
+    from d3bs.core.workflow.schema import load_workflow_doc
+
+    from .test_api_runs import _doc
+
+    app = create_app(
+        runtime_builder=make_runtime_builder(tmp_path, registry=_registry()), token=TOKEN
+    )
+    async with app.router.lifespan_context(app):
+        engine = app.state.runtime.engine
+        run_id = await engine.start_run(load_workflow_doc(_doc()), {})
+        await engine.execute(run_id)
+
+        async with make_client(app) as client:
+            ids: list[str] = []
+            async with client.stream(
+                "GET", f"/api/runs/{run_id}/events", headers=AUTH
+            ) as stream:
+                async for line in stream.aiter_lines():
+                    if line.startswith("id: "):
+                        ids.append(line[len("id: "):])
+                    if line.startswith("event: done"):
+                        break
+        assert ids  # at least the snapshot frame carried one
+        assert all(i.startswith(f"{run_id}:") for i in ids)
+
+
+async def test_sse_last_event_id_marks_snapshot_as_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M15: a plain connect's snapshot is not a replay; a reconnect that
+    sends `Last-Event-ID` gets one marked `replay: true`."""
+    monkeypatch.setitem(BUILTIN_WORKFLOWS, "wf_sse_test", GATED_DOC)
+    runner = GateRunner()
+    app = create_app(
+        runtime_builder=make_runtime_builder(tmp_path, runner=runner), token=TOKEN
+    )
+    async with _serve(app) as base_url, httpx.AsyncClient(base_url=base_url, timeout=10) as client:
+        resp = await client.post(
+            "/api/workflows/wf_sse_test/trigger", headers=AUTH, json={}
+        )
+        run_id = resp.json()["run_id"]
+
+        async with client.stream(
+            "GET", f"/api/runs/{run_id}/events", headers=AUTH
+        ) as stream:
+            first = await asyncio.wait_for(
+                _read_frames(stream.aiter_lines(), until="snapshot"), 5
+            )
+        assert first[-1][1]["replay"] is False
+
+        headers = {**AUTH, "Last-Event-ID": f"{run_id}:1"}
+        async with client.stream(
+            "GET", f"/api/runs/{run_id}/events", headers=headers
+        ) as stream:
+            second = await asyncio.wait_for(
+                _read_frames(stream.aiter_lines(), until="snapshot"), 5
+            )
+        assert second[-1][1]["replay"] is True
+
+        # a Last-Event-ID naming a DIFFERENT run is ignored (treated as
+        # absent), not mistaken for a match.
+        headers = {**AUTH, "Last-Event-ID": "some-other-run:1"}
+        async with client.stream(
+            "GET", f"/api/runs/{run_id}/events", headers=headers
+        ) as stream:
+            third = await asyncio.wait_for(
+                _read_frames(stream.aiter_lines(), until="snapshot"), 5
+            )
+        assert third[-1][1]["replay"] is False
+
+
+async def test_sse_heartbeat_rechecks_status_and_ends_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M15: if a run's terminal transition never reaches this
+    subscriber's queue as an event (simulated here by mutating the
+    store directly, bypassing the bus entirely), the stream must still
+    end — the heartbeat loop re-reads the run's durable status and
+    closes with a `done` frame instead of heartbeating forever."""
+    import d3bs.api.runs as runs_mod
+
+    monkeypatch.setattr(runs_mod, "HEARTBEAT_SECONDS", 0.05)
+    app = create_app(
+        runtime_builder=make_runtime_builder(tmp_path, registry=_registry()), token=TOKEN
+    )
+    async with _serve(app) as base_url:
+        from d3bs.core.workflow.schema import load_workflow_doc
+
+        engine = app.state.runtime.engine
+        run_id = await engine.start_run(load_workflow_doc(TIMER_DOC), {})
+        handle = await engine.execute(run_id)
+        assert handle.status == "parked"
+
+        async with httpx.AsyncClient(base_url=base_url, timeout=10) as client:
+            async with client.stream(
+                "GET", f"/api/runs/{run_id}/events", headers=AUTH
+            ) as stream:
+                lines_iter = stream.aiter_lines()
+                await asyncio.wait_for(_read_frames(lines_iter, until="heartbeat"), 5)
+                # No `workflow.complete` event is ever published for this
+                # transition — the fallback must not depend on the bus.
+                await app.state.runtime.store.set_run_status(run_id, "done")
+                frames = await asyncio.wait_for(
+                    _read_frames(lines_iter, until="done"), 5
+                )
+            assert frames[-1][0] == "done"
+            assert frames[-1][1]["status"] == "done"
 
 
 async def test_contextvar_rescues_events_without_run_id(tmp_path: Path) -> None:

@@ -13,7 +13,7 @@ from fastapi.responses import StreamingResponse
 
 from ..core.workflow.store_protocol import RunRow, RunStatus, WorkflowStore
 from .auth import require_token
-from .events import EventBus, spawn_run_task
+from .events import SNAPSHOT_EVENT, EventBus, build_snapshot, spawn_run_task
 from .models import Execution, ResumeRequest, RunDetail, RunSummary
 
 router = APIRouter(dependencies=[Depends(require_token)])
@@ -202,8 +202,25 @@ async def resume_run(
 # ---------------------------------------------------------------------------
 
 
-def _frame(event: str, data: dict[str, Any]) -> str:
-    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+def _frame(event: str, data: dict[str, Any], *, event_id: str | None = None) -> str:
+    prefix = f"id: {event_id}\n" if event_id is not None else ""
+    return f"{prefix}event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+
+def _parse_last_event_id(header: str | None, run_id: str) -> int | None:
+    """``<run_id>:<seq>`` → ``seq``. A missing/malformed header, or one
+    naming a different run id (a stale ``EventSource`` reused across a
+    client-side navigation), is treated as absent rather than raising —
+    the caller just falls back to a plain fresh connect."""
+    if not header:
+        return None
+    prefix = f"{run_id}:"
+    if not header.startswith(prefix):
+        return None
+    try:
+        return int(header[len(prefix):])
+    except ValueError:
+        return None
 
 
 @router.get("/runs/{run_id}/events")
@@ -211,6 +228,12 @@ async def stream_events(request: Request, run_id: str) -> StreamingResponse:
     await _get_run_or_404(request, run_id)
     bus: EventBus = request.app.state.bus
     store = _store(request)
+    # M15: a reconnecting client's `Last-Event-ID` — see docs/web.md for
+    # the contract. Its value only decides the `replay` flag on the
+    # snapshot below: subscribing BEFORE building the snapshot (next)
+    # already guarantees the live loop only ever sees seqs newer than
+    # anything the client could have already received.
+    is_replay = _parse_last_event_id(request.headers.get("last-event-id"), run_id) is not None
 
     async def gen() -> AsyncIterator[str]:
         # Subscribe BEFORE the snapshot so nothing lands in the gap.
@@ -220,32 +243,63 @@ async def stream_events(request: Request, run_id: str) -> StreamingResponse:
             executions = await store.list_executions(run_id)
             assert run is not None  # checked above; runs are never deleted
             redactor = await _redactor_for(request)
-            snapshot = {
-                "run": RunSummary.from_row(
-                    run, live=_is_live(request, run_id)
-                ).model_dump(mode="json"),
-                "executions": [
-                    Execution.from_row(
-                        r, redactor=redactor
-                    ).model_dump(mode="json")
-                    for r in executions
-                ],
-            }
-            yield _frame("snapshot", snapshot)
+            # M15: bump the bus's per-run seq floor to the durable
+            # execution high-water mark before tagging the snapshot's
+            # id — keeps ids moving forward across a process restart
+            # (see EventBus's docstring for the honest limits of this).
+            bus.seed_seq(run_id, executions[-1].seq if executions else 0)
+            snapshot = build_snapshot(
+                run,
+                executions,
+                live=_is_live(request, run_id),
+                redactor=redactor,
+                replay=is_replay,
+            )
+            snap_id = f"{run_id}:{bus.current_seq(run_id)}"
+            yield _frame("snapshot", snapshot, event_id=snap_id)
             if run.status in TERMINAL_STATUSES:
-                yield _frame("done", {"run_id": run_id, "status": run.status})
+                yield _frame(
+                    "done", {"run_id": run_id, "status": run.status}, event_id=snap_id
+                )
                 return
             while True:
                 try:
                     payload = await asyncio.wait_for(queue.get(), HEARTBEAT_SECONDS)
                 except TimeoutError:
+                    # M15: never heartbeat forever — a terminal event can
+                    # be lost (bus eviction, a dropped NOTIFY, a relay
+                    # outage); cheaply re-check the run's durable status
+                    # on every heartbeat and end the stream if it
+                    # finished out-of-band.
+                    current = await store.get_run(run_id)
+                    if current is not None and current.status in TERMINAL_STATUSES:
+                        yield _frame(
+                            "done",
+                            {"run_id": run_id, "status": current.status},
+                            event_id=f"{run_id}:{bus.current_seq(run_id)}",
+                        )
+                        return
                     yield ": hb\n\n"
                     continue
-                yield _frame("log", payload)
+                frame_id = f"{run_id}:{payload.get('seq', bus.current_seq(run_id))}"
+                if payload.get("event") == SNAPSHOT_EVENT:
+                    # M15: a synthetic reconnect snapshot from
+                    # hosted.notify.NotifyRelay — render it the same way
+                    # as the connect-time snapshot above.
+                    yield _frame("snapshot", payload["snapshot"], event_id=frame_id)
+                    if payload.get("terminal"):
+                        status = payload["snapshot"]["run"]["status"]
+                        yield _frame(
+                            "done", {"run_id": run_id, "status": status}, event_id=frame_id
+                        )
+                        return
+                    continue
+                yield _frame("log", payload, event_id=frame_id)
                 if payload.get("event") == "workflow.complete":
                     yield _frame(
                         "done",
                         {"run_id": run_id, "status": payload.get("status", "")},
+                        event_id=frame_id,
                     )
                     return
         finally:

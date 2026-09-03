@@ -45,6 +45,7 @@ from .store_protocol import (  # noqa: E402
     NodeKind,
     RunRow,
     RunStatus,
+    StoreClosedError,
     WorkflowRow,
     parse_dt,
 )
@@ -58,6 +59,7 @@ __all__ = [
     "RunRow",
     "RunStatus",
     "SqliteWorkflowStore",
+    "StoreClosedError",
     "WorkflowRow",
     "WorkflowStore",
     "default_db_path",
@@ -264,6 +266,11 @@ class SqliteWorkflowStore:
         self._conn: sqlite3.Connection | None = None
         self._lock = asyncio.Lock()
         self._initialized = False
+        #: M12: a store instance is single-use — once ``close()`` runs,
+        #: every subsequent call (including a re-entrant ``init()``)
+        #: raises ``StoreClosedError`` instead of transparently
+        #: reopening the database out from under whatever closed it.
+        self._closed = False
 
     def scoped(self, tenant_id: str) -> SqliteWorkflowStore:
         return self
@@ -283,6 +290,14 @@ class SqliteWorkflowStore:
 
     def _ensure_conn(self) -> sqlite3.Connection:
         if self._conn is None:
+            if self._closed:
+                # M12: never transparently reopen after close() — a
+                # caller that reaches here bypassed init()/_run_locked's
+                # own guard (e.g. the ``_raw_execute`` test seam) and
+                # would otherwise silently resurrect a closed database.
+                raise StoreClosedError(
+                    "SqliteWorkflowStore is closed; a store instance is single-use"
+                )
             # One persistent connection: per-call connections would give
             # ":memory:" tests a private empty DB each call. autocommit
             # (isolation_level=None) makes every statement a checkpoint.
@@ -299,10 +314,35 @@ class SqliteWorkflowStore:
             self._conn = conn
         return self._conn
 
+    async def _shielded_thread(self, fn: Any) -> Any:
+        """Run ``fn`` in a worker thread, shielding the awaiting
+        coroutine from cancellation until the thread actually finishes.
+
+        Shared by ``init``/``close``/``_run_locked`` (M12): a worker
+        thread cannot be interrupted, so letting the awaiter be
+        cancelled mid-thread would let a concurrent ``close()`` yank the
+        sqlite connection out from under still-running C code — a
+        segfault, not an exception (seen on CI: scheduler task cancelled
+        during list_due, then store.close())."""
+        inner = asyncio.ensure_future(asyncio.to_thread(fn))
+        try:
+            return await asyncio.shield(inner)
+        except asyncio.CancelledError:
+            await asyncio.wait({inner})
+            raise
+
     async def init(self) -> None:
+        if self._closed:
+            raise StoreClosedError(
+                "SqliteWorkflowStore is closed; a store instance is single-use"
+            )
         if self._initialized:
             return
         async with self._lock:
+            if self._closed:
+                raise StoreClosedError(
+                    "SqliteWorkflowStore is closed; a store instance is single-use"
+                )
             if self._initialized:
                 return
 
@@ -325,30 +365,32 @@ class SqliteWorkflowStore:
                         f"supported {_SCHEMA_VERSION}"
                     )
 
-            await asyncio.to_thread(_do)
+            await self._shielded_thread(_do)
             self._initialized = True
 
     async def close(self) -> None:
+        """Idempotent; permanently retires this store instance (M12) —
+        unlike the old behavior, this never resets ``_initialized`` for
+        a later reopen. Shielded the same way ``_run_locked`` is: the
+        closing thread always finishes before this returns, even if the
+        awaiting caller is itself cancelled."""
         async with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             if self._conn is not None:
-                await asyncio.to_thread(self._conn.close)
+                conn = self._conn
                 self._conn = None
-                self._initialized = False
+                await self._shielded_thread(conn.close)
 
     async def _run_locked(self, fn: Any) -> Any:
         await self.init()
         async with self._lock:
-            inner = asyncio.ensure_future(asyncio.to_thread(fn))
-            try:
-                return await asyncio.shield(inner)
-            except asyncio.CancelledError:
-                # A worker thread cannot be interrupted. Hold the lock until
-                # it actually finishes, or a concurrent close() would yank
-                # the sqlite connection out from under C code mid-query —
-                # a segfault, not an exception (seen on CI: scheduler task
-                # cancelled during list_due, then store.close()).
-                await asyncio.wait({inner})
-                raise
+            if self._closed:
+                raise StoreClosedError(
+                    "SqliteWorkflowStore is closed; a store instance is single-use"
+                )
+            return await self._shielded_thread(fn)
 
     # ------------------------------------------------------------------
     #  Runs

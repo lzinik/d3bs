@@ -26,6 +26,19 @@ NodeKind = Literal["agent", "runner", "action", "timer"]
 DEFAULT_TENANT = "default"
 
 
+class StoreError(RuntimeError):
+    """Base class for store-lifecycle errors shared across backends."""
+
+
+class StoreClosedError(StoreError):
+    """Raised by any call on a store instance after ``close()`` (M12).
+
+    A store instance is single-use: once closed it never transparently
+    reopens its connection/pool — an orphan task that still holds a
+    reference after shutdown gets a clear error instead of silently
+    resurrecting a closed database."""
+
+
 def parse_dt(value: datetime | str | None) -> datetime | None:
     """Timestamps arrive as ISO text from SQLite and as ``datetime``
     from Postgres drivers; normalize either."""

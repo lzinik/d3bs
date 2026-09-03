@@ -48,6 +48,54 @@ export packs.
   the stream open — the in-process scheduler's later resume feeds the
   same subscribers. SSE responses carry `Cache-Control: no-transform`;
   proxies that gzip the stream buffer small frames into silence.
+  - **Ids + replay (M15).** Every frame carries `id: <run_id>:<seq>`,
+    `seq` a per-run monotonic counter assigned as each event is
+    published. Reconnecting with a `Last-Event-ID: <run_id>:<seq>`
+    request header makes the stream open with a fresh `snapshot` frame
+    (derived straight from the store: run status + every execution)
+    marked `"replay": true` in its JSON body, instead of the plain
+    connect-time snapshot's `"replay": false` — then live events, same
+    as any other connect. If the run is already terminal by the time
+    the stream opens, the `done` frame follows immediately and the
+    stream ends, replay or not. **The web frontend does not send this
+    header today** — `hooks/useRunEvents.ts` / `lib/sse.ts` parse the
+    stream from a plain `fetch()` call (needed to attach the
+    `Authorization` header; the browser's native `EventSource` can't set
+    custom headers), and fetch-based SSE never sets `Last-Event-ID`
+    automatically on reconnect the way `EventSource` does — a follow-up
+    there needs to track the last frame's `id` itself and pass it as a
+    header on the next fetch to actually use this contract.
+  - **Terminal events are never dropped** from the bounded per-run
+    queues (`EventBus`: 256 frames; hosted's cross-process
+    `NotifyPublisher`: 512) — a full queue evicts its oldest entry
+    (`EventBus`) or, for `NotifyPublisher`, only evicts-to-make-room
+    when the new arrival is itself terminal (a non-terminal arrival
+    still just drops, unchanged from before). Even so, nothing
+    guarantees delivery end-to-end (a hosted LISTEN connection can drop
+    for seconds) — so the SSE generator independently re-reads the
+    run's durable status from the store on every heartbeat tick and
+    closes the stream itself if the run already finished. This, not the
+    queue behavior, is the actual "a client never heartbeats forever"
+    guarantee.
+  - **Ordering is honest, not global.** A `seq` is monotonic **per run,
+    within one driver epoch** — a fresh `EventBus` (an API process
+    restart, or in hosted mode a different worker claiming the run
+    after a lease loss) starts counting from zero again with no memory
+    of a previous epoch's numbers; connecting/reconnecting seeds the
+    floor from the run's durable execution-seq high-water mark to keep
+    numbers moving forward, but two ids from different epochs are not
+    guaranteed comparable. In hosted mode the seq a client sees is the
+    worker process's own local per-run counter, carried inside the
+    `pg_notify` payload and preserved as-is by the serve instance's
+    relay; cross-worker/cross-process global ordering is not attempted.
+  - **Hosted reconnect (M15).** `hosted.notify.NotifyRelay` also emits a
+    `replay: true` snapshot — the same shape as a client's own
+    `Last-Event-ID` replay — for every run with a currently-connected
+    local SSE subscriber whenever its own LISTEN connection to Postgres
+    reconnects (not the very first connect at process start): any
+    NOTIFY traffic lost during that outage is unrecoverable, so this is
+    the relay reconciling on the subscriber's behalf instead of waiting
+    on the heartbeat fallback above.
 - **Stored workflows.** User documents live as YAML text in the
   `workflows` table (schema v2), with the visual editor's node
   positions in a `layout_json` sidecar — never on the document

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
 
-from d3bs.core.workflow.store import WorkflowStore, default_db_path
+from d3bs.core.workflow.store import StoreClosedError, WorkflowStore, default_db_path
 
 from ..store_contract import StoreContractMixin
 
@@ -92,9 +94,6 @@ async def test_cancelled_op_holds_lock_until_thread_finishes(tmp_path: Path) -> 
     the worker thread is still inside sqlite3 — close() would then pull
     the connection out from under C code (a segfault on CI, not an
     exception)."""
-    import asyncio
-    import time
-
     store = WorkflowStore(tmp_path / "wf.db")
     await store.init()
     entered = asyncio.Event()
@@ -117,6 +116,91 @@ async def test_cancelled_op_holds_lock_until_thread_finishes(tmp_path: Path) -> 
     # lifespan's gather() therefore can't reach close() mid-query.
     assert time.monotonic() - start > 0.15
     await store.close()
+
+
+# ---------------------------------------------------------------------------
+#  Close semantics (M12): shielded init(), single-use after close()
+# ---------------------------------------------------------------------------
+
+
+class _SlowInitConn(sqlite3.Connection):
+    """A ``sqlite3.Connection`` subclass whose ``executescript`` signals
+    readiness and sleeps before doing the real work — the ``init()``
+    analog of ``slow_op`` above, since a plain instance's methods can't
+    be monkeypatched (sqlite3.Connection attributes are read-only)."""
+
+    _ready: asyncio.Event
+    _loop: asyncio.AbstractEventLoop
+
+    def executescript(self, sql_script: str) -> sqlite3.Cursor:
+        self._loop.call_soon_threadsafe(self._ready.set)
+        time.sleep(0.3)
+        return super().executescript(sql_script)
+
+
+async def test_cancelled_init_holds_lock_until_thread_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mirrors ``test_cancelled_op_holds_lock_until_thread_finishes`` for
+    ``init()`` itself (M12): schema setup now goes through the same
+    ``_shielded_thread`` helper as every other store call, so cancelling
+    the awaiter mid-``executescript`` must not let a concurrent close()
+    free the connection out from under the still-running thread."""
+    db = tmp_path / "wf.db"
+    store = WorkflowStore(db)
+    entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    real_connect = sqlite3.connect
+
+    def slow_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        kwargs["factory"] = _SlowInitConn  # type: ignore[assignment]
+        conn = real_connect(*args, **kwargs)  # type: ignore[arg-type]
+        conn._ready = entered  # type: ignore[attr-defined]
+        conn._loop = loop  # type: ignore[attr-defined]
+        return conn
+
+    monkeypatch.setattr("d3bs.core.workflow.store.sqlite3.connect", slow_connect)
+
+    task = asyncio.create_task(store.init())
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    start = time.monotonic()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # Cancellation completes only after the worker thread drained.
+    assert time.monotonic() - start > 0.15
+    assert store._initialized is False  # never reached the commit line
+
+    # init() (unlike close()) is retryable — CREATE TABLE IF NOT EXISTS
+    # makes re-running the schema script idempotent.
+    await store.init()
+    assert store._initialized is True
+    await store.close()
+
+
+async def test_close_then_call_raises_store_closed_error(tmp_path: Path) -> None:
+    store = WorkflowStore(tmp_path / "wf.db")
+    await store.init()
+    await store.create_run(run_id="r1", workflow_name="wf", doc_json="{}", trigger={})
+    await store.close()
+
+    with pytest.raises(StoreClosedError):
+        await store.get_run("r1")
+    with pytest.raises(StoreClosedError):
+        await store.init()
+    # the connection was actually released, not silently kept alive
+    assert store._conn is None
+
+
+async def test_close_is_idempotent_and_never_reopens(tmp_path: Path) -> None:
+    db = tmp_path / "wf.db"
+    store = WorkflowStore(db)
+    await store.init()
+    await store.close()
+    await store.close()  # no error, no reopen
+    assert store._conn is None
+    with pytest.raises(StoreClosedError):
+        await store.create_run(run_id="r2", workflow_name="wf", doc_json="{}", trigger={})
 
 
 # ---------------------------------------------------------------------------
