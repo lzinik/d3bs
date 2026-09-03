@@ -100,6 +100,19 @@ export D3BS_SANDBOX_IMAGE="d3bs-sandbox:latest"
 # export D3BS_SANDBOX_IMAGE_DIGEST="sha256:<digest from above>"
 ```
 
+Two separate digest pins, at two separate times (Phase 4.1 / H13, M20).
+`Dockerfile.sandbox` itself is digest-pinned **at construction**:
+`FROM debian:bookworm-slim@sha256:...` instead of a floating tag, so every
+build of the sandbox image starts from the exact same base layer
+regardless of when or where `docker build` runs — a compromised or
+force-repointed `bookworm-slim` tag can't silently change what you build.
+`D3BS_SANDBOX_IMAGE_DIGEST` above is the separate, optional pin **at
+deployment**: it fixes which already-built image your `d3bs` daemon
+actually runs, independent of what `d3bs-sandbox:latest` currently points
+at in your local/registry tag namespace. Use both — construction-time
+pinning protects the build, deployment-time pinning protects the runtime
+— they are not substitutes for each other.
+
 Hardened deployments where the image already has all language deps
 should also disable container network access:
 

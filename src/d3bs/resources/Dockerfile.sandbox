@@ -16,8 +16,22 @@
 #   docker images --digests d3bs-sandbox:latest
 #   → set sandbox.image_digest in your config.yaml to the @sha256:... line
 #   so a compromised registry can't swap your image silently.
+#
+# Supply chain (Phase 4.1 / H13, M20): the base image below is
+# digest-pinned, not tag-pinned — `bookworm-slim` is a floating tag that
+# Debian repoints at a new build on every point release, so the tag alone
+# is not a supply-chain anchor. Every explicitly-installed pip/npm tool is
+# pinned to an exact released version (`==`) instead of a floor, so a
+# rebuild is reproducible and Dependabot's `docker` ecosystem entry
+# (.github/dependabot.yml) has something concrete to bump. Re-resolve the
+# digest with:
+#   docker buildx imagetools inspect debian:bookworm-slim
+# and update this file AND its byte-identical copy together — the two
+# copies are Dockerfile.sandbox at the repo root and
+# src/d3bs/resources/Dockerfile.sandbox (packaged into the wheel so
+# `pip install d3bs` ships a sandbox image definition too).
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LC_ALL=C.UTF-8 \
@@ -29,6 +43,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NPM_CONFIG_AUDIT=false
 
 # ---------- Base OS + git (mandatory; orchestrator runs git inside the sandbox)
+# hadolint ignore=DL3008
 RUN apt-get update -qq \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -46,8 +61,14 @@ RUN apt-get update -qq \
     && git config --system advice.detachedHead false
 
 # ---------- Python toolchain
-# Pinned pip + ruff + pytest + uv. uv resolves & installs much faster than pip,
-# important when the validator runs `uv pip install -r requirements.txt`.
+# Pinned pip + ruff + pytest + uv (exact versions — Phase 4.1 / M20; was
+# `>=` floors that silently drifted on every rebuild). uv resolves &
+# installs much faster than pip, important when the validator runs
+# `uv pip install -r requirements.txt`. Bump these in lockstep with
+# uv.lock's own `ruff`/`pytest` entries (`grep -A2 '^name = "ruff"'
+# uv.lock`) so the sandbox and the dev/CI environments stay on the same
+# tool versions.
+# hadolint ignore=DL3008
 RUN apt-get update -qq \
     && apt-get install -y --no-install-recommends \
         python3 \
@@ -55,10 +76,10 @@ RUN apt-get update -qq \
         python3-venv \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m pip install --break-system-packages --no-cache-dir \
-        "pip>=24.0" \
-        "ruff>=0.5" \
-        "pytest>=8.0" \
-        "uv>=0.4"
+        "pip==26.2.1" \
+        "ruff==0.16.6" \
+        "pytest==9.1.1" \
+        "uv==0.12.9"
 
 # ---------- Node.js toolchain (LTS) + common test runners
 # We install npm packages globally so `npm test` / `eslint` / `jest` resolve
@@ -68,25 +89,45 @@ ARG NODE_MAJOR=24
 # nodesource key (otherwise apt-get later in this RUN would fail with a
 # confusing signature error instead of pointing at the real cause).
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
-        | gpg --dearmor -o /usr/share/keyrings/nodesource.gpg \
+# hadolint ignore=DL3008
+RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key -o /tmp/nodesource.key.asc \
+    # Verify the downloaded key's fingerprint against the known-good value
+    # BEFORE trusting it for apt (M20 — "nodesource key unverified"). If
+    # NodeSource ever rotates this key, this build fails loudly instead of
+    # silently trusting whatever curl fetched; re-verify out of band
+    # (e.g. against https://github.com/nodesource/distributions) and
+    # update EXPECTED_FPR deliberately when that happens.
+    && FOUND_FPR="$(gpg --show-keys --with-fingerprint --with-colons /tmp/nodesource.key.asc | awk -F: '/^fpr:/ {print $10; exit}')" \
+    && EXPECTED_FPR="6F71F525282841EEDAF851B42F59B5F99B1BE0B4" \
+    && if [ "$FOUND_FPR" != "$EXPECTED_FPR" ]; then \
+         echo "nodesource GPG key fingerprint mismatch: got '$FOUND_FPR', expected '$EXPECTED_FPR'" >&2; \
+         exit 1; \
+       fi \
+    && gpg --dearmor -o /usr/share/keyrings/nodesource.gpg /tmp/nodesource.key.asc \
+    && rm -f /tmp/nodesource.key.asc \
     && echo "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
         > /etc/apt/sources.list.d/nodesource.list \
     && apt-get update -qq \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/* \
-    # Refresh npm itself so the bundled node-tar picks up CVE patches
-    # (the Debian-packaged npm trails several months behind upstream).
-    && npm install -g npm@latest \
+    # Pin npm to an exact release (was `npm@latest`, floating — M20) so the
+    # bundled node-tar/brace-expansion/ip-address versions are known and
+    # reproducible; .trivyignore.yaml's justifications name this exact
+    # version's vendored CVEs.
+    && npm install -g npm@12.0.2 \
     # typescript pinned to the 5.x (pure-JS) line: typescript >=7 bundles a
     # Go-compiled tsc whose embedded Go stdlib accumulates CVEs we cannot
     # patch (only Microsoft rebuilding typescript can). Repos that need TS7
     # bring their own via their package.json; the global tsc is a fallback.
+    # All four globals below are exact-pinned (Phase 4.1 / M20 — were
+    # unpinned or range-pinned); Dependabot's `docker` ecosystem entry
+    # doesn't track npm globals, so bump these by hand alongside the base
+    # image digest.
     && npm install -g --omit=dev \
-        eslint \
-        prettier \
-        jest \
-        "typescript@^5" \
+        eslint@10.9.1 \
+        prettier@3.9.6 \
+        jest@30.5.1 \
+        typescript@5.9.3 \
     && npm cache clean --force
 
 # Workspace mount point — d3bs bind-mounts /tmp/d3bs-run-<uuid>/workspace at

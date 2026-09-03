@@ -298,9 +298,9 @@ the Configuration table above).
 ```bash
 git clone git@github.com:lzinik/d3bs.git
 cd d3bs
-python3.12 -m venv .venv
+uv sync --extra dev --extra claude   # uv.lock is the supply-chain anchor;
+                                      # CI installs the same way with --frozen
 source .venv/bin/activate
-pip install -e ".[dev,claude]"
 
 # Lint + tests
 ruff check src tests

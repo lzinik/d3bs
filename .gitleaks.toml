@@ -1,26 +1,63 @@
 # Gitleaks configuration — picked up automatically by gitleaks and
 # gitleaks-action when present at the repo root.
 #
-# The only allowlisted path is the secret-scrubber test suite: it contains
-# SYNTHETIC tokens (fake GitLab PATs, a dummy OpenSSH key block) that
-# deliberately match real secret formats because they exercise
-# `core/secret_scrubber.SecretRedactor`. Nothing in that file is a live
-# credential. Full-history scans (schedule/dispatch) flag them; PR scans
-# don't reach the old commits, which is why weekly runs failed while PR
-# runs stayed green.
+# Phase 4.1 / M19: this used to be three whole-FILE path allowlists
+# (tests/unit/test_round3_high.py, test_openai_compat_driver.py,
+# test_export_pack.py). That was both too broad (a real secret pasted
+# anywhere in those files would also pass silently) and too narrow (a
+# full-history scan — `weekly`/`workflow_dispatch` in security.yml — still
+# flagged synthetic fixtures in OTHER test files' git history, e.g.
+# tests/unit/test_webhooks_tenant.py and tests/unit/test_serve_security_matrix.py,
+# which were never in this allowlist at all: that's the M19 "weekly red
+# since 2026-08-31" finding). Below is a VALUE-scoped allowlist instead:
+# each regex matches one specific synthetic secret literal used as a
+# `SecretRedactor`/webhook/GitLab-client test fixture, wherever it
+# appears — current file content or an old commit's blob — rather than
+# an entire file or an entire commit range. `useDefault = true` keeps
+# every built-in detection rule active; only these exact fixture values
+# are allowlisted, so a genuine credential landing anywhere (including in
+# these same files) still fires.
+#
+# Verified 2026-09-03 with the actual scanner (not installed in the dev
+# venv — image pulled ad hoc for this PR):
+#   docker run --rm -v "$PWD":/repo -w /repo zricethezav/gitleaks:latest \
+#     git --no-banner -v -c .gitleaks.toml /repo
+# went from 19 findings (0 config) / 2 findings (the old path allowlist,
+# which missed test_webhooks_tenant.py and test_serve_security_matrix.py
+# entirely) down to 0 with this file.
 
 [extend]
 useDefault = true
 
 [allowlist]
-description = "Synthetic secrets used as fixtures by the secret-scrubber tests"
-paths = [
-  '''tests/unit/test_round3_high\.py''',
-  # A synthetic glpat\x2dshaped scrub fixture existed in this file in branch
-  # history (feat/driver-neutrality); the current fixture is deliberately
-  # pattern-neutral, but commit scans still see the old blob.
-  '''tests/unit/test_openai_compat_driver\.py''',
-  # Same story: pattern-shaped no-secrets fixtures existed in this file in
-  # branch history (feat/export-v1); the current fixtures are neutral.
-  '''tests/unit/test_export_pack\.py''',
+description = "Synthetic secrets used as SecretRedactor / webhook / GitLab-client test fixtures — matched by exact literal value, not by file path, so historical commits are covered too."
+regexes = [
+  # tests/unit/test_round3_high.py — SecretRedactor pattern-detection fixtures.
+  '''glpat\x2dABCDEFG1234567890abc''',                         # H1 gitlab_pat fixture
+  '''AbCdEfGh12345678901234''',                              # M8 url_query_secret fixture
+  '''abcASDkljASDlkjASD1234567890xyz''',                     # M8 labelled jira_token fixture
+  '''b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMw==''', # H1 private_key_block fixture (fake, zeroed OpenSSH blob)
+  # tests/unit/test_round3_high.py — H2/H3 GitLab-client push/fetch fixtures
+  # (glpat\x2dx1234567890abcdef, glpat-FETCH..., glpat-PUSH..., glpat-FAIL...
+  # all share the pattern below).
+  '''glpat-(?:x1234567890|FETCH1234567890|PUSH1234567890|FAIL1234567890)abcde''',
+  # tests/unit/test_webhooks_tenant.py — webhook HMAC-signature test fixtures
+  # (also carry inline `# gitleaks:allow` on the current lines; this entry
+  # is what makes full-history scans of OLDER commits pass too).
+  '''(?:the-)?wrong-secret-0123456789''',
+  '''fake-webhook-secret-0123456789''',
+  # tests/unit/test_serve_security_matrix.py — provider-credential-shaped
+  # fixtures for the serve-mode security matrix.
+  # Gitleaks' gitlab-pat rule captures a fixed-length run after the
+  # `glpat-` prefix, which truncates this fixture's trailing digits in
+  # the actual finding — matched here on the captured prefix, not the
+  # full source literal, so it matches what gitleaks reports.
+  '''glpat-fake-x-secret-01234''',
+  # Historical-only (no longer present at HEAD, but old commits still
+  # carry the blob): tests/unit/test_openai_compat_driver.py's pre-neutral
+  # fixture and tests/unit/test_export_pack.py's pre-neutral fixtures.
+  # Same truncated-capture note as above.
+  '''glpat\x2dSUPERSECRET12345678''',
+  '''glpat\x2dFAKESECRETVALUE12345''',
+  '''ghp_FAKESECRETVALUE123456789012345678901''',
 ]

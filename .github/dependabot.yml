@@ -5,8 +5,13 @@ version: 2
 # bumped package.
 
 updates:
-  # Python deps in pyproject.toml
-  - package-ecosystem: pip
+  # Python deps: pyproject.toml + uv.lock (Phase 4.1 / H13, M20 decision
+  # #18 — uv.lock is now the supply-chain anchor, so Dependabot needs to
+  # track it, not a synthesized pip closure). Dependabot's `uv` ecosystem
+  # bumps floors in pyproject.toml AND updates uv.lock in the same PR.
+  # A separate weekly `uv lock --upgrade` job (nightly.yml) still catches
+  # transitive-only bumps this doesn't trigger on.
+  - package-ecosystem: uv
     directory: /
     schedule:
       interval: weekly
