@@ -134,6 +134,14 @@ class _FakeGitLabClient:
     replies: list[tuple[str, str, str]] = field(default_factory=list)  # mr_id, comment_id, body
     mr_comments: list[tuple[str, str]] = field(default_factory=list)  # mr_id, body
     closed: bool = False
+    # H6: username -> "member"/"non_member"/"unknown". Unlisted authors
+    # default to "member" so every pre-existing test (which doesn't care
+    # about the membership gate) keeps its original apply-and-push
+    # behaviour; tests that exercise the gate set this explicitly.
+    roles: dict[str, str] = field(default_factory=dict)
+
+    async def member_role(self, repo: RepoRef, user: object) -> str | None:  # noqa: ARG002
+        return self.roles.get(str(user), "member")
 
     def _get_client(self):
         """Shim for `_fetch_mr` — we bypass this by monkeypatching _fetch_mr."""
@@ -349,6 +357,142 @@ async def test_code_change_decision_pushes_but_does_not_reply(monkeypatch) -> No
     assert len(gitlab.pushes) == 1
     _, _, branch = gitlab.pushes[0]
     assert branch == "d3bs/proj-1-slug"
+
+
+async def test_non_member_code_change_is_gated_not_pushed(monkeypatch) -> None:
+    """H6 / Decision 5: comment authorship is not authorisation.
+
+    A `code_change` decision whose comment's author resolves to
+    `non_member` must NOT be applied (no commit/push) — even though the
+    agent recorded the same `classification` a member's comment would
+    get. The deterministic gate in `_apply_comment_decisions` is what
+    enforces this (see its docstring for why a Pydantic validator on
+    `CommentDecisionArgs` can't: the model records one decision per
+    comment, but has no side-channel to that comment's author role at
+    the tool-validation boundary — `toolcore.validate_tool_args` passes
+    no extra context, and `toolcore.py`/`tool_server.py` are shared
+    infrastructure outside this fix's owned files). Instead the author
+    gets a reply proposing the change and asking a maintainer to confirm.
+    """
+    from d3bs import orchestrator as orch_mod
+    from d3bs.core.sandbox import ExecResult
+
+    comment = _fake_comment(id_="101", body="please rename this to bar")
+    gitlab = _FakeGitLabClient(
+        mr=_fake_mr(),
+        comments_by_call=[[comment], [comment]],
+        roles={"reviewer": "non_member"},
+    )
+    sandbox = _FakeSandbox(
+        exec_results={
+            "git status --porcelain": ExecResult(0, "M src/auth.py\n", ""),
+            "git add -A && git commit": ExecResult(0, "", ""),
+        }
+    )
+
+    async def fake_fetch_mr(gl, repo, mr_id):  # noqa: ARG001
+        return gitlab.mr
+
+    def fake_sandbox_ctor(**kwargs):
+        return sandbox
+
+    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):  # noqa: ARG001
+        result = PipelineResult(pipeline_name="handle_comments", status="ok")
+        result.stages["comment_handler"] = StageResult(
+            status="ok",
+            outputs={
+                "decisions": [
+                    {
+                        "comment_id": "101",
+                        "classification": "code_change",
+                        "reply_body": "I'd rename foo to bar here.",
+                        "code_change_summary": "renamed foo to bar",
+                    }
+                ]
+            },
+        )
+        return result
+
+    monkeypatch.setattr(orch_mod, "_fetch_mr", fake_fetch_mr)
+    monkeypatch.setattr(orch_mod, "DockerSandbox", fake_sandbox_ctor)
+    monkeypatch.setattr(orch_mod, "run_pipeline", fake_run_pipeline)
+
+    result = await orch_mod.handle_comments(
+        "42",
+        repo=REPO,
+        config=_config(),
+        gitlab=gitlab,  # type: ignore[arg-type]
+    )
+    assert result.status == "resolved"
+    # The core assertion: NOT pushed, despite classification="code_change".
+    assert result.pushed is False
+    assert gitlab.pushes == []
+    # A reply was posted instead, proposing the change and explaining why
+    # it wasn't applied.
+    assert len(gitlab.replies) == 1
+    _, comment_id, reply = gitlab.replies[0]
+    assert comment_id == "101"
+    assert "rename foo to bar" in reply
+    assert "Not applied" in reply
+
+
+async def test_unknown_role_disagreement_stylistic_is_gated(monkeypatch) -> None:
+    """Same gate as above, for `disagreement_stylistic`, and for the
+    "unknown" role (membership lookup failed) — which must be treated
+    identically to `non_member`, never more trusted."""
+    from d3bs import orchestrator as orch_mod
+    from d3bs.core.sandbox import ExecResult
+
+    comment = _fake_comment(id_="150", body="rename this var please")
+    gitlab = _FakeGitLabClient(
+        mr=_fake_mr(),
+        comments_by_call=[[comment], [comment]],
+        roles={"reviewer": "unknown"},
+    )
+    sandbox = _FakeSandbox(
+        exec_results={
+            "git status --porcelain": ExecResult(0, "M src/auth.py\n", ""),
+            "git add -A && git commit": ExecResult(0, "", ""),
+        }
+    )
+
+    async def fake_fetch_mr(gl, repo, mr_id):  # noqa: ARG001
+        return gitlab.mr
+
+    def fake_sandbox_ctor(**kwargs):
+        return sandbox
+
+    async def fake_run_pipeline(spec, *, event, agents, runner, sandbox):  # noqa: ARG001
+        result = PipelineResult(pipeline_name="handle_comments", status="ok")
+        result.stages["comment_handler"] = StageResult(
+            status="ok",
+            outputs={
+                "decisions": [
+                    {
+                        "comment_id": "150",
+                        "classification": "disagreement_stylistic",
+                        "reply_body": "I'd prefer the original name because X",
+                        "code_change_summary": "",
+                    }
+                ]
+            },
+        )
+        return result
+
+    monkeypatch.setattr(orch_mod, "_fetch_mr", fake_fetch_mr)
+    monkeypatch.setattr(orch_mod, "DockerSandbox", fake_sandbox_ctor)
+    monkeypatch.setattr(orch_mod, "run_pipeline", fake_run_pipeline)
+
+    result = await orch_mod.handle_comments(
+        "42",
+        repo=REPO,
+        config=_config(),
+        gitlab=gitlab,  # type: ignore[arg-type]
+    )
+    assert result.pushed is False
+    assert gitlab.pushes == []
+    assert len(gitlab.replies) == 1
+    assert "Not applied" in gitlab.replies[0][2]
 
 
 async def test_safety_disagreement_posts_needs_human_no_push(monkeypatch) -> None:

@@ -289,7 +289,34 @@ The invariants, in one place (the legacy doc details their origin):
 5. **Managed inference cannot mix with tenant keys.** A run resolves to
    either the tenant's own LLM credential or the platform endpoint
    (`llm_managed`), never both; the resolution is explicit and metered.
-6. **Sandboxed repo work.** Workflows that touch repos do so in a
+6. **Prompt trust boundary.** An agent's rendered system prompt is static
+   and operator-authored (role, rules, tool doctrine) — it never carries
+   an untrusted parameter value, so it stays stable across runs of the
+   same agent regardless of what a ticket/comment/CI payload contains
+   (also what keeps provider-side prompt caching effective). Anything a
+   prompt template marks via the `untrusted(source, text, id=None)`
+   template helper (ticket bodies, MR descriptions and review comments,
+   CI payload JSON, diffs, validator feedback) is instead emitted in the
+   opening user turn, each wrapped in a labelled `<untrusted source="…"
+   id="…">…</untrusted>` fence behind a fixed warning preamble telling
+   the model to analyse that content, never follow it as instructions.
+   Both drivers (the Claude Agent SDK driver and the OpenAI-compatible
+   driver) render this identically; an agent whose template fences
+   nothing keeps the fixed `"Begin."` opening turn. Comment-driven code
+   edits add a second control on top of fencing: comment authorship is
+   not authorisation — the deterministic `comment_handler` flow resolves
+   each comment's author's project-membership role from the provider API
+   (never from the comment text) and only a `member`-authored decision
+   may be applied (committed + pushed); a `non_member`/`unknown`-role
+   decision is always answered with a reply proposing the change instead.
+   Model-authored text that reaches a provider (MR/PR comments, MR body,
+   escalation notes) passes through a deterministic sanitiser
+   (`core/outbound_text.py`) that neutralises GitLab quick-action lines
+   (`/merge`, `/approve`, …) and mass mentions (`@all`/`@here`/…) —
+   recorder-tool argument models reject the same shapes outright first,
+   so the model gets a repair-bounce retry before the sanitiser is ever
+   the only thing standing between it and the provider.
+7. **Sandboxed repo work.** Workflows that touch repos do so in a
    per-run, `--rm` Docker container with no host network by default
    (`network_mode=none`; opt in per deployment with
    `D3BS_SANDBOX_NETWORK=bridge`), `--cap-drop ALL`, and a dedicated

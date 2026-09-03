@@ -492,3 +492,79 @@ def test_parse_remote_url_rejects_garbage(bad_url: str) -> None:
 
     with pytest.raises(ValueError):
         parse_remote_url(bad_url)
+
+
+# ---------- member_role (H6) ------------------------------------------------
+
+
+async def test_member_role_by_id_developer_is_member() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.raw_path == b"/api/v4/projects/team%2Ffoo%2Fapp/members/all/7"
+        return httpx.Response(200, json={"id": 7, "username": "alice", "access_level": 30})
+
+    gc = _make_client(handler)
+    assert await gc.member_role(REPO, 7) == "member"
+
+
+async def test_member_role_by_id_guest_is_non_member() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        return httpx.Response(200, json={"id": 7, "username": "alice", "access_level": 10})
+
+    gc = _make_client(handler)
+    assert await gc.member_role(REPO, 7) == "non_member"
+
+
+async def test_member_role_by_id_404_is_non_member() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        return httpx.Response(404, json={"message": "404 Not found"})
+
+    gc = _make_client(handler)
+    assert await gc.member_role(REPO, 999) == "non_member"
+
+
+async def test_member_role_by_username_searches_members_all() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.raw_path.split(b"?")[0] == (
+            b"/api/v4/projects/team%2Ffoo%2Fapp/members/all"
+        )
+        assert request.url.params["query"] == "bob"
+        return httpx.Response(
+            200,
+            json=[
+                {"id": 1, "username": "someone-else", "access_level": 40},
+                {"id": 2, "username": "bob", "access_level": 40},
+            ],
+        )
+
+    gc = _make_client(handler)
+    assert await gc.member_role(REPO, "bob") == "member"
+
+
+async def test_member_role_by_username_not_found_is_non_member() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        return httpx.Response(200, json=[{"id": 1, "username": "someone-else", "access_level": 40}])
+
+    gc = _make_client(handler)
+    assert await gc.member_role(REPO, "ghost") == "non_member"
+
+
+async def test_member_role_network_failure_returns_none() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        raise httpx.ConnectError("boom")
+
+    gc = _make_client(handler)
+    # H6: a lookup failure must fail closed (None), never raise into a
+    # security gate and never resolve to "member".
+    assert await gc.member_role(REPO, 7) is None
+
+
+async def test_member_role_refuses_host_mismatch() -> None:
+    from d3bs.core.providers import ProviderError
+
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        raise AssertionError("should never reach the network")
+
+    gc = _make_client(handler)
+    evil_repo = RepoRef(host="evil.example.com", namespace="a", name="b")
+    with pytest.raises(ProviderError):
+        await gc.member_role(evil_repo, 1)

@@ -110,7 +110,9 @@ def test_mcp_config_shape(tmp_path: Path) -> None:
 def test_agent_card_ships_unrendered_template(tmp_path: Path) -> None:
     export_pack(load_workflow("ci_babysitter"), tmp_path)
     card = (tmp_path / "agents/ci_failure_analyst.md").read_text()
-    assert "{{ check }}" in card          # template NOT rendered
+    # H6: `check` is fenced via the `untrusted()` template helper rather
+    # than spliced inline; either way the template ships UNRENDERED.
+    assert "{{ untrusted('ci payload', check, mr_id) }}" in card
     assert "{{ repo_path }}" in card
     assert "validate_output" in card and "checkpoint_node" in card
     assert "record_ci_diagnosis" in card
@@ -210,7 +212,8 @@ def test_gemini_doc_content(tmp_path: Path) -> None:
     assert ".gemini/settings.json" in gem  # the VERIFIED registration
     assert "--skip-trust" in gem  # headless trust flag, verified live
     assert "#### Node `check` (action)" in gem
-    assert "## Agent cards" in gem and "{{ check }}" in gem
+    assert "## Agent cards" in gem
+    assert "{{ untrusted('ci payload', check, mr_id) }}" in gem
 
 
 def test_agents_doc_shifts_headings_but_not_fenced_prompts(tmp_path: Path) -> None:
@@ -222,7 +225,7 @@ def test_agents_doc_shifts_headings_but_not_fenced_prompts(tmp_path: Path) -> No
     assert "#### Node `check` (action)" in agents  # was ### Node
     assert "## Agent cards" in agents
     # the agent card's role-prompt template survived un-rendered
-    assert "{{ check }}" in agents
+    assert "{{ untrusted('ci payload', check, mr_id) }}" in agents
 
     # unit: a # line INSIDE a fence is not shifted
     md = "# Heading\n\n```\n# not a heading\n```\n"

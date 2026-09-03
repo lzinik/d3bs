@@ -20,6 +20,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from ..outbound_text import check_provider_text
+
 # ----------------------------------------------------------------------------
 #  SDK tool name constants
 # ----------------------------------------------------------------------------
@@ -42,6 +44,21 @@ BUILDER_INSTRUCTIONS_TOOL_NAME = _PREFIX + "record_agent_instructions"
 # ----------------------------------------------------------------------------
 #  Tool argument schemas — what each tool accepts from the LLM
 # ----------------------------------------------------------------------------
+
+
+# H6: any field whose value is posted verbatim to a provider (GitLab/
+# GitHub/Jira comment, MR body, escalation note) gets this validator.
+# Unlike `sanitize_provider_text` (used at the deterministic action
+# layer — see `d3bs.core.outbound_text`), this REJECTS rather than
+# rewrites: the model sees the same validation-error retry loop it
+# already gets from `branch_name`/`commit_message`, so a dangerous
+# shape never silently becomes something the model didn't write.
+def _reject_dangerous_provider_text(field_name: str, v: str) -> str:
+    if v:
+        reason = check_provider_text(v)
+        if reason:
+            raise ValueError(f"{field_name}: {reason}")
+    return v
 
 
 class TicketAnalysisArgs(BaseModel):
@@ -313,6 +330,16 @@ class MRMetadataArgs(BaseModel):
             )
         return v
 
+    @field_validator("body")
+    @classmethod
+    def _safe_body(cls, v: str) -> str:
+        return _reject_dangerous_provider_text("body", v)
+
+    @field_validator("follow_up_comment")
+    @classmethod
+    def _safe_follow_up_comment(cls, v: str) -> str:
+        return _reject_dangerous_provider_text("follow_up_comment", v)
+
 
 CommentClassification = Literal[
     "code_change",
@@ -332,6 +359,11 @@ class CommentDecisionArgs(BaseModel):
         default="", description="What the implementer should do (for code_change)."
     )
 
+    @field_validator("reply_body")
+    @classmethod
+    def _safe_reply_body(cls, v: str) -> str:
+        return _reject_dangerous_provider_text("reply_body", v)
+
 
 EscalationSeverity = Literal["low", "medium", "high"]
 
@@ -341,6 +373,11 @@ class EscalationArgs(BaseModel):
 
     reason: str = Field(..., description="Short explanation for the human.")
     severity: EscalationSeverity = Field(default="medium")
+
+    @field_validator("reason")
+    @classmethod
+    def _safe_reason(cls, v: str) -> str:
+        return _reject_dangerous_provider_text("reason", v)
 
 
 class CIDiagnosisArgs(BaseModel):
@@ -355,6 +392,11 @@ class CIDiagnosisArgs(BaseModel):
     likely_cause: str = ""
     suggested_commands: list[str] = Field(default_factory=list)
     confidence: Literal["low", "medium", "high"] = "medium"
+
+    @field_validator("summary")
+    @classmethod
+    def _safe_summary(cls, v: str) -> str:
+        return _reject_dangerous_provider_text("summary", v)
 
 
 class RunTestsArgs(BaseModel):

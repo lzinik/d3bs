@@ -20,6 +20,7 @@ import re
 import shlex
 from typing import Any
 
+from ..outbound_text import sanitize_provider_text
 from ..providers import RepoRef
 from .actions import ActionContext, ActionError, ActionRegistry
 
@@ -251,7 +252,13 @@ async def gitlab_post_mr_comment(ctx: ActionContext, args: dict[str, Any]) -> di
         raise ActionError("mr_id is required")
     if not body:
         return {"posted": False, "reason": "empty body"}
-    await ctx.provider("gitlab").post_mr_comment(_repo_ref(args), str(mr_id), str(body))
+    # H6: model-authored text posted verbatim to a provider — neutralise
+    # quick-action lines / mass mentions / control chars before it can
+    # reach the note-creation API (defense-in-depth alongside the
+    # recorder-model validators in `d3bs.core.tools`, which most of this
+    # text should already have passed through).
+    safe_body = sanitize_provider_text(str(body), provider="gitlab")
+    await ctx.provider("gitlab").post_mr_comment(_repo_ref(args), str(mr_id), safe_body)
     return {"posted": True}
 
 
@@ -296,8 +303,10 @@ async def repo_post_mr_comment(ctx: ActionContext, args: dict[str, Any]) -> dict
         raise ActionError("mr_id is required")
     if not body:
         return {"posted": False, "reason": "empty body"}
-    _, client = ctx.router.resolve(repo.host)
-    await client.post_mr_comment(repo, str(mr_id), str(body))
+    name, client = ctx.router.resolve(repo.host)
+    # H6: see gitlab_post_mr_comment — same sanitisation, provider-routed.
+    safe_body = sanitize_provider_text(str(body), provider=name)
+    await client.post_mr_comment(repo, str(mr_id), safe_body)
     return {"posted": True}
 
 
@@ -308,7 +317,11 @@ async def repo_post_mr_comment(ctx: ActionContext, args: dict[str, Any]) -> dict
 
 async def escalate_post_needs_human(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
     """Best-effort needs-human notification. Never fails the run."""
-    reason = str(args.get("reason") or "unspecified")
+    # H6: `reason` is a deterministic action argument, but it's typically
+    # sourced from engine/agent state (e.g. an escalation's reason text)
+    # rather than a recorder call this process itself validated — sanitise
+    # it the same way a recorder-model field would have been.
+    reason = sanitize_provider_text(str(args.get("reason") or "unspecified"))
     body = f"d3bs could not complete this autonomously.\n\nReason: {reason}"
     posted: list[str] = []
     ticket_id = args.get("ticket_id")

@@ -46,9 +46,13 @@ def test_load_agent_zero_config_ticket_reader() -> None:
         },
     )
     assert spec.name == "ticket_reader"
-    # Prompt is rendered with the ticket data.
+    # H6: the ticket id is trusted structural metadata and stays in the
+    # system prompt; the title/body are untrusted Jira content and are
+    # fenced into the user turn instead (see agent_loader.RenderedPrompt).
     assert "PROJ-1" in spec.prompt
-    assert "Fix login" in spec.prompt
+    assert "Fix login" not in spec.prompt
+    assert "Fix login" in spec.user_turn
+    assert '<untrusted source="jira ticket" id="PROJ-1">' in spec.user_turn
     # Only the analysis tool is whitelisted — no code-editing.
     assert spec.tools == ["mcp__d3bs__record_ticket_analysis"]
 

@@ -47,6 +47,7 @@ from .core.cache.profile_cache import (
 )
 from .core.config import ConfigError, DevflowConfig
 from .core.log import log_event
+from .core.outbound_text import sanitize_provider_text
 from .core.pipeline import (
     PipelineResult,
     PipelineSpec,
@@ -815,8 +816,13 @@ async def _finalize_mr(
     )
 
     # ── 4. Open the MR on GitLab ───────────────────────────────────────
-    title = meta.get("title") or f"{ticket.id}: {ticket.title}"
-    body = meta.get("body") or f"Closes {ticket.id}"
+    # H6: mr_author's title/body already passed MRMetadataArgs' recorder
+    # validators (which REJECT quick-action/mass-mention shapes), but this
+    # is the deterministic action boundary — sanitise here too, defense in
+    # depth, and it's the only thing standing between the fallback text
+    # (`ticket.title`, itself untrusted Jira content) and the provider.
+    title = sanitize_provider_text(meta.get("title") or f"{ticket.id}: {ticket.title}")
+    body = sanitize_provider_text(meta.get("body") or f"Closes {ticket.id}")
     # `labels` now flows through to GitLab's merge-request create API.
     # Always ensure `d3bs` is present — it's the label we filter on
     # for daemon webhooks and MR listings. mr_author's default is
@@ -840,7 +846,7 @@ async def _finalize_mr(
     # Post the mr_author's optional follow-up comment. Used mainly when the
     # change was partial scope — the comment highlights what's NOT covered
     # and who should pick it up, more visibly than a section in the body.
-    follow_up = (meta.get("follow_up_comment") or "").strip()
+    follow_up = sanitize_provider_text((meta.get("follow_up_comment") or "").strip())
     if follow_up:
         try:
             await gitlab.post_mr_comment(repo, mr.id, follow_up)
@@ -860,10 +866,11 @@ async def _post_needs_human(
     jira: JiraClient, ticket: Ticket, reason: str
 ) -> None:
     """Post an escalation note on the Jira ticket."""
+    safe_reason = sanitize_provider_text(reason)
     try:
         await jira.post_comment(
             ticket.id,
-            f"d3bs could not complete this autonomously.\n\nReason: {reason}",
+            f"d3bs could not complete this autonomously.\n\nReason: {safe_reason}",
         )
     except Exception as e:  # noqa: BLE001
         _log.warning("Failed to post needs-human comment on %s: %s", ticket.id, e)
@@ -946,6 +953,13 @@ async def handle_comments(
 
         log.info("Fetched %d unresolved comment(s)", len(comments))
 
+        # H6: resolve each comment's author's project role from the
+        # provider's membership API — never from the comment text itself.
+        # A lookup failure maps to "unknown", which every downstream
+        # consumer (the prompt, `_apply_comment_decisions`) treats
+        # identically to "non_member" (fail closed).
+        comment_roles = await _resolve_comment_roles(gitlab, repo, comments)
+
         # Sandbox + clone at the MR's source branch.
         sandbox = DockerSandbox(
             image=sandbox_image or config.sandbox.image,
@@ -981,6 +995,7 @@ async def handle_comments(
                 workspace=sandbox.workspace_path(),
                 overrides_dir=overrides_dir,
                 pipeline_spec=pipeline_spec,
+                comment_roles=comment_roles,
             )
 
             known_secrets: list[str] = [
@@ -999,6 +1014,7 @@ async def handle_comments(
                 "comments": comments,
                 "workspace": sandbox.workspace_path(),
                 "repo": repo,
+                "comment_roles": comment_roles,
             }
             pipeline_result = await run_pipeline(
                 pipeline_spec,
@@ -1044,6 +1060,7 @@ async def handle_comments(
                 mr=mr,
                 sandbox=sandbox,
                 decisions=decisions,
+                comment_roles=comment_roles,
             )
 
             # Summary status.
@@ -1085,6 +1102,29 @@ async def _fetch_mr(
     return _mr_from_json(resp.json())
 
 
+async def _resolve_comment_roles(
+    gitlab: GitLabClient, repo: RepoRef, comments: list[ReviewComment]
+) -> dict[str, str]:
+    """comment_id -> "member" | "non_member" | "unknown".
+
+    H6: comment authorship is not authorisation. Resolved via
+    `GitLabClient.member_role` from each comment's author *username*, as
+    carried in the provider payload (`ReviewComment.author`) — never from
+    the comment text. One lookup per distinct author (comments on the
+    same MR frequently share one). A failed lookup (`member_role`
+    returning `None`) maps to `"unknown"`, which every downstream
+    consumer treats identically to `"non_member"` — fail closed.
+    """
+    role_by_author: dict[str, str] = {}
+    roles: dict[str, str] = {}
+    for c in comments:
+        if c.author not in role_by_author:
+            resolved = await gitlab.member_role(repo, c.author)
+            role_by_author[c.author] = resolved or "unknown"
+        roles[c.id] = role_by_author[c.author]
+    return roles
+
+
 def _build_comment_agents(
     *,
     mr: MR,
@@ -1092,12 +1132,14 @@ def _build_comment_agents(
     workspace: str,
     overrides_dir: Path | None,
     pipeline_spec: PipelineSpec,
+    comment_roles: dict[str, str],
 ) -> dict[str, AgentSpec]:
     """Instantiate the `comment_handler` agent with real MR + comments."""
     shared = {
         "mr": mr,
         "comments": comments,
         "workspace": workspace,
+        "comment_roles": comment_roles,
     }
     agents: dict[str, AgentSpec] = {}
     for stage in pipeline_spec.stages:
@@ -1110,6 +1152,21 @@ def _build_comment_agents(
     return agents
 
 
+#: H6 / Decision 5: comment authorship is not authorisation. A decision
+#: whose author role isn't "member" can still be RECORDED (the agent may
+#: propose a change in `reply_body`), but these two classifications are
+#: never auto-applied (files edited + committed + pushed) on a
+#: non-member's/unknown's say-so — only replied to, proposing the change
+#: and asking a maintainer to confirm it.
+_APPLY_CLASSIFICATIONS = {"code_change", "disagreement_stylistic"}
+
+_GATED_REPLY_SUFFIX = (
+    "\n\n⚠ **Not applied** — this comment's author is not a recognised "
+    "project member, so d3bs did not apply this automatically. A "
+    "maintainer can apply it directly or ask d3bs to."
+)
+
+
 async def _apply_comment_decisions(
     *,
     gitlab: GitLabClient,
@@ -1117,31 +1174,61 @@ async def _apply_comment_decisions(
     mr: MR,
     sandbox: DockerSandbox,
     decisions: list[dict[str, Any]],
+    comment_roles: dict[str, str],
 ) -> bool:
     """Deterministically act on each decision; commit + push if any code changed.
 
     Returns True if we pushed changes, False otherwise.
+
+    H6: `classification` alone is model output and is NOT trusted to mean
+    "go ahead and push this" — a `code_change`/`disagreement_stylistic`
+    decision only counts toward `any_change` (and therefore toward the
+    commit+push below) when `comment_roles` says its comment's author is
+    a project `"member"`. A `non_member`/`unknown` author's proposal
+    always gets a reply instead, never a silent push. Note this is a
+    per-DECISION gate, not a per-EDIT one: the agent shares one sandbox
+    working tree across every comment in the batch, so if it disobeyed
+    its prompt instruction not to touch files for a non-member comment,
+    a *different*, legitimately-member-authored `code_change` in the
+    same batch would still sweep those edits into the same commit. The
+    prompt (comment_handler.md) is the primary control for that case;
+    this gate is what stops a non-member comment from being the thing
+    that authorises a push by itself.
     """
     # 1. Post replies / escalations on each comment.
     any_change = False
     for d in decisions:
         classification = d.get("classification")
-        comment_id = d.get("comment_id", "?")
-        reply_body = d.get("reply_body", "")
+        comment_id = str(d.get("comment_id", "?"))
+        reply_body = sanitize_provider_text(str(d.get("reply_body", "")))
+        role = comment_roles.get(comment_id, "unknown")
+        is_member = role == "member"
         # Build a lightweight ReviewComment to pass to reply_to_review_comment.
         # We don't have the full object here, only the id; reply needs the
         # discussion_id. We fetch it by re-listing (cheap for the common
         # case of few comments). Alternatively the decision could carry it,
         # but keeping the agent's decision output tiny is more valuable.
-        if classification == "code_change":
-            any_change = True
-            # Code change applied in the sandbox — no reply needed;
-            # downstream push + MR comment communicates it.
-            _log.info("Applied code_change for comment %s", comment_id)
+        if classification in _APPLY_CLASSIFICATIONS:
+            if is_member:
+                any_change = True
+                # Code change applied in the sandbox — no reply needed;
+                # downstream push + MR comment communicates it. (For
+                # disagreement_stylistic the agent's reply_body explains
+                # the applied change, so it's still posted.)
+                if classification == "disagreement_stylistic":
+                    await _reply_to_comment(gitlab, repo, mr.id, comment_id, reply_body)
+                _log.info(
+                    "Applied %s for comment %s (author: member)",
+                    classification, comment_id,
+                )
+            else:
+                gated = (reply_body or "(no proposal text provided)") + _GATED_REPLY_SUFFIX
+                await _reply_to_comment(gitlab, repo, mr.id, comment_id, gated)
+                _log.info(
+                    "Gated %s for comment %s (author role: %s) — reply "
+                    "posted, no edit applied", classification, comment_id, role,
+                )
         elif classification == "question":
-            await _reply_to_comment(gitlab, repo, mr.id, comment_id, reply_body)
-        elif classification == "disagreement_stylistic":
-            any_change = True
             await _reply_to_comment(gitlab, repo, mr.id, comment_id, reply_body)
         elif classification == "disagreement_safety":
             # Agent should have escalated via `record_escalation_decision`;
@@ -1149,9 +1236,11 @@ async def _apply_comment_decisions(
             await gitlab.post_mr_comment(
                 repo,
                 mr.id,
-                f"⚠ **Needs human review** — comment {comment_id}\n\n"
-                f"d3bs identified a safety concern and did not apply the "
-                f"requested change.\n\nReason: {reply_body or '(no reason)'}",
+                sanitize_provider_text(
+                    f"⚠ **Needs human review** — comment {comment_id}\n\n"
+                    f"d3bs identified a safety concern and did not apply the "
+                    f"requested change.\n\nReason: {reply_body or '(no reason)'}"
+                ),
             )
         else:
             _log.warning("Unknown classification %r on comment %s", classification, comment_id)
@@ -1196,6 +1285,7 @@ async def _reply_to_comment(
     if not body:
         _log.debug("Empty reply body for comment %s; skipping.", comment_id)
         return
+    safe_body = sanitize_provider_text(body)
     # Re-list to find the comment's discussion_id. Cheap — MRs usually have
     # a handful of comments.
     all_comments = await gitlab.list_review_comments(
@@ -1208,23 +1298,24 @@ async def _reply_to_comment(
     if target.discussion_id is None:
         # General MR comment — post as a new MR note referencing the original.
         await gitlab.post_mr_comment(
-            repo, mr_id, f"(re: comment {comment_id}) {body}"
+            repo, mr_id, f"(re: comment {comment_id}) {safe_body}"
         )
         return
-    await gitlab.reply_to_review_comment(repo, mr_id, target, body)
+    await gitlab.reply_to_review_comment(repo, mr_id, target, safe_body)
 
 
 async def _post_mr_needs_human(
     gitlab: GitLabClient, repo: RepoRef, mr_id: str, reason: str
 ) -> None:
     """Post an escalation note on the MR when the pipeline fails."""
+    safe_reason = sanitize_provider_text(reason)
     try:
         await gitlab.post_mr_comment(
             repo,
             mr_id,
             f"⚠ **Needs human review**\n\n"
             f"d3bs could not autonomously process the review comments.\n\n"
-            f"Reason: {reason}",
+            f"Reason: {safe_reason}",
         )
     except Exception as e:  # noqa: BLE001
         _log.warning("Failed to post needs-human on MR %s: %s", mr_id, e)

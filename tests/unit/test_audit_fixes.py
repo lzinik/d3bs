@@ -181,7 +181,7 @@ def test_truncate_diff_filter_works_in_prompt() -> None:
     """Use the filter through the actual Jinja2 pipeline."""
     template = "BEGIN\n{{ diff | truncate_diff(100) }}\nEND"
     big_diff = "x" * 5000
-    rendered = _render_prompt(template, {"diff": big_diff})
+    rendered = _render_prompt(template, {"diff": big_diff}).system
     assert rendered.startswith("BEGIN")
     assert rendered.endswith("END")  # template has no trailing newline
     assert "truncated" in rendered
