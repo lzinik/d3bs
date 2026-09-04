@@ -126,11 +126,12 @@ async def get_run(request: Request, run_id: str) -> RunDetail:
     store = _store(request)
     counts = await store.counts(run_id)
     waiting = await store.waiting_inputs(run_id) if run.status == "parked" else []
+    redactor = await _redactor_for(request)
     return RunDetail.from_row_detail(
         run,
         live=_is_live(request, run_id),
         counts=counts,
-        redactor=request.app.state.redactor,
+        redactor=redactor,
         waiting=waiting,
     )
 
