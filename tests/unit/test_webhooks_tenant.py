@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport
 
 from d3bs.api import webhooks_tenant
+from d3bs.core.workflow.store_protocol import TenantLookup, WebhookBinding
 from d3bs.core.workflow.work_queue import QueueEvent
 
 SECRET = "fake-webhook-secret-0123456789"
@@ -51,32 +52,32 @@ class FakeQueue:
         return True
 
 
-class FakePool:
-    """Answers the two queries the ingress makes: tenant lookup + bindings."""
+class FakeDirectory:
+    """Answers the two lookups the ingress makes through the
+    TenantDirectory/ClaimableStore Protocols (PR 3.5): tenant-by-
+    webhook-token + webhook bindings for a (tenant, provider) pair."""
 
     def __init__(self, tenants: dict[str, dict[str, Any]],
                  bindings: list[dict[str, Any]]) -> None:
         self._tenants = tenants
         self._bindings = bindings
 
-    async def fetchrow(self, sql: str, *args: Any) -> Any:
-        assert "FROM tenants" in sql
-        return self._tenants.get(args[0])
+    async def get_tenant_by_webhook_token(self, token: str) -> TenantLookup | None:
+        row = self._tenants.get(token)
+        if row is None:
+            return None
+        return TenantLookup(tenant_id=row["tenant_id"], status=row["status"])
 
-    async def fetch(self, sql: str, *args: Any) -> list[Any]:
-        assert "FROM webhook_bindings" in sql
+    async def list_webhook_bindings(
+        self, tenant_id: str, provider: str
+    ) -> list[WebhookBinding]:
         return [
-            b for b in self._bindings
-            if b["_tenant"] == args[0] and b["_provider"] == args[1]
+            WebhookBinding(
+                workflow_name=b["workflow_name"], events=json.loads(b["events_json"])
+            )
+            for b in self._bindings
+            if b["_tenant"] == tenant_id and b["_provider"] == provider
         ]
-
-
-class FakeBaseStore:
-    def __init__(self, pool: FakePool) -> None:
-        self._p = pool
-
-    async def _pool(self) -> FakePool:
-        return self._p
 
 
 @pytest.fixture
@@ -84,7 +85,7 @@ def app() -> FastAPI:
     app = FastAPI()
     app.include_router(webhooks_tenant.router)
     app.state.mode = "serve"
-    pool = FakePool(
+    directory = FakeDirectory(
         tenants={
             "wt-acme": {"tenant_id": "acme", "status": "active"},
             "wt-frozen": {"tenant_id": "frozen", "status": "suspended"},
@@ -99,7 +100,8 @@ def app() -> FastAPI:
              "workflow_name": "jira_flow", "events_json": "[]"},
         ],
     )
-    app.state.base_store = FakeBaseStore(pool)
+    app.state.base_store = directory
+    app.state.tenant_directory = directory
     app.state.cred_store = FakeCredStore({
         ("acme", "webhook.github.secret"): SECRET,
         ("acme", "webhook.jira.secret"): SECRET,

@@ -284,7 +284,6 @@ def create_app(
     @contextlib.asynccontextmanager
     async def _serve_lifespan(app: FastAPI) -> AsyncIterator[None]:
         from ..core.config import resolve_master_keys
-        from ..hosted.secrets import PostgresCredentialStore
         from ..hosted.store import PostgresWorkflowStore
 
         master_keys = resolve_master_keys()
@@ -298,14 +297,20 @@ def create_app(
         base_store = PostgresWorkflowStore(db_url)
         await base_store.init()
         app.state.base_store = base_store
-        pool = await base_store._pool()
-        app.state.cred_store = PostgresCredentialStore(pool, master_keys)
-        from ..hosted.queue import PostgresWorkQueue
-
-        app.state.queue = PostgresWorkQueue(pool)
-        from ..hosted.retrieval import PgContextStore
-
-        app.state.context_store = PgContextStore(pool)
+        # PR 3.5: `base_store` implements `TenantDirectory` AND
+        # `ClaimableStore` alongside `WorkflowStore` (see
+        # `core/workflow/store_protocol.py`) — a separate attribute
+        # only because `TenantDirectory` is the unscoped-tenant-lookup
+        # half of the surface (`api/auth.py`, `api/webhooks_tenant.py`).
+        app.state.tenant_directory = base_store
+        # Every service below shares base_store's ONE cached pooled
+        # connection — these factories keep the driver-level connection
+        # object itself inside `hosted/`; `api/` never touches it
+        # directly (see `hosted/store.py`'s "hosted service factories"
+        # section).
+        app.state.cred_store = await base_store.credential_store(master_keys)
+        app.state.queue = await base_store.work_queue()
+        app.state.context_store = await base_store.context_store()
         from ..hosted.embeddings import resolve_tenant_embeddings
 
         async def _embedder_for(tenant_id: str) -> object | None:
@@ -332,9 +337,7 @@ def create_app(
             return emb
 
         app.state.context_embedder_factory = _embedder_for
-        from ..hosted.billing import BillingService
-
-        app.state.billing = BillingService(pool)
+        app.state.billing = await base_store.billing_service()
         app.state.runtime = None  # no in-process engine: workers drive runs
         app.state.run_tasks = {}
         app.state.principal_cache = {}

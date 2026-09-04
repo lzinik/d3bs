@@ -16,7 +16,6 @@ filtering on every read).
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -27,6 +26,9 @@ from d3bs.core.workflow.store_protocol import (
     ExecRow,
     RevisionRow,
     RunRow,
+    TenantLookup,
+    VerifiedPrincipal,
+    WebhookBinding,
     WorkflowRow,
 )
 
@@ -58,16 +60,25 @@ class _Backing:
     webhook_bindings: dict[tuple[str, str], list[tuple[str, list[str]]]] = field(
         default_factory=dict
     )
+    #: token -> VerifiedPrincipal, for TenantDirectory.verify_token.
+    tokens: dict[str, VerifiedPrincipal] = field(default_factory=dict)
 
 
 class FakeStore:
-    """``base_store`` and every ``.scoped(tenant)`` view over it.
+    """``base_store``/``tenant_directory`` and every ``.scoped(tenant)``
+    view over it.
 
-    Implements the ``WorkflowStore`` Protocol subset the API routes
-    call (``core/workflow/store_protocol.py``), plus the two hosted-only
-    methods called directly off ``app.state.base_store`` without going
-    through ``.scoped()`` first (``run_is_leased``, ``request_resume`` —
-    see ``api/runs.py``).
+    Implements the ``WorkflowStore`` Protocol subset the API routes call
+    (``core/workflow/store_protocol.py``), PLUS the ``TenantDirectory``
+    and ``ClaimableStore`` Protocols (PR 3.5) — ``run_is_leased``/
+    ``request_resume`` (called directly off ``app.state.base_store``
+    without going through ``.scoped()`` first — see ``api/runs.py``),
+    ``verify_token``/``get_tenant_by_webhook_token``/
+    ``webhook_token_for_tenant`` (``api/auth.py``, ``api/webhooks_tenant.py``,
+    ``api/workflows.py``), and the webhook-binding projection writes/reads
+    that used to be raw SQL against a pool (``api/workflows.py``,
+    ``api/webhooks_tenant.py``) — see ``test_store_protocols.py`` for the
+    structural-conformance assertion.
     """
 
     def __init__(self, backing: _Backing, tenant_id: str | None = None) -> None:
@@ -76,9 +87,6 @@ class FakeStore:
 
     def scoped(self, tenant_id: str) -> FakeStore:
         return FakeStore(self._b, tenant_id)
-
-    async def _pool(self) -> FakePool:
-        return FakePool(self._b)
 
     def _mine(self, tenant_id: str) -> bool:
         return self._tenant is None or tenant_id == self._tenant
@@ -171,6 +179,50 @@ class FakeStore:
         row.wake_at = now()
         self._b.resume_requests[run_id] = force
         return True
+
+    # -- TenantDirectory (PR 3.5) ------------------------------------
+    async def verify_token(self, token: str) -> VerifiedPrincipal | None:
+        return self._b.tokens.get(token)
+
+    async def get_tenant_by_webhook_token(self, token: str) -> TenantLookup | None:
+        rec = self._b.tenants_by_webhook_token.get(token)
+        if rec is None:
+            return None
+        return TenantLookup(tenant_id=rec.tenant_id, status=rec.status)
+
+    async def webhook_token_for_tenant(self, tenant_id: str) -> str | None:
+        for token, rec in self._b.tenants_by_webhook_token.items():
+            if rec.tenant_id == tenant_id:
+                return token
+        return None
+
+    # -- ClaimableStore: webhook-binding projection (PR 3.5) ---------
+    async def sync_webhook_binding(
+        self, tenant_id: str, *, provider: str, workflow_name: str, events: list[str]
+    ) -> None:
+        key = (tenant_id, provider)
+        bindings = self._b.webhook_bindings.setdefault(key, [])
+        bindings[:] = [(n, e) for (n, e) in bindings if n != workflow_name]
+        bindings.append((workflow_name, events))
+        # a provider change must not leave a stale binding behind
+        for other_key, other_bindings in self._b.webhook_bindings.items():
+            if other_key == key:
+                continue
+            if other_key[0] == tenant_id:
+                other_bindings[:] = [
+                    (n, e) for (n, e) in other_bindings if n != workflow_name
+                ]
+
+    async def delete_webhook_binding(self, tenant_id: str, workflow_name: str) -> None:
+        for key, bindings in self._b.webhook_bindings.items():
+            if key[0] == tenant_id:
+                bindings[:] = [(n, e) for (n, e) in bindings if n != workflow_name]
+
+    async def list_webhook_bindings(
+        self, tenant_id: str, provider: str
+    ) -> list[WebhookBinding]:
+        rows = self._b.webhook_bindings.get((tenant_id, provider), [])
+        return [WebhookBinding(workflow_name=n, events=e) for n, e in rows]
 
     # -- PR 2.3: run cancel/stop ----------------------------------------
     async def request_cancel(self, run_id: str, *, reason: str) -> str | None:
@@ -319,45 +371,6 @@ class FakeStore:
         }
 
 
-class FakePool:
-    """Just enough of an ``asyncpg.Pool`` for the two routes that still
-    reach for the raw pool in serve mode: the tenant-by-webhook-token
-    lookup (``webhooks_tenant.py``) and the webhook-binding projection
-    writes (``workflows.py``). Everything else is an inert no-op so
-    routes that unconditionally touch the pool (e.g. ``delete_workflow``
-    in serve mode) don't blow up when the test doesn't care about
-    webhooks.
-    """
-
-    def __init__(self, backing: _Backing) -> None:
-        self._b = backing
-
-    async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
-        if "FROM tenants WHERE webhook_token" in sql:
-            token = args[0]
-            rec = self._b.tenants_by_webhook_token.get(token)
-            if rec is None:
-                return None
-            return {"tenant_id": rec.tenant_id, "status": rec.status}
-        return None
-
-    async def fetchval(self, sql: str, *args: Any) -> Any:
-        return None
-
-    async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
-        if "FROM webhook_bindings" in sql:
-            tenant_id, provider = args[0], args[1]
-            rows = self._b.webhook_bindings.get((tenant_id, provider), [])
-            return [
-                {"workflow_name": name, "events_json": json.dumps(events)}
-                for name, events in rows
-            ]
-        return []
-
-    async def execute(self, sql: str, *args: Any) -> str:
-        return "OK"
-
-
 class FakeCredStore:
     """``TenantCredentialStore`` duck-type (``hosted/secrets.py``'s
     Protocol) — an in-memory ``{(tenant_id, key): value}`` map.
@@ -482,6 +495,7 @@ def make_serve_state(backing: _Backing | None = None) -> dict[str, Any]:
     store = FakeStore(b)
     return {
         "base_store": store,
+        "tenant_directory": store,
         "cred_store": FakeCredStore(),
         "queue": FakeQueue(),
         "context_store": FakeContextStore(),

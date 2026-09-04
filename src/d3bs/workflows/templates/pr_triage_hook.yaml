@@ -9,8 +9,8 @@ trigger:
   provider: github
   events: ["pull_request.opened"]
   map:
-    repo_path: $payload.repository.full_name
-    mr_id: $payload.pull_request.number
+    repo_path: $trigger.payload.repository.full_name
+    mr_id: $trigger.payload.pull_request.number
   inputs:
     repo_path: "!required"
     mr_id: "!required"

@@ -185,9 +185,13 @@ Three config tiers, evaluated in this order:
 - **To edit and export workflows:** nothing. No credentials at all.
   (AI authoring — Describe-it, the copilot, Generate-with-AI — needs a
   model like any agent run.)
-- **To run agent nodes:** one LLM credential — `ANTHROPIC_API_KEY`, or
-  `D3BS_LLM_PROVIDER=openai-compatible` + `D3BS_LLM_BASE_URL` (+ key) for any
-  OpenAI-compatible endpoint, local models included.
+- **To run agent nodes:** one LLM credential — `ANTHROPIC_API_KEY` (the
+  Claude Code SDK harness, `D3BS_LLM_PROVIDER` default `anthropic`/
+  `claude-code`), or `D3BS_LLM_PROVIDER=openai-compatible` +
+  `D3BS_LLM_BASE_URL` (+ key) for any OpenAI-compatible endpoint (local
+  models included), or `D3BS_LLM_PROVIDER=anthropic-messages` + an
+  `ANTHROPIC_API_KEY` to call Anthropic's own API over plain HTTP with no
+  SDK/OAuth involved.
 - **To touch Jira / GitHub / GitLab:** that provider's credential — a
   *connector*, configurable in the web app or via `d3bs auth login`.
 - **Hosted mode:** a Postgres DSN (`--db-url` or `D3BS_DATABASE_URL`);
@@ -197,9 +201,9 @@ Three config tiers, evaluated in this order:
 
 | Var | Default | Purpose |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | — | LLM key for the Claude driver. `D3BS_API_KEY` accepted as alias. |
-| `D3BS_LLM_PROVIDER` | `anthropic` | LLM backend: `anthropic` or `openai-compatible`. |
-| `D3BS_LLM_BASE_URL` | — | OpenAI-compatible base URL (Ollama, Azure, proxies, …). |
+| `ANTHROPIC_API_KEY` | — | LLM key for the Claude Code harness or the `anthropic-messages` driver. `D3BS_API_KEY` accepted as alias. |
+| `D3BS_LLM_PROVIDER` | `anthropic` | LLM backend: `claude-code` (the Claude Agent SDK harness; `anthropic` is a permanent alias — same behaviour, same key), `anthropic-messages` (plain HTTP against the Anthropic Messages API, no SDK/OAuth), or `openai-compatible`. See `docs/adr/0003-driver-convergence.md`. |
+| `D3BS_LLM_BASE_URL` | — | Base URL for `openai-compatible` (Ollama, Azure, proxies, …) or `anthropic-messages` (default `https://api.anthropic.com`). |
 | `D3BS_LLM_MODEL` | `claude-sonnet-5` | Model for agents without their own override. |
 | `D3BS_WEB_PORT` | `8787` | `d3bs web` port. |
 | `D3BS_DATABASE_URL` | — | Postgres DSN for `serve` / `worker` / `tenant` commands. |

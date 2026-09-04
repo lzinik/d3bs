@@ -2,7 +2,9 @@ name: live
 
 # tests/live/ — opt-in, real-service verification (exported packs actually
 # running under each real foreign harness: Claude Code, Codex, Gemini CLIs,
-# plus a local-Ollama generic-driver leg). See tests/live/README.md.
+# plus a local-Ollama generic-driver leg and the Anthropic Messages driver
+# leg — the generic loop's plain-HTTP Anthropic provider, PR 3.4). See
+# tests/live/README.md.
 #
 # Manual by design: `workflow_dispatch` ONLY, no `schedule:`, no `push:`/
 # `pull_request:` trigger. These tests spend real subscription/API tokens
@@ -25,6 +27,7 @@ on:
           - gemini
           - generic
           - ollama
+          - anthropic-messages
 
 concurrency:
   group: live-${{ github.workflow }}
@@ -66,13 +69,14 @@ jobs:
         id: select
         run: |
           case "${{ inputs.leg }}" in
-            all)      echo "paths=tests/live" >> "$GITHUB_OUTPUT" ;;
-            claude)   echo "paths=tests/live/test_export_claude_harness.py" >> "$GITHUB_OUTPUT" ;;
-            codex)    echo "paths=tests/live/test_export_codex_harness.py" >> "$GITHUB_OUTPUT" ;;
-            gemini)   echo "paths=tests/live/test_export_gemini_harness.py" >> "$GITHUB_OUTPUT" ;;
-            generic)  echo "paths=tests/live/test_export_generic_harness.py" >> "$GITHUB_OUTPUT" ;;
-            ollama)   echo "paths=tests/live/test_ollama_driver.py" >> "$GITHUB_OUTPUT" ;;
-            *)        echo "unknown leg: ${{ inputs.leg }}" >&2; exit 1 ;;
+            all)                echo "paths=tests/live" >> "$GITHUB_OUTPUT" ;;
+            claude)             echo "paths=tests/live/test_export_claude_harness.py" >> "$GITHUB_OUTPUT" ;;
+            codex)              echo "paths=tests/live/test_export_codex_harness.py" >> "$GITHUB_OUTPUT" ;;
+            gemini)             echo "paths=tests/live/test_export_gemini_harness.py" >> "$GITHUB_OUTPUT" ;;
+            generic)            echo "paths=tests/live/test_export_generic_harness.py" >> "$GITHUB_OUTPUT" ;;
+            ollama)             echo "paths=tests/live/test_ollama_driver.py" >> "$GITHUB_OUTPUT" ;;
+            anthropic-messages) echo "paths=tests/live/test_anthropic_messages.py" >> "$GITHUB_OUTPUT" ;;
+            *)                  echo "unknown leg: ${{ inputs.leg }}" >&2; exit 1 ;;
           esac
 
       - name: Run the selected live leg(s)
@@ -87,6 +91,7 @@ jobs:
           CLAUDE_LIVE: "1"
           CODEX_LIVE: "1"
           GEMINI_LIVE: "1"
+          ANTHROPIC_LIVE: "1"
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

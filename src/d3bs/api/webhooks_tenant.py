@@ -193,14 +193,11 @@ async def receive_webhook(
         )
 
     # 1. Tenant from the URL token (constant-shape 404 on miss).
-    pool = await request.app.state.base_store._pool()
-    row = await pool.fetchrow(
-        "SELECT tenant_id, status FROM tenants WHERE webhook_token = $1",
-        tenant_token,
-    )
-    if row is None or row["status"] != "active":
+    directory = request.app.state.tenant_directory
+    lookup = await directory.get_tenant_by_webhook_token(tenant_token)
+    if lookup is None or lookup.status != "active":
         raise HTTPException(status_code=404, detail="unknown endpoint")
-    tenant_id: str = row["tenant_id"]
+    tenant_id: str = lookup.tenant_id
 
     # 2. The tenant's secret — fail-secure: no secret, no HMAC, 401.
     #    audit=False: this runs on every unauthenticated POST, hit or
@@ -248,16 +245,9 @@ async def receive_webhook(
     event_type = _event_type(provider, request.headers, body)
 
     # 5. Bindings → one queue event per matched workflow.
-    bindings = await pool.fetch(
-        "SELECT workflow_name, events_json FROM webhook_bindings"
-        " WHERE tenant_id = $1 AND provider = $2",
-        tenant_id,
-        provider,
-    )
+    bindings = await request.app.state.base_store.list_webhook_bindings(tenant_id, provider)
     matched = [
-        b["workflow_name"]
-        for b in bindings
-        if not json.loads(b["events_json"]) or event_type in json.loads(b["events_json"])
+        b.workflow_name for b in bindings if not b.events or event_type in b.events
     ]
     if not matched:
         # 2xx so providers don't disable the hook on unbound events.
