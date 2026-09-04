@@ -416,3 +416,52 @@ async def test_get_run_redacts_tenant_credential(
         resp = await client.get(f"/api/runs/{g_run_id}", headers=_auth(globex))
         assert resp.status_code == 200, resp.text
         assert SECRET in resp.text
+
+
+async def test_get_run_redacts_credential_in_trigger(
+    serve_app: Any, two_tenants: dict[str, str]
+) -> None:
+    """`trigger` is caller-supplied (webhook body / trigger inputs), so
+    unlike `doc` it can genuinely carry a raw credential value rather
+    than a template reference. `from_row_detail` already scrubs `doc`
+    and `status_reason` (see `test_get_run_redacts_tenant_credential`
+    above); this pins `trigger` to the same tenant-scoped `_redactor_for`
+    read-path scrub, while proving the rest of the trigger structure
+    (keys, surrounding text) survives untouched."""
+    acme = two_tenants["acme"]
+    SECRET = "opaque-jira-server-pat-does-not-match-any-pattern-777888999"
+    await serve_app.state.cred_store.set(
+        "acme", "jira.token", SECRET, accessor="test"
+    )
+
+    scoped = serve_app.state.base_store.scoped("acme")
+    run_id = "run-get-run-trigger-redact"
+    trigger = {"inputs": {"api_token": SECRET, "note": f"token {SECRET} here"}, "kind": "webhook"}
+    await scoped.create_run(
+        run_id=run_id, workflow_name="wf", doc_json="{}", trigger=trigger
+    )
+
+    async with _client(serve_app) as client:
+        resp = await client.get(f"/api/runs/{run_id}", headers=_auth(acme))
+        assert resp.status_code == 200, resp.text
+        assert SECRET not in resp.text
+        body = resp.json()
+        assert body["trigger"]["kind"] == "webhook"
+        api_token = body["trigger"]["inputs"]["api_token"]
+        assert isinstance(api_token, str) and api_token and api_token != SECRET
+        assert "here" in body["trigger"]["inputs"]["note"]
+
+    # A foreign tenant (globex) has no matching credential, so its own
+    # run's SECRET-shaped value is NOT scrubbed here — same tenant-scoping
+    # proof as `test_get_run_redacts_tenant_credential`.
+    globex = two_tenants["globex"]
+    globex_scoped = serve_app.state.base_store.scoped("globex")
+    g_run_id = "run-get-run-trigger-globex"
+    await globex_scoped.create_run(
+        run_id=g_run_id, workflow_name="wf", doc_json="{}", trigger=trigger
+    )
+
+    async with _client(serve_app) as client:
+        resp = await client.get(f"/api/runs/{g_run_id}", headers=_auth(globex))
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["trigger"]["inputs"]["api_token"] == SECRET

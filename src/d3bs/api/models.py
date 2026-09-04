@@ -98,18 +98,23 @@ class RunDetail(RunSummary):
         # per action leaf at bind time and never persists them). Safe
         # by construction, but scrub it and `status_reason` anyway as
         # belt-and-braces (same presentation-layer pattern as
-        # `Execution.from_row`; stored values stay raw).
+        # `Execution.from_row`; stored values stay raw). `trigger` is
+        # caller-supplied (webhook body / trigger inputs), so unlike
+        # `doc` it can genuinely carry a raw credential — this read-path
+        # scrub is its only presentation-layer defense.
         doc = json.loads(row.doc_json)
         status_reason = row.status_reason
+        trigger = row.trigger
         if redactor is not None:
             doc, _ = redactor.scrub_payload(doc)
+            trigger, _ = redactor.scrub_payload(trigger)
             if status_reason is not None:
                 status_reason = redactor.scrub(status_reason).text
         summary = RunSummary.from_row(row, live=live).model_dump()
         summary["status_reason"] = status_reason
         return cls(
             **summary,
-            trigger=row.trigger,
+            trigger=trigger,
             doc=doc,
             counts=counts,
             waiting=[
