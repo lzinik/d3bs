@@ -27,6 +27,7 @@ import time
 
 import pytest
 
+import d3bs.hosted.store as store_module
 from d3bs.hosted.store import PostgresWorkflowStore
 
 pytestmark = pytest.mark.requires_postgres
@@ -91,3 +92,78 @@ async def test_close_is_prompt_when_nothing_is_leaked(
     assert not any(
         r.name == "d3bs.hosted.store" and r.levelno >= logging.WARNING for r in caplog.records
     )
+
+
+async def test_close_gives_up_on_a_lock_a_wedged_creation_holds(
+    pg_dsn: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The bound must cover the holder lock, not only ``Pool.close()``.
+
+    ``_PoolHolder.get()`` holds the lock across ``create_pool`` and
+    ``init_pg``; the latter's statements can wait on Postgres locks with
+    no deadline. Waiting for that lock unbounded would defeat the close
+    timeout against exactly the degraded database it exists to survive.
+    """
+    store = PostgresWorkflowStore(pg_dsn)
+    await store.init()
+    pool = await store._pool()
+    holder = store._holder
+    started = asyncio.Event()
+
+    async def squatter() -> None:
+        # Stands in for a `get()` wedged inside `init_pg`: holds the lock
+        # and never gives it back.
+        async with holder._lock:
+            started.set()
+            await asyncio.sleep(60)
+
+    squat = asyncio.create_task(squatter())
+    await started.wait()
+    try:
+        with caplog.at_level(logging.WARNING, logger="d3bs.hosted.store"):
+            start = time.monotonic()
+            # Outer wait_for: a regression fails the test instead of
+            # hanging the suite.
+            await asyncio.wait_for(store.close(timeout=1.0), 5.0)
+            elapsed = time.monotonic() - start
+    finally:
+        squat.cancel()
+        await asyncio.gather(squat, return_exceptions=True)
+
+    assert elapsed >= 0.9, f"close() gave up suspiciously early: {elapsed}s"
+    assert elapsed < 5.0
+    assert holder._pool is None
+    # The pool was terminated rather than left running for nobody.
+    assert pool._closed
+    assert any(
+        r.name == "d3bs.hosted.store" and "holder lock" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+async def test_creation_finishing_after_a_close_does_not_publish_its_pool(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `get()` that outlives the close that gave up on it must not
+    publish a live pool onto a holder nothing will close again."""
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    real_init_pg = store_module.init_pg
+
+    async def slow_init_pg(pool: object) -> None:
+        await real_init_pg(pool)  # type: ignore[arg-type]
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(store_module, "init_pg", slow_init_pg)
+    store = PostgresWorkflowStore(pg_dsn)
+    getter = asyncio.create_task(store.init())
+    await entered.wait()
+
+    # The wedged creation owns the lock, so this takes the give-up path.
+    await asyncio.wait_for(store.close(timeout=0.5), 5.0)
+
+    release.set()
+    with pytest.raises(RuntimeError, match="closed while its pool was being created"):
+        await asyncio.wait_for(getter, 10.0)
+    assert store._holder._pool is None

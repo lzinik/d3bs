@@ -83,39 +83,87 @@ class _PoolHolder:
         self._dsn = dsn
         self._pool: asyncpg.Pool | None = None
         self._lock = asyncio.Lock()
+        #: Bumped by every `close()`. A `get()` that was still building a
+        #: pool when a close gave up waiting for the lock (see below)
+        #: compares this before publishing it, so a closed holder can
+        #: never be overtaken by an in-flight creation and left owning a
+        #: live pool nothing will ever close.
+        self._generation = 0
 
     async def get(self) -> asyncpg.Pool:
         async with self._lock:
             if self._pool is None:
+                generation = self._generation
                 pool = await asyncpg.create_pool(self._dsn, min_size=1, max_size=10)
-                await init_pg(pool)
+                try:
+                    await init_pg(pool)
+                except BaseException:
+                    # Never leave a live pool behind when creation is
+                    # abandoned: nothing else has a reference to it yet.
+                    pool.terminate()
+                    raise
+                if generation != self._generation:
+                    pool.terminate()
+                    raise RuntimeError(
+                        "store was closed while its pool was being created"
+                    )
                 self._pool = pool
             return self._pool
 
     async def close(self, *, timeout: float = POOL_CLOSE_TIMEOUT_SECONDS) -> None:
-        async with self._lock:
+        # Bound the wait for the lock, not just the close it guards.
+        # `get()` holds this lock across `create_pool` (asyncpg bounds the
+        # connect itself, at its own 60s default) and across `init_pg`,
+        # whose statements can wait on Postgres locks with no deadline at
+        # all — so an unbounded acquire here would defeat the timeout
+        # below against exactly the unreachable or degraded database this
+        # method exists to survive. `asyncio.Lock.acquire` is
+        # cancellation-safe on our 3.12 floor: a timed-out waiter removes
+        # itself and hands the lock to the next one.
+        try:
+            await asyncio.wait_for(self._lock.acquire(), timeout)
+        except TimeoutError:
+            pool, self._pool = self._pool, None
+            self._generation += 1
+            _log.warning(
+                "Pool close could not take the holder lock within %.1fs — a"
+                " concurrent pool creation is wedged (unreachable database?)."
+                " Terminating the pool instead of waiting: shutdown must not"
+                " block on it.",
+                timeout,
+            )
+            if pool is not None:
+                # Synchronous, so it cannot block the way close() can.
+                pool.terminate()
+            return
+        try:
+            self._generation += 1
             if self._pool is not None:
                 try:
                     await asyncio.wait_for(self._pool.close(), timeout)
                 except TimeoutError:
                     _log.warning(
-                        "Pool.close() did not complete within %.1fs; terminating"
-                        " the pool. At least one connection was never released"
-                        " to its holder (asyncpg 0.31 quirk: a connection"
-                        " aborted mid-operation skips the cleanup that would"
-                        " normally free it) — see POOL_CLOSE_TIMEOUT_SECONDS.",
+                        "Pool.close() did not complete within %.1fs;"
+                        " terminating the pool. At least one connection was"
+                        " never released to its holder (asyncpg 0.31 quirk:"
+                        " a connection aborted mid-operation skips the"
+                        " cleanup that would normally free it) — see"
+                        " POOL_CLOSE_TIMEOUT_SECONDS.",
                         timeout,
                     )
                     # asyncpg's cancelled close() already calls
-                    # self.terminate() internally on CancelledError, but call
-                    # it again defensively — terminate() is idempotent once
-                    # the pool is _closed, and we never want to rely on an
-                    # implementation detail of a library we don't own.
+                    # self.terminate() internally on CancelledError, but
+                    # call it again defensively — terminate() is idempotent
+                    # once the pool is _closed, and we never want to rely on
+                    # an implementation detail of a library we don't own.
                     self._pool.terminate()
                 finally:
-                    # Even an outer cancellation (SIGTERM mid-shutdown) must not
-                    # leave a terminated pool bound here for a later `get()`.
+                    # Even an outer cancellation (SIGTERM mid-shutdown) must
+                    # not leave a terminated pool bound here for a later
+                    # `get()`.
                     self._pool = None
+        finally:
+            self._lock.release()
 
 
 def _run_from_record(r: asyncpg.Record) -> RunRow:
@@ -252,7 +300,10 @@ class PostgresWorkflowStore:
         graceful asyncpg ``Pool.close()`` can hang forever if a connection
         was aborted mid-operation and its holder never got released (see
         the ``POOL_CLOSE_TIMEOUT_SECONDS`` comment) — this ensures a
-        fail-stopped worker's shutdown always exits.
+        fail-stopped worker's shutdown always exits. The same bound covers
+        waiting for the holder's own lock, which a concurrent pool
+        creation against an unreachable database can otherwise hold for
+        longer than any close timeout.
         """
         await self._holder.close(timeout=timeout)
 
