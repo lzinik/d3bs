@@ -71,7 +71,9 @@ d3bs init
 # 3. Start the control plane and open the editor
 d3bs web
 # → http://127.0.0.1:8787  (prints the API token on first run only;
-#   after that, use --show-token or read ~/.local/state/d3bs/web_token)
+#   after that, use --show-token or read ~/.local/state/d3bs/web_token.
+#   To hand a second caller its own revocable token instead of sharing
+#   that one: `d3bs token create <label>` — see docs/web.md.)
 ```
 
 > `v0.1.0` predates the platform pivot (see `CHANGELOG.md`'s

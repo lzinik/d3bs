@@ -33,11 +33,35 @@ export packs.
   CLI (`d3bs workflow status`, `run` from another terminal) is not
   blocked but not recommended while the server is up; the store's
   `busy_timeout` makes casual reads safe.
-- **Auth (v0).** One bearer token, generated on first start, stored
-  0600 next to the workflow DB (`D3BS_STATE_DIR` relocates both). The
-  UI keeps it in localStorage and sends `Authorization: Bearer`.
-  Delete the token file to rotate. Phase 5 replaces this wholesale
-  with multi-tenant auth.
+- **Auth.** Two credential shapes, both bearer tokens, both checked by
+  `api/auth.py::require_token`. The **bootstrap file token** is
+  generated on first start, stored 0600 next to the workflow DB
+  (`D3BS_STATE_DIR` relocates both); delete the file to rotate it —
+  this is still the credential of last resort. On top of it, **named,
+  individually revocable tokens** (PR 5.6): `d3bs token create <label>`
+  mints one in the format `d3bsw_<id>_<secret>` and prints it exactly
+  once (it is never stored or shown again); `d3bs token list` shows
+  labels + created/last-used timestamps, no secrets; `d3bs token revoke
+  <id|label>` kills one immediately — there's no cache to invalidate,
+  so a running server picks up the revocation on its very next request.
+  The same three operations are available over the API —
+  `GET`/`POST /api/tokens`, `DELETE /api/tokens/{id}` — 404 in `serve`
+  mode, where hosted's own per-tenant keys apply instead (see
+  `docs/hosted.md`). Named tokens live in their own 0600 sqlite file
+  (`web_tokens.sqlite3`, next to `workflows.db` and `web_token`) and
+  authenticate identically to the bootstrap token once verified; a
+  revoked or garbage token 401s exactly like a wrong bootstrap token
+  does. **No RBAC (v0):** any authenticated caller — bootstrap token or
+  named — can create, list, and revoke tokens, itself included; see
+  `docs/threat-model.md`. Every mutating `/api/*` request (POST/PUT/
+  PATCH/DELETE) logs one `api.request` event —
+  `method, path, status, key_id, duration_ms`, never the token or a
+  body — so you can tell which caller did what; `key_id` is `"local"`
+  for the bootstrap token or the token's label for a named one. The UI
+  keeps whichever token you paste in localStorage and sends
+  `Authorization: Bearer`. There is still no cross-tenant boundary here
+  (single self-hosted operator) — actual multi-tenant auth is
+  `docs/hosted.md`'s `serve` mode.
 - **Metrics + rate limiting.** `GET /metrics` (Prometheus text format,
   needs the `d3bs[metrics]` extra) is bearer-protected by the same
   token, unless `D3BS_METRICS_PUBLIC=1`. `/api/*` carries a per-process

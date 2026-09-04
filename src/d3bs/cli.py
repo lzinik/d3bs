@@ -1633,16 +1633,28 @@ def _web_token_lines(
       - when the operator explicitly passes ``--show-token``.
     Otherwise only the token file path is printed; the file is 0600 and
     the operator can read it directly, or re-run with ``--show-token``.
+
+    PR 5.6: every call also gets one line pointing at named, individually
+    revocable tokens (`d3bs token create`) — the bootstrap token above is
+    still the credential of last resort (delete the file to rotate), but
+    sharing IT with a second caller (CI, another machine) is no longer
+    the only option.
     """
     if show_token or not token_existed:
-        return [
+        lines = [
             f"API token (Authorization: Bearer ...): {token}",
             f"token file: {token_file}",
         ]
-    return [
-        f"token file: {token_file}",
-        "hint: pass --show-token to print the token value here.",
-    ]
+    else:
+        lines = [
+            f"token file: {token_file}",
+            "hint: pass --show-token to print the token value here.",
+        ]
+    lines.append(
+        "named tokens: `d3bs token create <label>` — a labelled, "
+        "individually revocable token for a second caller (see docs/web.md)."
+    )
+    return lines
 
 
 @app.command()
@@ -1708,6 +1720,92 @@ def web(
         asyncio.run(server.serve())
     finally:
         lock_file.close()
+
+
+# ---------------------------------------------------------------------------
+#  `d3bs token` — named, revocable bearer tokens for `d3bs web` (PR 5.6)
+#
+#  Works entirely offline against the token sqlite file (`api/tokens.py`,
+#  a separate 0600 file next to `workflows.db`/`web_token` — WAL mode,
+#  tiny writes) — no need for `d3bs web` to be running. If it IS running,
+#  it sees the change on its NEXT request: it isn't holding this file
+#  open with any cache to invalidate (unlike the serve-mode principal
+#  cache — see api/auth.py), so there's nothing to refuse here.
+# ---------------------------------------------------------------------------
+
+token_app = typer.Typer(
+    help="Manage named bearer tokens for `d3bs web` (works offline, without "
+    "the server running)."
+)
+app.add_typer(token_app, name="token")
+
+
+@token_app.command("create")
+def token_create(
+    label: str = typer.Argument(
+        ..., help="A short name for this token, e.g. 'ci' or 'laptop'."
+    ),
+) -> None:
+    """Create a new named token and print it once — it is never stored
+    or shown again."""
+    from .api.tokens import DuplicateLabelError, InvalidLabelError, TokenStore
+
+    store = TokenStore()
+    try:
+        row, plaintext = store.create(label)
+    except (InvalidLabelError, DuplicateLabelError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from None
+    finally:
+        store.close()
+    typer.secho(f"token: {plaintext}", fg=typer.colors.GREEN)
+    typer.echo(f"id: {row.id}  label: {row.label}")
+    typer.echo(
+        "this value is shown once — store it now. If `d3bs web` is "
+        "running, it accepts this token starting with its next request."
+    )
+
+
+@token_app.command("list")
+def token_list() -> None:
+    """List named tokens (no secrets — hashes and labels only)."""
+    from .api.tokens import TokenStore
+
+    store = TokenStore()
+    try:
+        rows = store.list()
+    finally:
+        store.close()
+    if not rows:
+        typer.echo("no named tokens yet — create one with `d3bs token create <label>`.")
+        return
+    typer.echo(f"{'ID':<10} {'LABEL':<24} {'CREATED':<26} {'LAST USED':<26} STATUS")
+    for row in rows:
+        status = "revoked" if row.revoked_at else "active"
+        typer.echo(
+            f"{row.id:<10} {row.label:<24} {row.created_at:<26} "
+            f"{(row.last_used_at or '-'):<26} {status}"
+        )
+
+
+@token_app.command("revoke")
+def token_revoke(
+    id_or_label: str = typer.Argument(..., help="Token id (from `d3bs token list`) or label."),
+) -> None:
+    """Revoke a token by id or label. Takes effect on the server's next request."""
+    from .api.tokens import TokenStore
+
+    store = TokenStore()
+    try:
+        revoked = store.revoke(id_or_label)
+    finally:
+        store.close()
+    if not revoked:
+        typer.secho(
+            f"no active token matching {id_or_label!r}", fg=typer.colors.RED, err=True
+        )
+        raise typer.Exit(code=1)
+    typer.secho(f"revoked {id_or_label!r}.", fg=typer.colors.GREEN)
 
 
 # ---------------------------------------------------------------------------

@@ -1,11 +1,18 @@
 """API authentication.
 
-Web mode (self-hosted `d3bs web`): the Phase-4 single file token,
-verified by constant-time compare — the caller becomes tenant
-``"default"``. Serve mode (hosted): ``d3bs_<key_id>_<secret>`` tenant
-API keys verified against Postgres (sha256 + constant-time compare,
-revocation and suspension fail closed), with a short in-process cache
-so SSE/poll traffic doesn't hammer the keys table.
+Web mode (self-hosted `d3bs web`): two credential shapes now, checked in
+order. First the Phase-4 bootstrap file token, verified by
+constant-time compare — always maps to ``WEB_PRINCIPAL`` (``key_id ==
+"local"``). Then, PR 5.6's named tokens (`api/tokens.py`'s
+``TokenStore``, a separate 0600 sqlite file) — ``key_id`` is the
+token's own label, so a mutating request's `api.request` log line
+(``api/app.py``) tells named callers apart. Either way the caller
+becomes tenant ``"default"``.
+
+Serve mode (hosted): ``d3bs_<key_id>_<secret>`` tenant API keys
+verified against Postgres (sha256 + constant-time compare, revocation
+and suspension fail closed), with a short in-process cache so SSE/poll
+traffic doesn't hammer the keys table.
 
 Either way, ``require_token`` returns a ``Principal`` and stashes it on
 ``request.state.principal`` for the store-scoping helper.
@@ -13,6 +20,7 @@ Either way, ``require_token`` returns a ``Principal`` and stashes it on
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import os
@@ -132,6 +140,24 @@ def invalidate_principal_cache(app_state: Any, token: str) -> None:
         cache.pop(_cache_key(token), None)
 
 
+async def _verify_web_token(request: Request, token: str) -> Principal:
+    """Bootstrap file token first (unchanged Phase-4 behaviour), then
+    PR 5.6's named tokens. Both compares are constant-time; neither the
+    file token nor a named-token plaintext/hash ever appears in the
+    ``401`` this raises."""
+    expected: str = request.app.state.token
+    if hmac.compare_digest(token.encode(), expected.encode()):
+        return WEB_PRINCIPAL
+    store = getattr(request.app.state, "token_store", None)
+    if store is not None:
+        row = await asyncio.to_thread(store.verify, token)
+        if row is not None:
+            return Principal(
+                tenant_id=DEFAULT_TENANT, tenant_name=DEFAULT_TENANT, key_id=row.label
+            )
+    raise _unauthorized()
+
+
 async def require_token(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
@@ -143,9 +169,6 @@ async def require_token(
     if mode == "serve":
         principal = await _verify_serve_token(request, token)
     else:
-        expected: str = request.app.state.token
-        if not hmac.compare_digest(token.encode(), expected.encode()):
-            raise _unauthorized()
-        principal = WEB_PRINCIPAL
+        principal = await _verify_web_token(request, token)
     request.state.principal = principal
     return principal

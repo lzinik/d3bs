@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import time
 from collections.abc import AsyncIterator, Callable, Coroutine
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -27,10 +28,21 @@ from ..core.log import log_event
 from ..core.workflow.engine import RunHandle
 from ..core.workflow.scheduler import WakeScheduler
 from ..workflow_runtime import WorkflowRuntime, build_runtime, resolve_config_lenient
-from . import agents, billing, builder, connectors, context, runs, webhooks_tenant, workflows
+from . import (
+    agents,
+    billing,
+    builder,
+    connectors,
+    context,
+    runs,
+    tokens,
+    webhooks_tenant,
+    workflows,
+)
 from .auth import Principal, load_or_create_token, require_token
 from .events import EventBus, install_handler, remove_handler
 from .ratelimit import RateLimitMiddleware
+from .tokens import TokenStore
 
 _log = logging.getLogger(__name__)
 
@@ -86,6 +98,69 @@ class _PathAwareBodyLimitMiddleware:
         await self._default(scope, receive, send)
 
 
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+class ApiRequestAttributionMiddleware:
+    """PR 5.6: one structured ``api.request`` log line per mutating
+    ``/api/*`` request — ``method, path, status, key_id, duration_ms``.
+    Never the token, never a request/response body.
+
+    Raw ASGI (not ``BaseHTTPMiddleware``), same reasoning as
+    ``RateLimitMiddleware`` next to it: this app also serves SSE, which
+    ``BaseHTTPMiddleware`` buffers oddly.
+
+    ``key_id`` is read from ``scope["state"]["principal"]`` AFTER the
+    wrapped app returns — no second ``Request``, no re-verifying the
+    token. This works because Starlette's ``Request.state`` is a thin
+    wrapper over ``scope["state"]`` (a plain dict shared by *every*
+    layer touching this ``scope``, middleware and router alike): when
+    ``require_token`` (api/auth.py) does ``request.state.principal =
+    principal`` deep inside route dependency resolution, it's mutating
+    the SAME dict this middleware still holds a reference to. If auth
+    fails (401) or the request never reaches a route at all (e.g.
+    rejected earlier by ``RateLimitMiddleware`` or the body-size limit),
+    ``state`` simply has no ``"principal"`` key yet and ``key_id`` comes
+    back ``None`` — still logged, just unattributed.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if (
+            scope["type"] != "http"
+            or scope.get("method") not in _MUTATING_METHODS
+            or not scope.get("path", "").startswith("/api/")
+        ):
+            await self._app(scope, receive, send)
+            return
+
+        status_box: dict[str, int] = {}
+
+        async def _send(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                status_box["status"] = message["status"]
+            await send(message)
+
+        start = time.monotonic()
+        try:
+            await self._app(scope, receive, _send)
+        finally:
+            state = scope.get("state") or {}
+            principal = state.get("principal")
+            log_event(
+                _log,
+                logging.INFO,
+                "api.request",
+                method=scope.get("method"),
+                path=scope.get("path"),
+                status=status_box.get("status"),
+                key_id=getattr(principal, "key_id", None),
+                duration_ms=round((time.monotonic() - start) * 1000, 2),
+            )
+
+
 def _version() -> str:
     try:
         return version("d3bs")
@@ -127,6 +202,12 @@ def create_app(
             )
         app.state.runtime = runtime
         app.state.token = token if token is not None else load_or_create_token()
+        # PR 5.6: named, revocable tokens over a SEPARATE 0600 sqlite
+        # file (never the workflow DB) — see api/tokens.py. Built here,
+        # not lazily on first use, so its constructor's file-permission
+        # setup runs once at startup, same as `load_or_create_token()`
+        # just above.
+        app.state.token_store = TokenStore()
         app.state.run_tasks = {}
         from ..core.log import register_known_secrets
         from ..core.secret_scrubber import SecretRedactor
@@ -196,6 +277,7 @@ def create_app(
             )
             remove_handler(handler)
             await runtime.aclose()
+            app.state.token_store.close()
 
     @contextlib.asynccontextmanager
     async def _serve_lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -329,6 +411,11 @@ def create_app(
     # modes get it; in `d3bs web` there is exactly one credential (the
     # file token) so it is effectively off — see ratelimit.py's docstring.
     app.add_middleware(RateLimitMiddleware)
+    # PR 5.6: added LAST so it wraps everything above too — a request
+    # rejected by the rate limiter or the body-size cap still gets an
+    # `api.request` line (unattributed: `key_id` is None, since auth
+    # never ran). See ApiRequestAttributionMiddleware's docstring.
+    app.add_middleware(ApiRequestAttributionMiddleware)
 
     @app.get("/api/health")
     async def health(request: Request) -> dict[str, str]:
@@ -450,6 +537,16 @@ def create_app(
     app.include_router(workflows.router, prefix="/api")
     app.include_router(connectors.router, prefix="/api")
     app.include_router(context.router, prefix="/api")
+    if mode != "serve":
+        # PR 5.6: named tokens are a `d3bs web` (self-hosted) concept —
+        # serve mode has its own `d3bs tenant key-issue/key-revoke`
+        # (hosted/tenants.py). Never registered at all in serve mode,
+        # same pattern as `docs_kwargs` above for /docs and /openapi.json
+        # — see api/tokens.py's own module comment for why (in short: a
+        # route that doesn't exist 404s without a dependency needing to
+        # say so, and stays invisible to
+        # test_serve_security_matrix.py's route-discovery invariant).
+        app.include_router(tokens.router, prefix="/api")
     # Webhook ingress authenticates by tenant token + signature, not by
     # API key — mounted un-prefixed (providers POST /webhooks/...).
     app.include_router(webhooks_tenant.router)
