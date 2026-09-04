@@ -242,7 +242,11 @@ ignore = ["B008"]
 "src/d3bs/core/builder_chat.py" = ["BLE001"]
 "src/d3bs/core/config.py" = ["SLF001"]
 "src/d3bs/core/drivers/native_tools.py" = ["BLE001"]
-"src/d3bs/core/drivers/openai_compat.py" = ["BLE001"]
+# PR 3.4: the two blind `except Exception` blocks moved from
+# openai_compat.py into the shared generic loop (native-tool dispatch
+# must never raise into the model, and the top-level HTTP/LLM-call
+# guard must not crash the stage on an unanticipated provider error).
+"src/d3bs/core/drivers/loop.py" = ["BLE001"]
 "src/d3bs/core/followup/scheduler.py" = ["BLE001"]
 "src/d3bs/core/pipeline.py" = ["ARG001"]
 "src/d3bs/core/runners/diff_capture.py" = ["ARG001"]

@@ -398,7 +398,12 @@ to that tenant's runs. The AI builder and canvas copilot
 (`/api/builder/{plan,generate,instructions,chat}`) resolve the
 tenant's own `llm.*` credential (audited, accessor `serve:builder`)
 with the platform-managed fallback when none is stored, and meter as
-`builder.llm_complete` events. Coverage:
+`builder.llm_complete` events. The driver built from that credential is
+always one of the generic loop's plain-HTTP adapters
+(`openai-compatible` or `anthropic-messages`, PR 3.4) — the Claude Code
+SDK harness (`claude-code`/`anthropic`) never runs in serve mode; see
+`tenant_runtime.py`'s guard and docs/adr/0003-driver-convergence.md.
+Coverage:
 `tests/integration/test_api_builder_pg.py` (grounding isolation,
 audit, generated-doc lifecycle) +
 `tests/integration/test_api_agents_pg.py` (CRUD isolation).
@@ -578,11 +583,18 @@ mode.
 
 ## Known limitations (v0)
 
-- **Anthropic BYO keys**: the claude SDK reads its key from the process
-  environment, which cannot carry per-tenant values — `llm.provider`
-  `anthropic` is refused at `cred-set`. The `openai-compatible` driver
-  takes its key per instance and is the hosted BYO path. Workaround for
-  anthropic tenants: a dedicated worker process per tenant.
+- **Claude Code (SDK) harness BYO keys**: the SDK harness reads its
+  key from the process environment, which cannot carry per-tenant
+  values — `llm.provider` `claude-code`/`anthropic` (its alias) is
+  refused at `cred-set` and again, belt-and-braces, at run-build time
+  (`tenant_runtime.py`, `CLAUDE_CODE_PROVIDER_ALIASES` — see
+  ARCHITECTURE.md Sec.6 and docs/adr/0003-driver-convergence.md). The
+  generic loop's two plain-HTTP drivers — `openai-compatible` and
+  `anthropic-messages` (PR 3.4) — take their key per instance and are
+  the hosted BYO path; `anthropic-messages` is a first-class BYO option
+  for a tenant on Anthropic's own API, not just a workaround. Workaround
+  for a tenant that specifically wants the SDK harness: a dedicated
+  worker process per tenant.
 - Serve-mode API scrubbing is pattern-only; per-tenant known-literal
   scrubbing happens where events originate (the worker, which resolves
   the credentials — PR5).

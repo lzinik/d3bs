@@ -448,22 +448,47 @@ DEFAULT_TIMEOUT_SECONDS = 1800.0
 DEFAULT_MAX_TOKENS = 8192
 DEFAULT_PER_NODE_REQUEST_BUDGET = 60
 
+#: PR 3.4 / decision #11: ``claude-code`` is the explicit provider name
+#: for the Claude Agent SDK harness (`core/stage_runner.py`); ``anthropic``
+#: is kept as an ALIAS so the user's live setup (``llm.provider: anthropic``
+#: riding Claude Code OAuth, no API key on this machine) does not change
+#: meaning. Both route to the same driver class in
+#: ``core/drivers/build_driver`` — see its docstring for the full matrix.
+#: Exposed at module level (not just inside ``build_driver``) so every
+#: other caller that needs to recognise "this is the SDK harness, not a
+#: generic HTTP driver" — ``tenant_runtime.py``'s serve-mode refusal is
+#: the other consumer today — shares one definition instead of repeating
+#: the ``{"anthropic", "claude-code"}`` set and risking drift.
+CLAUDE_CODE_PROVIDER_ALIASES = frozenset({"anthropic", "claude-code"})
+
 
 class LLMConfig(BaseModel):
     """LLM backend configuration for d3bs.
 
-    d3bs currently targets Anthropic's Claude models (via ``claude_agent_sdk``).
-    The ``provider`` field is reserved for future backends; only ``"anthropic"``
-    is supported today.  Adding a new provider means implementing a new
-    ``LLMDriver`` — the interface is kept intentionally minimal so that the
-    orchestration layer (pipeline, hooks, sandbox) stays provider-agnostic at
-    the call-site level.
+    PR 3.4 (decision #11): the generic agent loop (`core/drivers/loop.py`)
+    is the reference runtime; ``openai-compatible`` and
+    ``anthropic-messages`` are both plain-HTTP providers of it. The
+    Claude Agent SDK harness (``claude_agent_sdk``, OAuth-backed, its own
+    native tools) stays available as an explicit opt-in provider,
+    ``claude-code`` — ``anthropic`` is kept as an alias of it so nothing
+    about an existing ``llm.provider: anthropic`` deployment changes
+    meaning. Adding a new provider means implementing a new
+    :class:`~d3bs.core.drivers.loop.WireAdapter` (for another HTTP
+    backend) or, for a fundamentally different execution model, a new
+    ``StageRunner`` — the interface is kept intentionally minimal so
+    that the orchestration layer (pipeline, hooks, sandbox) stays
+    provider-agnostic at the call-site level.
 
     Fields
     ------
     provider:
-        Which LLM backend to use. Currently only ``"anthropic"`` is supported.
-        Future: ``"azure-openai"``, ``"openai-compatible"``.
+        Which LLM backend to use — ``"claude-code"`` (the SDK harness),
+        ``"anthropic"`` (alias of ``"claude-code"``), ``"anthropic-messages"``
+        (generic-loop HTTP driver over the Anthropic Messages API), or
+        ``"openai-compatible"`` (generic-loop HTTP driver over any
+        OpenAI-style ``/chat/completions`` endpoint — OpenAI, Ollama,
+        DeepSeek, Azure, LiteLLM proxies, ...). Default ``"anthropic"``
+        preserves existing deployments' behaviour unchanged.
     model:
         Model identifier passed to the backend. Serves as the global default
         for every agent stage that doesn't declare its own ``model:`` in YAML.
@@ -480,10 +505,31 @@ class LLMConfig(BaseModel):
         proxies). Leave ``None`` for direct Anthropic API access.
     """
 
-    provider: Literal["anthropic", "openai-compatible"] = "anthropic"
+    provider: Literal[
+        "anthropic", "claude-code", "anthropic-messages", "openai-compatible"
+    ] = "anthropic"
     model: str = "claude-sonnet-5"
     api_key: str | None = None
     base_url: str | None = None
+    # PR 3.4: capability opt-ins, both OFF by default so an unconfigured
+    # LLMConfig() reproduces exactly the pre-Phase-3 wire behaviour for
+    # every provider (ARCHITECTURE.md Sec.12 vendor-neutrality: a provider
+    # may USE a capability, the loop never DEPENDS on one being set).
+    #
+    # openai_strict_schemas: ask the openai-compatible adapter to send
+    # OpenAI's `strict: true` structured-outputs tool defs. Off by
+    # default because most OpenAI-compatible gateways (Ollama included)
+    # either ignore or reject the field, and because it changes the
+    # recorder tools' "every field optional, bounce a validation failure
+    # back to the model" contract into "every field required in one
+    # call" — see `core/drivers/openai_wire.py`.
+    openai_strict_schemas: bool = False
+    # anthropic_prompt_caching: ask the anthropic-messages adapter to
+    # mark the static system prompt `cache_control: ephemeral`. Off by
+    # default: not every model/account combination supports it, and this
+    # PR ships with no Anthropic API key to verify it against the real
+    # API (see `tests/live/test_anthropic_messages.py`, env-gated).
+    anthropic_prompt_caching: bool = False
     # M3/17: per-agent-attempt LLM call budgets, applied by the drivers
     # when an AgentSpec omits its own max_iterations/timeout_seconds
     # (and by api/agents.py when a stored agent PUT omits them). See
@@ -943,13 +989,15 @@ def config_from_keyring() -> DevflowConfig:
 
     # Inject the LLM key into env if stored and not already present.
     # ANTHROPIC_API_KEY is the env var claude_agent_sdk looks for — so this
-    # Anthropic-specific hack only applies when the anthropic provider is in
-    # play; a generic-driver setup reads config/env directly and must not
-    # have an unrelated keyring key planted into its environment.
+    # Claude-Code/anthropic-alias hack (PR 3.4:
+    # CLAUDE_CODE_PROVIDER_ALIASES = {"anthropic", "claude-code"}) only
+    # applies when the SDK harness is in play; a generic-driver setup
+    # (openai-compatible, anthropic-messages) reads config/env directly and
+    # must not have an unrelated keyring key planted into its environment.
     llm_key = load_llm_key()
     if (
         llm_key
-        and os.environ.get("D3BS_LLM_PROVIDER", "anthropic") == "anthropic"
+        and os.environ.get("D3BS_LLM_PROVIDER", "anthropic") in CLAUDE_CODE_PROVIDER_ALIASES
         and not os.environ.get("ANTHROPIC_API_KEY")
         and not os.environ.get("D3BS_API_KEY")
     ):

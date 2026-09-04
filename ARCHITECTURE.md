@@ -47,10 +47,12 @@ Four pillars:
    execution, parks on timers instead of sleeping, enforces hard budgets,
    and resumes across restarts and crashes. A workflow can watch a PR for
    days through arbitrary process death.
-2. **Model-agnostic.** Agent nodes run through an injected `StageRunner`;
-   two drivers exist — the Claude SDK driver and an OpenAI-compatible
-   driver (OpenAI, Gemini, DeepSeek, Ollama, proxies). The engine and every
-   `api/` module import **no vendor AI SDK** (CI-enforced).
+2. **Model-agnostic.** Agent nodes run through an injected `StageRunner`.
+   A generic, provider-agnostic agent loop is the reference runtime, driven
+   through pluggable wire adapters — OpenAI-compatible (OpenAI, Gemini,
+   DeepSeek, Ollama, proxies) and Anthropic Messages; the Claude Agent SDK
+   harness stays available as an explicit opt-in provider (Sec.6). The
+   engine and every `api/` module import **no vendor AI SDK** (CI-enforced).
 3. **Runs anywhere.** Headless CLI, a single-user web control plane
    (`d3bs web`, SQLite), a hosted multi-tenant service (`d3bs serve` +
    `d3bs worker`, Postgres) — or **exported**: any workflow compiles to a
@@ -68,8 +70,8 @@ Four pillars:
 | Path | Responsibility |
 |---|---|
 | `src/d3bs/core/workflow/` | The platform core: `schema.py` (document models), `engine.py` (execution), `store.py` / `store_protocol.py` (SQLite backend + the store contract), `conditions.py` (edge-condition language), `refs.py` (`$trigger` / `$nodes` resolution), `trigger_map.py` (`$payload` webhook mapping), `actions.py` + `builtin_actions.py` (action registry), `scheduler.py` (wake scheduler), `work_queue.py` (queue seam). |
-| `src/d3bs/core/drivers/` | LLM drivers: `_sdk.py` (Claude SDK driver — the only place the SDK is imported), `openai_compat.py` (any OpenAI-style endpoint), `native_tools.py` (driver-side tool schemas). |
-| `src/d3bs/core/toolcore.py`, `core/tools/` | Recorder-tool tables shared by both drivers: shallow advertised schemas, deep Pydantic validation. Also `SessionTool` — caller-injected per-drive tools (the copilot's canvas-editing seam; never agent-selectable). |
+| `src/d3bs/core/drivers/` | LLM drivers: `loop.py` (the generic, provider-agnostic agent loop — the reference runtime), `openai_wire.py`/`openai_compat.py` (OpenAI-style endpoints), `anthropic_messages.py` (Anthropic Messages API), `_sdk.py` (Claude SDK harness — the only place the SDK is imported), `native_tools.py` (driver-side tool schemas). |
+| `src/d3bs/core/toolcore.py`, `core/tools/` | Recorder-tool tables shared by every driver: shallow advertised schemas, deep Pydantic validation. Also `SessionTool` — caller-injected per-drive tools (the copilot's canvas-editing seam; never agent-selectable). |
 | `src/d3bs/core/pipeline.py` | `StageSpec` / `StageResult` / the `StageRunner` callable type — the seam between orchestration and LLM execution. Drivers additionally accept constructor-injected `extra_tools` (SessionTools) for the builder path. |
 | `src/d3bs/agents/` | Built-in agent registry (`BUILTIN_AGENTS`) + Jinja2 prompt templates in `prompts/*.md`. Users edit agents in the web app: stored rows (per-tenant in hosted) shadow builtins by name; the resolver chain is stored → file overlay → builtin. |
 | `src/d3bs/core/builder.py` | AI builder v1: the flat LLM-facing IR + compiler, generate/repair loop (≤3 rounds, errors name valid alternatives), needs-setup derivation, prompt grounding. SDK-free; drives any provider through the recorder doctrine. |
@@ -408,24 +410,60 @@ written.
 
 Agent execution flows through one seam: `StageRunner =
 Callable[[StageSpec, AgentSpec | None, dict, Sandbox | None], StageResult]`
-(`core/pipeline.py`). `build_stage_runner(config)` selects a driver:
+(`core/pipeline.py`). `build_stage_runner(config)` selects a driver via
+`core/drivers/build_driver` (decision #11, PR 3.4 / docs/adr/0003):
 
-- **Claude SDK driver** (`core/drivers/_sdk.py`) — the only module that
-  imports `claude_agent_sdk`.
-- **OpenAI-compatible driver** (`core/drivers/openai_compat.py`) — plain
-  `httpx` against any OpenAI-style `/chat/completions` endpoint: OpenAI,
-  Gemini, DeepSeek, Azure, LiteLLM proxies, local Ollama.
+- **The generic agent loop** (`core/drivers/loop.py`, `AgentLoopDriver`)
+  is the REFERENCE runtime — one provider-agnostic messages/tool-call
+  state machine (recorder-tool validation bounce, native toolbox
+  dispatch, per-node HTTP request budget, usage accounting,
+  cancellation) driven through a `WireAdapter` Protocol. Two adapters
+  ship today:
+  - **OpenAI-compatible** (`core/drivers/openai_wire.py`,
+    `OpenAICompatDriver` in `core/drivers/openai_compat.py`) — plain
+    `httpx` against any OpenAI-style `/chat/completions` endpoint:
+    OpenAI, Gemini, DeepSeek, Azure, LiteLLM proxies, local Ollama.
+    `llm.provider: openai-compatible`.
+  - **Anthropic Messages** (`core/drivers/anthropic_messages.py`,
+    `AnthropicMessagesDriver`) — plain `httpx` against `POST
+    {base_url}/v1/messages` (no `anthropic` SDK dependency).
+    `llm.provider: anthropic-messages`.
+  Every adapter declares a `Capabilities` set (`strict_schemas`,
+  `parallel_tool_calls`, `max_tokens_required`, `system_as_param`); the
+  loop may USE a capability a caller opted into (e.g. the OpenAI
+  adapter's `strict_schemas` toggle changes the tool defs it builds) but
+  never DEPENDS on one being true — every adapter must work with every
+  flag false. A third HTTP provider is a new `WireAdapter`, not a new
+  loop.
+- **Claude Agent SDK harness** (`core/stage_runner.py`, `ClaudeSdkDriver`;
+  `core/drivers/_sdk.py` is the only module that imports
+  `claude_agent_sdk`) — an OAuth-backed AGENTIC harness with its own
+  native Read/Write/Edit/Glob/Grep/Bash tools, kept available as an
+  explicit OPT-IN provider, never the reference runtime.
+  `llm.provider: claude-code`; `anthropic` is kept as an ALIAS of
+  `claude-code` (one INFO line names the explicit alternative, never a
+  warning) so an existing deployment's `llm.provider: anthropic` —
+  riding Claude Code OAuth, no API key involved — does not change
+  meaning. Hosted `serve`/`worker` mode refuses this provider (both
+  names) unconditionally: `tenant_runtime.py`'s
+  `CLAUDE_CODE_PROVIDER_ALIASES` guard, because the SDK reads its key
+  from the PROCESS environment (no per-tenant key injection) and
+  because "private beta, trusted tenants" is generic-driver-only
+  (decision #1) until task-per-run isolation exists.
 
-Both drivers advertise the same **recorder tools** from shared tables
+Every driver advertises the same **recorder tools** from shared tables
 (`core/toolcore.py`): the advertised JSON schema is deliberately shallow,
 while the orchestrator validates arguments deeply with Pydantic and returns
 validation failures to the model *as tool results* to retry against. This
 "shallow schema, deep validation, bounce to repair" doctrine is what makes
 structured output portable across every provider — no vendor-specific
-strict-schema mode is load-bearing anywhere.
+strict-schema mode is load-bearing anywhere (a provider MAY offer one, as
+an opt-in capability — see `strict_schemas` above — but the doctrine
+itself never assumes one exists).
 
-Installing without the SDK extra leaves the OpenAI-compatible driver fully
-functional — CI runs the whole platform test suite in a no-SDK environment.
+Installing without the SDK extra leaves the generic loop (both adapters)
+fully functional — CI runs the whole platform test suite in a no-SDK
+environment.
 
 ---
 
