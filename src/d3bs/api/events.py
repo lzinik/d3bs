@@ -164,7 +164,9 @@ def build_snapshot(
     from .models import Execution, RunSummary
 
     return {
-        "run": RunSummary.from_row(run, live=live).model_dump(mode="json"),
+        "run": RunSummary.from_row(run, live=live, redactor=redactor).model_dump(
+            mode="json"
+        ),
         "executions": [
             Execution.from_row(r, redactor=redactor).model_dump(mode="json")
             for r in executions
