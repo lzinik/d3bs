@@ -44,9 +44,13 @@ from ..core.workflow.store_protocol import (
     RunRow,
     RunStatus,
     ScheduleRow,
+    TenantLookup,
+    VerifiedPrincipal,
+    WebhookBinding,
     WorkflowRow,
 )
 from .pg import init_pg
+from .tenants import verify_token as _verify_tenant_token
 
 __all__ = ["PostgresWorkflowStore"]
 
@@ -1365,3 +1369,116 @@ class PostgresWorkflowStore:
             name,
         )
         return row is not None
+
+    # -- TenantDirectory / ClaimableStore (PR 3.5) ----------------------
+    #
+    # The Protocol surface `api/*.py` uses instead of reaching for
+    # `self._pool()` directly — see `core/workflow/store_protocol.py`'s
+    # module-level docstring for why these exist as a separate contract
+    # from `WorkflowStore`. Callable on either an unscoped store
+    # (`app.state.base_store`/`tenant_directory` — `verify_token` and the
+    # webhook-token lookup have no tenant to scope to yet) or a scoped
+    # one (`tenant_id` is always explicit here, never `self._write_tenant()`
+    # — unlike the tenant-scoped CRUD above, these are addressed by a
+    # caller-supplied id regardless of which view they're called on).
+
+    async def verify_token(self, token: str) -> VerifiedPrincipal | None:
+        pool = await self._pool()
+        verified = await _verify_tenant_token(pool, token)
+        if verified is None:
+            return None
+        return VerifiedPrincipal(
+            tenant_id=verified.tenant_id,
+            tenant_name=verified.tenant_name,
+            key_id=verified.key_id,
+        )
+
+    async def get_tenant_by_webhook_token(self, token: str) -> TenantLookup | None:
+        pool = await self._pool()
+        row = await pool.fetchrow(
+            "SELECT tenant_id, status FROM tenants WHERE webhook_token = $1", token
+        )
+        if row is None:
+            return None
+        return TenantLookup(tenant_id=row["tenant_id"], status=row["status"])
+
+    async def webhook_token_for_tenant(self, tenant_id: str) -> str | None:
+        pool = await self._pool()
+        return await pool.fetchval(
+            "SELECT webhook_token FROM tenants WHERE tenant_id = $1", tenant_id
+        )
+
+    async def sync_webhook_binding(
+        self, tenant_id: str, *, provider: str, workflow_name: str, events: list[str]
+    ) -> None:
+        pool = await self._pool()
+        await pool.execute(
+            "INSERT INTO webhook_bindings (tenant_id, provider, workflow_name,"
+            " events_json) VALUES ($1, $2, $3, $4)"
+            " ON CONFLICT (tenant_id, provider, workflow_name)"
+            " DO UPDATE SET events_json = excluded.events_json",
+            tenant_id,
+            provider,
+            workflow_name,
+            json.dumps(events),
+        )
+        # a provider change must not leave a stale binding behind
+        await pool.execute(
+            "DELETE FROM webhook_bindings WHERE tenant_id = $1"
+            " AND workflow_name = $2 AND provider != $3",
+            tenant_id,
+            workflow_name,
+            provider,
+        )
+
+    async def delete_webhook_binding(self, tenant_id: str, workflow_name: str) -> None:
+        pool = await self._pool()
+        await pool.execute(
+            "DELETE FROM webhook_bindings WHERE tenant_id = $1 AND workflow_name = $2",
+            tenant_id,
+            workflow_name,
+        )
+
+    async def list_webhook_bindings(
+        self, tenant_id: str, provider: str
+    ) -> list[WebhookBinding]:
+        pool = await self._pool()
+        rows = await pool.fetch(
+            "SELECT workflow_name, events_json FROM webhook_bindings"
+            " WHERE tenant_id = $1 AND provider = $2",
+            tenant_id,
+            provider,
+        )
+        return [
+            WebhookBinding(workflow_name=r["workflow_name"], events=json.loads(r["events_json"]))
+            for r in rows
+        ]
+
+    # -- hosted service factories (PR 3.5) -------------------------------
+    #
+    # `api/app.py`'s `_serve_lifespan` used to grab `pool = await
+    # base_store._pool()` and construct these itself — the last place
+    # `api/` touched an asyncpg pool directly. These factories keep every
+    # asyncpg token inside `hosted/`; each shares the SAME underlying pool
+    # (`_PoolHolder` caches it), so this is a construction-site move only,
+    # not a new connection per service.
+
+    async def credential_store(self, master_keys: Sequence[str]) -> Any:
+        from .secrets import PostgresCredentialStore
+
+        return PostgresCredentialStore(await self._pool(), master_keys)
+
+    async def work_queue(self) -> Any:
+        from .queue import PostgresWorkQueue
+
+        return PostgresWorkQueue(await self._pool())
+
+    async def context_store(self) -> Any:
+        from .retrieval import PgContextStore
+
+        return PgContextStore(await self._pool())
+
+    async def billing_service(self) -> Any:
+        from .billing import BillingService
+
+        return BillingService(await self._pool())

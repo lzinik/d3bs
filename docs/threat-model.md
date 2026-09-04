@@ -70,6 +70,28 @@ one Docker socket and one `d3bs worker` process (H14's residual —
 process-level, not task-per-run, isolation; see §3.6 and
 `docs/sandbox-decision.md`).
 
+**Private beta (PR 3.5, decision #1).** The tenant-vs-tenant boundary
+above is real, but its trust assumption is deliberately narrower than
+"any signup": hosted mode has no self-service tenant creation — every
+tenant is provisioned directly by the operator (`d3bs tenant create`)
+and is assumed to be a TRUSTED party the operator has a relationship
+with, not an anonymous public signup. This is a stopgap, not a
+permanent trust model: it exists because H14's residual (tenants on one
+worker host currently share one Docker socket and one `d3bs worker`
+process — process-level, not task-per-run, isolation) means a
+compromised or malicious tenant's workflow could reach another tenant's
+sandbox given the right primitives. Two mitigations narrow that gap for
+this release: workspace-touching nodes (`needs_workspace: true`,
+`workspace.*`/`shell.run` actions — the ones that actually reach the
+Docker sandbox) are rejected by default in serve mode
+(`D3BS_SERVE_ALLOW_WORKSPACE`, `api/workflows.py` + the worker's drive-
+time double-check — see `docs/hosted.md`'s Status box and
+`docs/adr/0004-hosted-executor.md`), and the driver is restricted to the
+generic OpenAI-compatible loop (no SDK harness in serve mode —
+`docs/adr/0003-driver-convergence.md`). Neither replaces task-per-run
+isolation; both shrink the blast radius available to a tenant an
+operator chose to trust incorrectly, until H14 is closed.
+
 **Export pack in a foreign harness.** No d3bs backend is involved at
 all. The user's own AI harness (Claude Code, Codex, Gemini CLI, any
 MCP client) is *fully untrusted* from d3bs's perspective — it is not
