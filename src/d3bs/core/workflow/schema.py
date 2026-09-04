@@ -28,7 +28,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from ..config import _ENV_PATTERN, ConfigError, _read_yaml_bounded, _walk_and_expand
-from .conditions import ConditionError, compile_condition
+from . import expr as _expr_mod
+from .conditions import ConditionError, check_condition_at_load
 
 if TYPE_CHECKING:
     from .actions import Idempotency
@@ -39,7 +40,7 @@ _log = logging.getLogger(__name__)
 TERMINAL_SENTINELS = frozenset({"done", "failed", "escalated"})
 
 # Ids a node may not use: sentinels plus the condition/ref context roots.
-RESERVED_IDS = TERMINAL_SENTINELS | {"trigger", "nodes", "run", "inputs"}
+RESERVED_IDS = TERMINAL_SENTINELS | {"trigger", "nodes", "run", "inputs", "secrets"}
 
 _ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DURATION_RE = re.compile(r"^(\d+)(s|m|h|d)$")
@@ -107,6 +108,16 @@ REQUIRED_INPUT = "!required"
 #: ``map``, all of which the resolved value could reach before bind time
 #: (a prompt parameter, a condition evaluation, or a trigger input).
 SECRET_REF = re.compile(r"\$\{secret:([A-Za-z0-9_.\-]+)\}")
+
+#: PR 3.3 / decision #4 (sigil collapse): the ``secrets:`` block's
+#: reference form. Resolves through the SAME bind-time path as
+#: ``${secret:KEY}``/``${VAR}`` (``engine._resolve_bind_refs``) — a NAME
+#: declared in the doc's ``secrets:`` block, never the raw key/var
+#: itself — so it gets the identical placement restriction: only inside
+#: a node's ``with:``, never anywhere the resolved value could reach
+#: before bind time.
+SECRETS_BLOCK_REF = re.compile(r"\$secrets\.([A-Za-z_][A-Za-z0-9_]*)\b")
+_SECRET_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class WorkflowValidationError(ConfigError):
@@ -407,11 +418,15 @@ class TriggerSpec(BaseModel):
     ``webhook`` (Phase 5): bound to a provider's webhook deliveries —
     ``provider`` names the verifier (github/gitlab/jira), ``events``
     optionally filters provider event types, and ``map`` builds run
-    inputs from the delivery payload (literals or ``$payload.<path>``
-    refs; see ``trigger_map``). Every ``"!required"`` input must be
-    covered by ``map`` — statically checked, so a webhook can never hit
-    the engine's missing-inputs error at delivery time. A webhook-bound
-    workflow remains manually triggerable.
+    inputs from the delivery payload (literals or ``$trigger.payload.<path>``
+    refs — the canonical form since PR 3.3/decision #4; ``$payload.<path>``
+    still resolves but warns at load time; see ``trigger_map``). Every
+    ``"!required"`` input must be covered by ``map`` — statically
+    checked, so a webhook can never hit the engine's missing-inputs
+    error at delivery time. The RAW delivery payload is also always
+    available as ``$trigger.payload`` from edge conditions and node
+    params, not just from values explicitly listed in ``map``. A
+    webhook-bound workflow remains manually triggerable.
     ``schedule`` (Phase 5, PR 5.2): fired on a cron schedule —
     ``cron`` (a standard 5-field expression, see ``core.workflow.cron``)
     is required and must parse; ``timezone`` (default ``"UTC"``) must
@@ -473,14 +488,32 @@ class TriggerSpec(BaseModel):
         # webhook
         if not self.provider:
             raise ValueError("webhook trigger requires provider:")
-        from .trigger_map import TriggerMapError, is_payload_ref, validate_payload_ref
+        from .trigger_map import (
+            TriggerMapError,
+            is_legacy_payload_ref,
+            is_payload_ref,
+            validate_payload_ref,
+        )
 
+        legacy_map_refs: list[str] = []
         for name, value in self.map.items():
             if is_payload_ref(value):
                 try:
                     validate_payload_ref(value)
                 except TriggerMapError as exc:
                     raise ValueError(f"map.{name}: {exc}") from exc
+                if is_legacy_payload_ref(value):
+                    legacy_map_refs.append(f"{name}: {value}")
+        if legacy_map_refs:
+            # NOTE: TriggerSpec is validated standalone (no access to the
+            # parent WorkflowDoc's `workflow:` name here) — the message
+            # still names every offending map entry.
+            _log.warning(
+                "trigger.map uses the deprecated $payload.<path> form (%s); "
+                "rewrite as $trigger.payload.<path> — the legacy form will "
+                "be rejected in v0.3",
+                "; ".join(legacy_map_refs),
+            )
         uncovered = [k for k in self.required_inputs() if k not in self.map]
         if uncovered:
             raise ValueError(
@@ -529,6 +562,28 @@ class LimitsSpec(BaseModel):
         return self
 
 
+class SecretDecl(BaseModel):
+    """One entry of the document's ``secrets:`` block (PR 3.3 / decision
+    #4): a NAME (the map key) an action's ``with:`` references as
+    ``$secrets.NAME``, declared as resolving to exactly one of a tenant
+    credential (``secret: KEY``, the same KEY ``${secret:KEY}`` names) or
+    a server environment variable (``env: VAR``, same as ``${VAR}``).
+    Minimal by design — no default/fallback shape, unlike ``${VAR:-x}``;
+    a workflow that needs a default keeps using ``${VAR:-x}`` directly.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    secret: str | None = Field(default=None, min_length=1)
+    env: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _check_exactly_one(self) -> SecretDecl:
+        if bool(self.secret) == bool(self.env):
+            raise ValueError("secrets.<name> needs exactly one of secret: or env:")
+        return self
+
+
 class WorkflowDoc(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
@@ -536,6 +591,11 @@ class WorkflowDoc(BaseModel):
     version: Literal[0] = 0
     description: str = ""
     trigger: TriggerSpec = Field(default_factory=TriggerSpec)
+    # PR 3.3 / decision #4: NAME -> {secret: KEY} | {env: VAR}, referenced
+    # from a node's `with:` as `$secrets.NAME`. Resolves at bind time
+    # through the same path `${secret:KEY}`/`${VAR}` uses; see
+    # `engine._resolve_bind_refs_leaf` and SECRETS_BLOCK_REF above.
+    secrets: dict[str, SecretDecl] = Field(default_factory=dict)
     # Entry node; defaults to the first node in `nodes`.
     start: str | None = None
     nodes: list[NodeSpec] = Field(min_length=1)
@@ -586,9 +646,34 @@ class WorkflowDoc(BaseModel):
                 has_terminal_edge = True
             if edge.if_ is not None:
                 try:
-                    compile_condition(edge.if_)
+                    deprecation = check_condition_at_load(edge.if_)
                 except ConditionError as e:
                     raise ValueError(f"edge[{i}] ({edge.from_}->{edge.to}): {e}") from e
+                if deprecation:
+                    _log.warning(
+                        "workflow %r edge[%d] (%s->%s): %s",
+                        self.workflow, i, edge.from_, edge.to, deprecation,
+                    )
+                # PR 3.3: the restricted grammar is null-safe by design
+                # (a typo'd $nodes.<id> resolves to None, never raises —
+                # see expr.py's module docstring for the tradeoff) — so a
+                # typo that used to raise at RUNTIME via the Jinja
+                # sandbox's StrictUndefined would otherwise silently
+                # evaluate false forever. The whole node-id set is known
+                # here, so catch it statically instead.
+                try:
+                    restricted_ast = _expr_mod.parse(edge.if_)
+                except _expr_mod.ExprError:
+                    restricted_ast = None
+                if restricted_ast is not None:
+                    for ref_path in _expr_mod.referenced_paths(restricted_ast):
+                        parts = ref_path.split(".")
+                        if parts[0] == "$nodes" and len(parts) > 1 and parts[1] not in id_set:
+                            raise ValueError(
+                                f"edge[{i}] ({edge.from_}->{edge.to}) if: references "
+                                f"unknown node id {parts[1]!r} (declared node ids: "
+                                f"{sorted(id_set)})"
+                            )
 
         if not has_terminal_edge:
             # An un-terminable doc is a bug: limits are the backstop, not
@@ -663,22 +748,67 @@ class WorkflowDoc(BaseModel):
         # A `$` token with an unknown root can never resolve, so unlike the
         # advisory warning above this is an error: the run would fail on
         # the offending node. Params only — `trigger.map` speaks a
-        # different dialect (`$payload.*`, see trigger_map.py) and edge
-        # conditions already fail at compile_condition above.
+        # different dialect (`$payload.*`/`$trigger.payload.*`, see
+        # trigger_map.py) and edge conditions already fail at
+        # check_condition_at_load above. `$secrets.*` is also a
+        # bind-time-only dialect (never resolved via refs.py), so it is
+        # only a legal root inside `with:` — see SECRETS_BLOCK_REF and
+        # _check_reference_placement, which already rejects it anywhere
+        # else on the RAW document before we ever get here.
         typos: list[str] = []
         for n in self.nodes:
             for label, params in (
                 ("inputs", n.inputs), ("with", n.with_), ("prompt", n.prompt),
             ):
+                allowed_roots = _KNOWN_REF_ROOTS | {"secrets"} if label == "with" else _KNOWN_REF_ROOTS
                 for s in _iter_param_strings(params):
                     for root in _DOLLAR_TOKEN_RE.findall(s):
-                        if root and root not in _KNOWN_REF_ROOTS:
+                        if root and root not in allowed_roots:
                             typos.append(f"node {n.id!r} {label}: ${root}")
         if typos:
             raise ValueError(
                 "unknown `$` reference root(s) — expected $trigger, $nodes "
                 f"or $run (escape a literal as `$$`): {'; '.join(typos)}"
             )
+
+        # PR 3.3 / decision #4: secrets: block name validation + every
+        # $secrets.NAME reference inside with: must name a declared one.
+        bad_names = sorted(name for name in self.secrets if not _SECRET_NAME_RE.match(name))
+        if bad_names:
+            raise ValueError(
+                "secrets: invalid name(s) (expected [A-Za-z_][A-Za-z0-9_]*): "
+                f"{bad_names}"
+            )
+        undeclared_secrets: list[str] = []
+        for n in self.nodes:
+            for s in _iter_param_strings(n.with_):
+                for name in SECRETS_BLOCK_REF.findall(s):
+                    if name not in self.secrets:
+                        undeclared_secrets.append(f"node {n.id!r} with: $secrets.{name}")
+        if undeclared_secrets:
+            raise ValueError(
+                "$secrets.<name> reference(s) not declared in this document's "
+                f"secrets: block: {'; '.join(undeclared_secrets)}"
+            )
+        # Deprecation: ${secret:KEY}/${VAR} keep resolving (same bind-time
+        # path) but only warn-free when the doc also declares a secrets:
+        # block using the same names — a doc with NO secrets: block at
+        # all is assumed to be pre-PR-3.3 and just gets the warning.
+        if not self.secrets:
+            legacy_nodes: list[str] = []
+            for n in self.nodes:
+                for s in _iter_param_strings(n.with_):
+                    if SECRET_REF.search(s) or _ENV_PATTERN.search(s):
+                        legacy_nodes.append(n.id)
+                        break
+            if legacy_nodes:
+                _log.warning(
+                    "workflow %r uses ${secret:KEY}/${VAR} bind-time reference(s) "
+                    "in node(s) %s with no secrets: block declared; declare one "
+                    "and reference $secrets.NAME instead — the legacy form will "
+                    "be rejected in v0.3",
+                    self.workflow, sorted(set(legacy_nodes)),
+                )
         return self
 
     def node(self, node_id: str) -> NodeSpec:
@@ -803,12 +933,17 @@ REF_PLACEMENT_MSG = (
 
 
 def _contains_ref(value: Any) -> bool:
-    """True if any string leaf contains a ``${secret:...}``/``${VAR}``
-    token. Walks dicts/lists; a node's ``with:`` subtree is never passed
-    here — callers exclude it explicitly, since that is the one allowed
-    location."""
+    """True if any string leaf contains a ``${secret:...}``/``${VAR}``/
+    ``$secrets.NAME`` token (PR 3.3: the ``secrets:`` block reference
+    joins the same placement rule). Walks dicts/lists; a node's ``with:``
+    subtree is never passed here — callers exclude it explicitly, since
+    that is the one allowed location."""
     if isinstance(value, str):
-        return bool(SECRET_REF.search(value) or _ENV_PATTERN.search(value))
+        return bool(
+            SECRET_REF.search(value)
+            or _ENV_PATTERN.search(value)
+            or SECRETS_BLOCK_REF.search(value)
+        )
     if isinstance(value, dict):
         return any(_contains_ref(v) for v in value.values())
     if isinstance(value, list):
