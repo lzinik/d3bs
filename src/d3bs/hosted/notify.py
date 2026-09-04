@@ -131,7 +131,15 @@ class NotifyRelay:
         connection was down is unrecoverable, so this is the relay's
         own version of a client's ``Last-Event-ID`` replay. Best-effort:
         a lookup failure for one run must never stop the others or the
-        relay loop itself."""
+        relay loop itself.
+
+        The snapshot is built UNREDACTED: the relay reads the base,
+        unscoped store and has no request, so it cannot know which
+        tenant's known literals apply. Scrubbing happens on the request
+        path instead — ``api/runs.py`` ``stream_events`` re-scrubs every
+        relayed snapshot with its own tenant-scoped redactor before
+        yielding it (M8). Anything else that grows a taste for these
+        payloads owes them the same treatment."""
         if self._store is None:
             return
         for run_id in self._bus.live_run_ids():
