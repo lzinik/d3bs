@@ -134,6 +134,24 @@ export packs.
   (`NodeSpec` is `extra="forbid"`, and export packs stay unchanged).
   Builtin names are read-only; saving one forks it under a new name;
   a stored name shadows a builtin at read/trigger time.
+- **Revisions.** Every `PUT /api/workflows/{name}` that actually changes
+  the stored YAML text appends a numbered revision (`workflows.rev` +
+  a `workflow_revisions` row: `yaml`, `created_at`, `created_by` — the
+  caller's token id — and an optional `message`, ≤ 500 chars, from the
+  request body); a layout-only save or a no-op re-PUT bumps neither.
+  `GET /api/workflows/{name}/revisions` lists newest-first (`rev`,
+  `created_at`, `created_by`, `message`, `size_bytes` — no YAML body,
+  `?limit=&offset=` to page); `GET .../revisions/{rev}` returns one
+  revision WITH its YAML; `POST .../revisions/{rev}/restore` re-validates
+  that old YAML through the exact same path `PUT` uses (an old
+  revision that no longer validates gets PUT's own 422 shape and writes
+  nothing) and saves it as a new revision stamped
+  `message: "restore of rev N"`. History is pruned to the newest
+  `D3BS_WORKFLOW_REVISIONS_KEEP` revisions per workflow (default 200)
+  after every append, and is deleted in full when the workflow itself
+  is (`ON DELETE CASCADE`). Also available offline: `d3bs workflow
+  revisions <name>`, `revision-show <name> <rev>`, `restore <name>
+  <rev>`.
 - **Env references (H5).** A stored document may reference the server
   environment as `${VAR}`, restricted to the `D3BS_WF_` prefix and only
   inside a node's `with:` (action arguments) — any other name or

@@ -47,7 +47,7 @@ async def test_crud_round_trip_and_catalog(tmp_path: Path) -> None:
             "/api/workflows/my_watch", headers=AUTH, json={"yaml": WF_YAML}
         )
         assert resp.status_code == 200
-        assert resp.json() == {"name": "my_watch", "warnings": []}
+        assert resp.json() == {"name": "my_watch", "warnings": [], "rev": 1}
 
         listed = (await client.get("/api/workflows", headers=AUTH)).json()["workflows"]
         by_name = {i["name"]: i for i in listed}
@@ -123,6 +123,116 @@ async def test_put_rejects_invalid_docs_with_graph_errors(tmp_path: Path) -> Non
 
         # nothing got stored along the way
         assert (await client.get("/api/workflows/my_watch", headers=AUTH)).status_code == 404
+
+
+async def test_revisions_list_get_restore(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        # unknown workflow: 404 before any document exists
+        assert (
+            await client.get("/api/workflows/my_watch/revisions", headers=AUTH)
+        ).status_code == 404
+
+        resp = await client.put(
+            "/api/workflows/my_watch",
+            headers=AUTH,
+            json={"yaml": WF_YAML, "message": "first save"},
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"name": "my_watch", "warnings": [], "rev": 1}
+
+        v2 = WF_YAML + "# v2\n"
+        resp = await client.put("/api/workflows/my_watch", headers=AUTH, json={"yaml": v2})
+        assert resp.status_code == 200 and resp.json()["rev"] == 2
+
+        # identical yaml re-PUT: no new revision appended
+        resp = await client.put("/api/workflows/my_watch", headers=AUTH, json={"yaml": v2})
+        assert resp.status_code == 200 and resp.json()["rev"] == 2
+
+        got = (await client.get("/api/workflows/my_watch", headers=AUTH)).json()
+        assert got["rev"] == 2
+
+        listed = (
+            await client.get("/api/workflows/my_watch/revisions", headers=AUTH)
+        ).json()["revisions"]
+        assert [r["rev"] for r in listed] == [2, 1]  # newest first
+        assert "yaml" not in listed[0]  # list view omits the body
+        assert listed[1]["message"] == "first save"
+
+        one = (
+            await client.get("/api/workflows/my_watch/revisions/1", headers=AUTH)
+        ).json()
+        assert one == {
+            "rev": 1,
+            "yaml": WF_YAML,
+            "created_at": one["created_at"],
+            "created_by": "local",
+            "message": "first save",
+        }
+
+        assert (
+            await client.get("/api/workflows/my_watch/revisions/99", headers=AUTH)
+        ).status_code == 404
+
+        resp = await client.post(
+            "/api/workflows/my_watch/revisions/1/restore", headers=AUTH
+        )
+        assert resp.status_code == 201
+        assert resp.json() == {"rev": 3}
+        got = (await client.get("/api/workflows/my_watch", headers=AUTH)).json()
+        assert got["yaml"] == WF_YAML and got["rev"] == 3
+
+        listed = (
+            await client.get("/api/workflows/my_watch/revisions", headers=AUTH)
+        ).json()["revisions"]
+        assert listed[0]["rev"] == 3 and listed[0]["message"] == "restore of rev 1"
+
+        assert (
+            await client.post(
+                "/api/workflows/my_watch/revisions/99/restore", headers=AUTH
+            )
+        ).status_code == 404
+
+        # builtins never have stored revisions
+        assert (
+            await client.get("/api/workflows/ci_babysitter/revisions", headers=AUTH)
+        ).status_code == 404
+
+
+async def test_restore_invalid_revision_returns_422_and_creates_no_revision(
+    tmp_path: Path,
+) -> None:
+    """A revision whose document no longer validates (here: its
+    `workflow:` field no longer matches the stored name — the same
+    check `PUT` has always enforced) is refused with PUT's exact 422
+    shape, and no new revision is appended."""
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        resp = await client.put("/api/workflows/my_watch", headers=AUTH, json={"yaml": WF_YAML})
+        assert resp.status_code == 200 and resp.json()["rev"] == 1
+
+        store = app.state.runtime.store
+        bad_yaml = WF_YAML.replace("workflow: my_watch", "workflow: something_else")
+        await store._raw_execute(
+            "INSERT INTO workflow_revisions"
+            " (name, rev, yaml, created_at, created_by, message)"
+            " VALUES ('my_watch', 2, ?, datetime('now'), 'test', NULL)",
+            (bad_yaml,),
+        )
+
+        resp = await client.post(
+            "/api/workflows/my_watch/revisions/2/restore", headers=AUTH
+        )
+        assert resp.status_code == 422
+        assert "errors" in resp.json()["detail"]
+
+        listed = (
+            await client.get("/api/workflows/my_watch/revisions", headers=AUTH)
+        ).json()["revisions"]
+        # rev 2 is the bad revision inserted above (test setup, not the
+        # restore call); the failed restore itself created nothing —
+        # there is no rev 3.
+        assert [r["rev"] for r in listed] == [2, 1]
 
 
 async def test_env_expansion_lenient_validate_strict_trigger(

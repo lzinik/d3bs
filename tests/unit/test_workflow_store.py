@@ -33,7 +33,7 @@ async def test_init_idempotent_and_user_version(tmp_path: Path) -> None:
     await store.init()
     await store.close()
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
     conn.close()
     # reopen: version already set, no error
     store2 = WorkflowStore(db)
@@ -242,7 +242,7 @@ async def test_v1_db_migrates_to_current(tmp_path: Path) -> None:
     assert acquired == 1
     await store2.close()
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
     conn.close()
 
 
@@ -344,7 +344,7 @@ async def test_v1_ddl_db_migrates_forward(tmp_path: Path) -> None:
     await store.close()
 
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
     # v4 migration (PR 2.3 run cancel + Phase 2.1/2.2 owner-epoch
     # fencing/fires-as-rows) actually ran too — none of these existed
     # in the v1 DDL above, so this proves _MIGRATION_V4 applied rather
@@ -485,7 +485,7 @@ async def test_v4_db_with_edge_fires_json_migrates_to_v7(tmp_path: Path) -> None
     await store.close()
 
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
     cols = {row[1] for row in conn.execute("PRAGMA table_info(workflow_runs)").fetchall()}
     if sqlite3.sqlite_version_info >= (3, 35):
         assert "edge_fires_json" not in cols
@@ -493,6 +493,44 @@ async def test_v4_db_with_edge_fires_json_migrates_to_v7(tmp_path: Path) -> None
         # documented fallback: left in place, harmless (see
         # _apply_migration_v7's docstring) — nothing reads or writes it.
         assert "edge_fires_json" in cols
+    conn.close()
+
+
+async def test_v7_db_with_stored_workflow_migrates_to_v8_with_revision_backfill(
+    tmp_path: Path,
+) -> None:
+    """PR 5.5: a pre-existing (v7-shaped — the `workflows` table shape
+    is identical from v4 through v7, see `_V4_DDL`) database with a
+    saved workflow document backfills a synthetic rev-1 history row on
+    migration to v8 — `workflows.rev` and `workflow_revisions` both end
+    up populated for data that predates this PR, not just newly-saved
+    documents (see `_apply_migration_v8`'s docstring)."""
+    db = tmp_path / "v7.db"
+    now = datetime.now(UTC).isoformat()
+    conn = sqlite3.connect(db)
+    conn.executescript(_V4_DDL)
+    conn.execute(
+        "INSERT INTO workflows (name, yaml, created_at, updated_at) VALUES (?, ?, ?, ?)",
+        ("wf", "workflow: wf\n", now, now),
+    )
+    conn.execute("PRAGMA user_version = 7")
+    conn.commit()
+    conn.close()
+
+    store = WorkflowStore(db)
+    await store.init()
+    row = await store.get_workflow("wf")
+    assert row is not None and row.rev == 1 and row.yaml == "workflow: wf\n"
+    revisions = await store.list_revisions("wf")
+    assert len(revisions) == 1 and revisions[0].rev == 1
+    got = await store.get_revision("wf", 1)
+    assert got is not None
+    assert got.yaml == "workflow: wf\n"
+    assert got.created_by == "migration"
+    await store.close()
+
+    conn = sqlite3.connect(db)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
     conn.close()
 
 

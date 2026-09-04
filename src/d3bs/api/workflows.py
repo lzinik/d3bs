@@ -56,6 +56,10 @@ MAX_YAML_BYTES = 1_000_000
 class PutWorkflowRequest(BaseModel):
     yaml: str
     layout: dict[str, dict[str, float]] | None = None
+    #: PR 5.5: an optional note stamped on the new revision this PUT
+    #: appends (ignored when the yaml text is unchanged — see
+    #: ``WorkflowStore.put_workflow``).
+    message: str | None = Field(default=None, max_length=500)
 
 
 class PutLayoutRequest(BaseModel):
@@ -288,6 +292,7 @@ async def get_workflow(request: Request, name: str) -> dict[str, Any]:
             "layout": stored.layout,
             "warnings": warnings,
             "webhook_url": webhook_url,
+            "rev": stored.rev,
         }
     if name in BUILTIN_WORKFLOWS:
         doc = load_workflow(name)
@@ -298,21 +303,23 @@ async def get_workflow(request: Request, name: str) -> dict[str, Any]:
             "doc": _doc_json(doc),
             "layout": None,
             "warnings": [],
+            "rev": None,
         }
     raise HTTPException(status_code=404, detail=f"unknown workflow {name!r}")
 
 
-@router.put("/workflows/{name}")
-async def put_workflow(
-    request: Request, name: str, body: PutWorkflowRequest
-) -> dict[str, Any]:
-    if name in BUILTIN_WORKFLOWS:
-        raise HTTPException(
-            status_code=409,
-            detail=f"{name!r} is a builtin — fork it under a new name",
-        )
+async def _validate_for_store(
+    request: Request, name: str, yaml_text: str
+) -> tuple[WorkflowDoc, list[str]]:
+    """Shared PUT/restore (``api/revisions.py``) validation: structural
+    checks (``_validate_lenient``), the document's ``workflow:`` field
+    matching the stored ``name``, and (serve mode, webhook trigger) that
+    a provider secret is already on file. Raises ``HTTPException(422)``
+    with the same detail shape either caller has always used, on any
+    failure — restoring an old revision that no longer validates gets
+    exactly the PUT error shape, and stores nothing (PR 5.5)."""
     try:
-        doc, warnings = _validate_lenient(body.yaml, serve_mode=_serve_mode(request))
+        doc, warnings = _validate_lenient(yaml_text, serve_mode=_serve_mode(request))
     except WorkflowValidationError as exc:
         raise HTTPException(
             status_code=422,
@@ -349,10 +356,26 @@ async def put_workflow(
                     ]
                 },
             )
-    await _store(request).put_workflow(name, body.yaml, layout=body.layout)
+    return doc, warnings
+
+
+@router.put("/workflows/{name}")
+async def put_workflow(
+    request: Request, name: str, body: PutWorkflowRequest
+) -> dict[str, Any]:
+    if name in BUILTIN_WORKFLOWS:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{name!r} is a builtin — fork it under a new name",
+        )
+    doc, warnings = await _validate_for_store(request, name, body.yaml)
+    principal = request.state.principal
+    rev = await _store(request).put_workflow(
+        name, body.yaml, layout=body.layout, created_by=principal.key_id, message=body.message
+    )
     if _serve_mode(request):
         await _sync_webhook_binding(request, name, doc)
-    return {"name": name, "warnings": warnings}
+    return {"name": name, "warnings": warnings, "rev": rev}
 
 
 async def _sync_webhook_binding(request: Request, name: str, doc: WorkflowDoc) -> None:

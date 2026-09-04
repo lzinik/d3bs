@@ -125,7 +125,13 @@ class ExecRow:
 @dataclass
 class WorkflowRow:
     """A stored (user-authored) workflow document. ``yaml`` is the
-    source of truth; ``layout`` is the visual editor's position sidecar."""
+    source of truth; ``layout`` is the visual editor's position sidecar.
+
+    PR 5.5: ``rev`` is the document's CURRENT revision number — bumped
+    by ``put_workflow`` exactly when the stored ``yaml`` text changes
+    (see that method's docstring); a layout-only save or a no-op PUT
+    leaves it untouched. See ``RevisionRow``/``list_revisions``/
+    ``get_revision`` for the append-only history this counts."""
 
     name: str
     yaml: str
@@ -133,6 +139,27 @@ class WorkflowRow:
     created_at: datetime
     updated_at: datetime
     tenant_id: str = DEFAULT_TENANT
+    rev: int = 1
+
+
+@dataclass
+class RevisionRow:
+    """One saved revision of a workflow document (PR 5.5).
+
+    ``list_revisions`` returns these WITHOUT ``yaml`` (``None`` —
+    ``size_bytes`` is the cheap stand-in for a list view);
+    ``get_revision`` populates it. Rows are append-only and immutable
+    once written; ``SqliteWorkflowStore``/``PostgresWorkflowStore``
+    prune to the newest ``D3BS_WORKFLOW_REVISIONS_KEEP`` (default 200)
+    per workflow after each insert."""
+
+    name: str
+    rev: int
+    created_at: datetime
+    created_by: str | None
+    message: str | None
+    size_bytes: int
+    yaml: str | None = None
 
 
 @dataclass
@@ -419,12 +446,46 @@ class WorkflowStore(Protocol):
 
     # -- workflow documents (web CRUD) ---------------------------------
     async def put_workflow(
-        self, name: str, yaml: str, *, layout: dict[str, Any] | None = None
-    ) -> None: ...
+        self,
+        name: str,
+        yaml: str,
+        *,
+        layout: dict[str, Any] | None = None,
+        created_by: str | None = None,
+        message: str | None = None,
+    ) -> int:
+        """Upsert a stored document; returns the resulting CURRENT rev
+        (``WorkflowRow.rev`` after this call, also the newest row's
+        ``rev`` in the revision history).
+
+        A new revision is appended to the history ONLY when ``yaml``
+        differs from what is currently stored — a layout-only save
+        (``yaml`` unchanged) or a no-op re-PUT bumps neither ``rev``
+        nor the history, keeping "save without editing" from spamming
+        the log. ``created_by``/``message`` are recorded on the new
+        revision when one IS appended (ignored otherwise). Every insert
+        prunes that workflow's history to the newest
+        ``D3BS_WORKFLOW_REVISIONS_KEEP`` (default 200, floor 1) rows —
+        see ``RevisionRow``."""
+        ...
     async def put_workflow_layout(self, name: str, layout: dict[str, Any]) -> bool: ...
     async def get_workflow(self, name: str) -> WorkflowRow | None: ...
     async def list_workflows(self) -> list[WorkflowRow]: ...
-    async def delete_workflow(self, name: str) -> bool: ...
+    async def delete_workflow(self, name: str) -> bool:
+        """Deletes the document AND cascades its entire revision
+        history (foreign key, both backends — see the ``workflow_revisions``
+        table)."""
+        ...
+    async def list_revisions(
+        self, name: str, *, limit: int = 50, offset: int = 0
+    ) -> list[RevisionRow]:
+        """Newest-first history for ``name`` (``[]`` for an unknown or
+        never-revised document) — no ``yaml`` body (see ``RevisionRow``)."""
+        ...
+    async def get_revision(self, name: str, rev: int) -> RevisionRow | None:
+        """One revision, WITH its ``yaml`` body; ``None`` if ``name``/``rev``
+        does not exist."""
+        ...
 
     # -- stored agents (web CRUD; shadow builtins by name) -------------
     async def put_agent(

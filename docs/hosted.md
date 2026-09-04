@@ -404,22 +404,31 @@ The Postgres schema is versioned: numbered modules under
 `hosted/migrations/` (`_0001_baseline`, `_0002_key_rotation`,
 `_0003_run_cancel`, `_0004_owner_epoch_edge_fires`,
 `_0005_tenant_limits`, `_0006_claim_cap_index`,
-`_0007_drop_edge_fires_json`, ...), each applying one migration inside
-its own transaction, tracked in `schema_migrations (version, name,
-applied_at)`. `0001_baseline` creates the full schema for a fresh
-database; an existing database from before this framework (no
-`schema_migrations` rows, but its tables already exist) is
-bootstrapped straight to version 1 without re-running that DDL —
-`hosted/pg.py`'s module docstring has the full detection rule. New
-schema changes always ship as a NEW numbered module; nothing already
-applied to a real database is ever edited in place. `0007` is a
-worked example of that rule in the other direction — dropping a
-column: `0004` replaced `workflow_runs.edge_fires_json` (a
-denormalized JSON map) with the `edge_fires` table (one row per fired
-edge) but kept the column, unwritten, for a few releases; `0007` drops
-it (numbered past `0005`/`0006` — two other concurrent worktree
-agents' migrations landed first). `DROP COLUMN` is metadata-only in
-Postgres — cheap even on a large table.
+`_0007_drop_edge_fires_json`, `_0008_workflow_revisions`, ...), each
+applying one migration inside its own transaction, tracked in
+`schema_migrations (version, name, applied_at)`. `0001_baseline`
+creates the full schema for a fresh database; an existing database
+from before this framework (no `schema_migrations` rows, but its
+tables already exist) is bootstrapped straight to version 1 without
+re-running that DDL — `hosted/pg.py`'s module docstring has the full
+detection rule. New schema changes always ship as a NEW numbered
+module; nothing already applied to a real database is ever edited in
+place. `0007` is a worked example of that rule in the other
+direction — dropping a column: `0004` replaced
+`workflow_runs.edge_fires_json` (a denormalized JSON map) with the
+`edge_fires` table (one row per fired edge) but kept the column,
+unwritten, for a few releases; `0007` drops it (numbered past
+`0005`/`0006` — two other concurrent worktree agents' migrations
+landed first). `DROP COLUMN` is metadata-only in Postgres — cheap even
+on a large table. `0008` (PR 5.5, workflow document revisions) is the
+"new table + backfill of pre-existing rows" worked example: it adds
+`workflows.rev` and the `workflow_revisions` history table, then
+backfills a synthetic rev-1 row (`created_by = 'migration'`) for every
+`workflows` row that already existed — a document saved before this
+migration ships does not suddenly report "no history". It also carries
+its own numbering caveat around PR "5.2" (see that migration's own
+module docstring) — the same concurrent-worktree-agent renumbering
+rule as `0007`.
 
 `d3bs serve` and `d3bs worker` auto-apply pending migrations at boot
 (`D3BS_AUTO_MIGRATE=1` by default). Set `D3BS_AUTO_MIGRATE=0` to
@@ -618,6 +627,15 @@ in `lease.py`'s `_TENANT_AT_CAP_SQL`) — the worker's own global
 one worker process. `d3bs_tenant_cap_deferrals_total` counts due rows
 skipped this way (best-effort, sampled once per worker tick, not a
 transactionally-consistent count).
+
+**Workflow revision retention.** `D3BS_WORKFLOW_REVISIONS_KEEP`
+(default 200, floor 1) caps how many `workflow_revisions` rows are kept
+per workflow document — `put_workflow` prunes to the newest N after
+every revision it appends (a layout-only save or a no-op re-PUT never
+triggers a prune, since neither appends). Read fresh on each call, so
+it can be overridden per-process without a restart-sensitive cache.
+Same knob, same behavior, on both backends (`core/workflow/store.py`
+for `d3bs web`, `hosted/store.py` for `serve`/`worker`).
 
 ## Cancelling a run
 

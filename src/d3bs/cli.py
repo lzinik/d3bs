@@ -2591,6 +2591,118 @@ def workflow_status(
     sys.exit(asyncio.run(run()))
 
 
+@workflow_app.command("revisions")
+def workflow_revisions(
+    name: str = typer.Argument(..., help="Stored workflow name."),
+    db: Path | None = typer.Option(None, "--db"),
+    limit: int = typer.Option(50, "--limit"),
+) -> None:
+    """List a stored workflow's saved revisions, newest first."""
+
+    async def run() -> int:
+        from .core.workflow.store import WorkflowStore, default_db_path
+
+        store = WorkflowStore(db if db is not None else default_db_path())
+        try:
+            if await store.get_workflow(name) is None:
+                typer.secho(f"unknown workflow {name!r}", fg=typer.colors.RED, err=True)
+                return 1
+            revisions = await store.list_revisions(name, limit=limit)
+            if not revisions:
+                typer.echo("no revisions recorded")
+                return 0
+            for r in revisions:
+                by = f"  by {r.created_by}" if r.created_by else ""
+                msg = f"  {r.message}" if r.message else ""
+                typer.echo(
+                    f"  rev {r.rev:4}  {r.created_at.isoformat()}"
+                    f"  {r.size_bytes}b{by}{msg}"
+                )
+            return 0
+        finally:
+            await store.close()
+
+    sys.exit(asyncio.run(run()))
+
+
+@workflow_app.command("revision-show")
+def workflow_revision_show(
+    name: str = typer.Argument(..., help="Stored workflow name."),
+    rev: int = typer.Argument(..., help="Revision number."),
+    db: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Print one stored workflow revision's YAML."""
+
+    async def run() -> int:
+        from .core.workflow.store import WorkflowStore, default_db_path
+
+        store = WorkflowStore(db if db is not None else default_db_path())
+        try:
+            revision = await store.get_revision(name, rev)
+            if revision is None:
+                typer.secho(
+                    f"unknown revision {rev} for workflow {name!r}",
+                    fg=typer.colors.RED, err=True,
+                )
+                return 1
+            typer.echo(revision.yaml)
+            return 0
+        finally:
+            await store.close()
+
+    sys.exit(asyncio.run(run()))
+
+
+@workflow_app.command("restore")
+def workflow_restore(
+    name: str = typer.Argument(..., help="Stored workflow name."),
+    rev: int = typer.Argument(..., help="Revision number to restore."),
+    db: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Restore a stored workflow to an earlier revision (re-validated
+    first; a revision that no longer validates is refused and nothing
+    is written — same contract as the web API's restore endpoint)."""
+
+    async def run() -> int:
+        import yaml as _pyyaml
+
+        from .core.workflow.schema import WorkflowValidationError, load_workflow_doc
+        from .core.workflow.store import WorkflowStore, default_db_path
+
+        store = WorkflowStore(db if db is not None else default_db_path())
+        try:
+            revision = await store.get_revision(name, rev)
+            if revision is None or revision.yaml is None:
+                typer.secho(
+                    f"unknown revision {rev} for workflow {name!r}",
+                    fg=typer.colors.RED, err=True,
+                )
+                return 1
+            yaml_text = revision.yaml
+            try:
+                raw = _pyyaml.safe_load(yaml_text)
+                doc = load_workflow_doc(raw if isinstance(raw, dict) else {})
+            except (WorkflowValidationError, _pyyaml.YAMLError) as e:
+                typer.secho(f"rev {rev} no longer validates: {e}", fg=typer.colors.RED, err=True)
+                return 1
+            if doc.workflow != name:
+                typer.secho(
+                    f"rev {rev}'s document field workflow: {doc.workflow!r} does"
+                    f" not match {name!r}",
+                    fg=typer.colors.RED, err=True,
+                )
+                return 1
+            new_rev = await store.put_workflow(
+                name, yaml_text, created_by="cli", message=f"restore of rev {rev}"
+            )
+            typer.echo(f"restored {name} to rev {rev} (new rev {new_rev})")
+            return 0
+        finally:
+            await store.close()
+
+    sys.exit(asyncio.run(run()))
+
+
 @workflow_app.command("watch")
 def workflow_watch(
     interval: str = typer.Option("30s", "--interval", help="Poll interval (e.g. 30s, 2m)."),

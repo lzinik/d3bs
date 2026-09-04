@@ -73,6 +73,7 @@ from .store_protocol import (  # noqa: E402
     ExecStatus,
     JournalRow,
     NodeKind,
+    RevisionRow,
     RunRow,
     RunStatus,
     StoreClosedError,
@@ -86,6 +87,7 @@ __all__ = [
     "ExecStatus",
     "JournalRow",
     "NodeKind",
+    "RevisionRow",
     "RunRow",
     "RunStatus",
     "SqliteWorkflowStore",
@@ -95,7 +97,19 @@ __all__ = [
     "default_db_path",
 ]
 
-_SCHEMA_VERSION = 7
+#: NUMBERING NOTE (PR 5.5, temporary — resolve at rebase per this PR's
+#: brief): the plan pre-assigns this migration slot 9, reserving 8 for
+#: PR 5.2's cron-trigger schedule DDL (nominal merge order: 5.2 before
+#: 5.5). At the time this was authored, origin/main's latest landed
+#: SQLite version was still 7 (5.2 had not merged into this branch) —
+#: per the repo's "whichever PR merges later renumbers" rule for
+#: concurrent worktree agents (see ``_apply_migration_v7``'s hosted
+#: sibling, ``hosted/migrations/_0007_drop_edge_fires_json.py``, for
+#: the same situation worked out in practice), this migration claims
+#: the next CONTIGUOUS slot, 8, so this branch's own migration chain
+#: and test suite stay green in isolation. If 5.2 lands first at actual
+#: merge time, this file (or 5.2's) must be renumbered.
+_SCHEMA_VERSION = 8
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS workflow_runs (
@@ -150,13 +164,35 @@ CREATE TABLE IF NOT EXISTS action_journal (
 -- v2: user-authored workflow documents (web CRUD). YAML text is the
 -- stored source of truth; layout_json is the visual editor's position
 -- sidecar (never part of the document — NodeSpec is extra="forbid").
+-- v8/5.5: `rev` is the document's current revision number — see
+-- `workflow_revisions` below and `put_workflow`'s docstring.
 CREATE TABLE IF NOT EXISTS workflows (
     name        TEXT PRIMARY KEY,
     yaml        TEXT NOT NULL,
     layout_json TEXT,
+    rev         INTEGER NOT NULL DEFAULT 1,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
+
+-- v8/5.5: append-only revision history for `workflows` (PR 5.5, plan
+-- §3 item 12). One row per (name, rev) — `put_workflow` appends a row
+-- here (and bumps `workflows.rev`) exactly when the stored yaml text
+-- changes; a layout-only save or a no-op re-PUT does neither. Cascades
+-- on `workflows` delete (`ON DELETE CASCADE`, honored because
+-- `_ensure_conn` turns on `PRAGMA foreign_keys`). Pruned to the newest
+-- `D3BS_WORKFLOW_REVISIONS_KEEP` rows per workflow after each insert
+-- (see `_prune_revisions`).
+CREATE TABLE IF NOT EXISTS workflow_revisions (
+    name        TEXT NOT NULL REFERENCES workflows(name) ON DELETE CASCADE,
+    rev         INTEGER NOT NULL,
+    yaml        TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    created_by  TEXT,
+    message     TEXT,
+    PRIMARY KEY (name, rev)
+);
+CREATE INDEX IF NOT EXISTS idx_wf_revisions_name ON workflow_revisions (name, rev DESC);
 
 -- v3: stored agent definitions (web CRUD). Complete specs, not sparse
 -- overlays; a row whose name matches a builtin shadows it. parameters
@@ -337,6 +373,54 @@ def _apply_migration_v7(conn: sqlite3.Connection) -> None:
         )
 
 
+_MIGRATION_V8_REVISIONS_TABLE = """
+CREATE TABLE IF NOT EXISTS workflow_revisions (
+    name        TEXT NOT NULL REFERENCES workflows(name) ON DELETE CASCADE,
+    rev         INTEGER NOT NULL,
+    yaml        TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    created_by  TEXT,
+    message     TEXT,
+    PRIMARY KEY (name, rev)
+);
+CREATE INDEX IF NOT EXISTS idx_wf_revisions_name ON workflow_revisions (name, rev DESC);
+"""
+
+
+def _apply_migration_v8(conn: sqlite3.Connection) -> None:
+    """v8: workflow document revisions (PR 5.5, plan §3 item 12 —
+    see the numbering note on ``_SCHEMA_VERSION`` above).
+
+    Three parts, applied unconditionally/idempotently:
+
+    1. ``workflows.rev`` (new column, ``DEFAULT 1``) — SQLite has no
+       ``ADD COLUMN IF NOT EXISTS``, so guarded the same way v4 guards
+       ``owner_epoch``/``cancel_requested``: a ``PRAGMA table_info``
+       check first.
+    2. ``workflow_revisions`` (genuinely new table) — safe to
+       ``CREATE TABLE IF NOT EXISTS`` unconditionally, same reasoning
+       as v4's ``edge_fires``.
+    3. Backfill: every PRE-EXISTING ``workflows`` row gets a synthetic
+       rev-1 history row stamped ``created_by='migration'`` — a
+       database that had documents saved before this PR must not
+       suddenly report "no history" for them. ``INSERT OR IGNORE``
+       (the ``(name, rev)`` PK) makes a repeat call of this whole
+       function a no-op on the parts already applied, matching every
+       other migration step's re-run safety.
+    """
+    cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(workflows)").fetchall()
+    }
+    if "rev" not in cols:
+        conn.execute("ALTER TABLE workflows ADD COLUMN rev INTEGER NOT NULL DEFAULT 1")
+    conn.executescript(_MIGRATION_V8_REVISIONS_TABLE)
+    conn.execute(
+        "INSERT OR IGNORE INTO workflow_revisions"
+        " (name, rev, yaml, created_at, created_by, message)"
+        " SELECT name, 1, yaml, updated_at, 'migration', NULL FROM workflows"
+    )
+
+
 #: Applied in order, starting from ``version + 1``, to bring an
 #: existing database up to ``_SCHEMA_VERSION`` — see
 #: ``SqliteWorkflowStore._migrate``. A NEW schema change always adds a
@@ -357,6 +441,7 @@ _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     5: _apply_migration_v5,
     6: _apply_migration_v6,
     7: _apply_migration_v7,
+    8: _apply_migration_v8,
 }
 
 
@@ -425,7 +510,33 @@ def _workflow_from_row(row: sqlite3.Row) -> WorkflowRow:
         layout=json.loads(row["layout_json"]) if row["layout_json"] else None,
         created_at=datetime.fromisoformat(row["created_at"]),
         updated_at=datetime.fromisoformat(row["updated_at"]),
+        rev=int(row["rev"]),
     )
+
+
+def _revision_from_row(row: sqlite3.Row, *, with_yaml: bool = False) -> RevisionRow:
+    return RevisionRow(
+        name=row["name"],
+        rev=int(row["rev"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+        created_by=row["created_by"],
+        message=row["message"],
+        size_bytes=int(row["size_bytes"]),
+        yaml=row["yaml"] if with_yaml else None,
+    )
+
+
+def _revisions_keep() -> int:
+    """``D3BS_WORKFLOW_REVISIONS_KEEP`` (default 200, floor 1) — read
+    fresh on every call (not module-level) so tests can override it via
+    ``monkeypatch.setenv`` without reimporting this module (mirrors
+    ``core.config.resolve_tenant_max_concurrent_runs``)."""
+    raw = os.environ.get("D3BS_WORKFLOW_REVISIONS_KEEP", "200")
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 200
+    return max(1, n)
 
 
 def _check_epoch(conn: sqlite3.Connection, run_id: str, epoch: int) -> None:
@@ -1235,24 +1346,61 @@ class SqliteWorkflowStore:
     # ------------------------------------------------------------------
 
     async def put_workflow(
-        self, name: str, yaml: str, *, layout: dict[str, Any] | None = None
-    ) -> None:
-        """Upsert a stored document. ``layout=None`` keeps any existing
-        layout (saving YAML must not wipe editor positions)."""
+        self,
+        name: str,
+        yaml: str,
+        *,
+        layout: dict[str, Any] | None = None,
+        created_by: str | None = None,
+        message: str | None = None,
+    ) -> int:
+        """Upsert a stored document; returns the resulting current rev.
+        ``layout=None`` keeps any existing layout (saving YAML must not
+        wipe editor positions). See ``WorkflowStore.put_workflow`` for
+        the revision-append/prune contract this implements."""
 
-        def _do() -> None:
+        def _do() -> int:
+            conn = self._ensure_conn()
             now = _now()
-            self._ensure_conn().execute(
-                "INSERT INTO workflows (name, yaml, layout_json, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?)"
-                " ON CONFLICT(name) DO UPDATE SET"
-                "   yaml = excluded.yaml,"
-                "   layout_json = COALESCE(excluded.layout_json, workflows.layout_json),"
-                "   updated_at = excluded.updated_at",
-                (name, yaml, json.dumps(layout) if layout is not None else None, now, now),
-            )
+            existing = conn.execute(
+                "SELECT yaml, rev FROM workflows WHERE name = ?", (name,)
+            ).fetchone()
+            layout_json = json.dumps(layout) if layout is not None else None
+            if existing is None:
+                rev = 1
+                conn.execute(
+                    "INSERT INTO workflows"
+                    " (name, yaml, layout_json, rev, created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (name, yaml, layout_json, rev, now, now),
+                )
+                changed = True
+            else:
+                changed = existing["yaml"] != yaml
+                rev = int(existing["rev"]) + 1 if changed else int(existing["rev"])
+                conn.execute(
+                    "UPDATE workflows SET yaml = ?,"
+                    " layout_json = COALESCE(?, layout_json),"
+                    " rev = ?, updated_at = ? WHERE name = ?",
+                    (yaml, layout_json, rev, now, name),
+                )
+            if changed:
+                conn.execute(
+                    "INSERT INTO workflow_revisions"
+                    " (name, rev, yaml, created_at, created_by, message)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (name, rev, yaml, now, created_by, message),
+                )
+                keep = _revisions_keep()
+                conn.execute(
+                    "DELETE FROM workflow_revisions WHERE name = ? AND rev NOT IN ("
+                    "  SELECT rev FROM workflow_revisions WHERE name = ?"
+                    "  ORDER BY rev DESC LIMIT ?)",
+                    (name, name, keep),
+                )
+            return rev
 
-        await self._run_locked(_do)
+        return await self._run_locked(_do)
 
     async def put_workflow_layout(self, name: str, layout: dict[str, Any]) -> bool:
         def _do() -> bool:
@@ -1287,11 +1435,50 @@ class SqliteWorkflowStore:
         return await self._run_locked(_do)
 
     async def delete_workflow(self, name: str) -> bool:
+        """Cascades to ``workflow_revisions`` via the FK's
+        ``ON DELETE CASCADE`` (``PRAGMA foreign_keys`` is on for every
+        connection — see ``_ensure_conn``)."""
+
         def _do() -> bool:
             cur = self._ensure_conn().execute(
                 "DELETE FROM workflows WHERE name = ?", (name,)
             )
             return cur.rowcount > 0
+
+        return await self._run_locked(_do)
+
+    async def list_revisions(
+        self, name: str, *, limit: int = 50, offset: int = 0
+    ) -> list[RevisionRow]:
+        def _do() -> list[RevisionRow]:
+            rows = (
+                self._ensure_conn()
+                .execute(
+                    "SELECT name, rev, created_at, created_by, message,"
+                    " LENGTH(CAST(yaml AS BLOB)) AS size_bytes"
+                    " FROM workflow_revisions WHERE name = ?"
+                    " ORDER BY rev DESC LIMIT ? OFFSET ?",
+                    (name, limit, offset),
+                )
+                .fetchall()
+            )
+            return [_revision_from_row(r) for r in rows]
+
+        return await self._run_locked(_do)
+
+    async def get_revision(self, name: str, rev: int) -> RevisionRow | None:
+        def _do() -> RevisionRow | None:
+            row = (
+                self._ensure_conn()
+                .execute(
+                    "SELECT name, rev, yaml, created_at, created_by, message,"
+                    " LENGTH(CAST(yaml AS BLOB)) AS size_bytes"
+                    " FROM workflow_revisions WHERE name = ? AND rev = ?",
+                    (name, rev),
+                )
+                .fetchone()
+            )
+            return _revision_from_row(row, with_yaml=True) if row is not None else None
 
         return await self._run_locked(_do)
 
