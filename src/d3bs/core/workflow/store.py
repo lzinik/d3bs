@@ -1,7 +1,8 @@
 """Durable run/checkpoint store for the workflow engine.
 
-Connection conventions copied from ``FollowupStore`` (the one store shape
-that supports ``":memory:"`` tests): a single lazily-opened persistent
+Connection conventions copied from the legacy ``FollowupStore`` (removed
+in Phase 3; it was the one store shape that supported ``":memory:"``
+tests): a single lazily-opened persistent
 connection in autocommit mode (``isolation_level=None`` — every statement
 is a durable checkpoint), WAL, guarded by an ``asyncio.Lock``, sync work
 pushed through ``asyncio.to_thread``.

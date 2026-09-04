@@ -155,18 +155,15 @@ entries, existing image tag) are detected and skipped.
 | `d3bs tenant webhook-url <tenant>` | Print a tenant's webhook ingress URL. |
 | `d3bs auth login/status/logout` | Manage provider credentials in the OS keyring. |
 | `d3bs config-check` | Validate configuration without running anything. |
-
-### Legacy pipeline (the ticket → MR example, still supported)
-
-| Command | Purpose |
-|---|---|
-| `d3bs solve <ticket>` | Run the 6-stage ticket→MR pipeline; open an MR. |
-| `d3bs comments <mr>` | Process unresolved review comments on an MR. |
-| `d3bs run <preset> <target>` | Named mini-pipeline: `analyze`, `explore`, or `enrich-mr`. |
-| `d3bs agent run <agent>` | Invoke one built-in agent in isolation. |
-| `d3bs agents` / `d3bs pipelines` | List built-in agents / pipelines (the web app's Agents section lists AND edits them). |
+| `d3bs agents` | List built-in agents (the web app's Agents section lists AND edits them; agent nodes in graph workflows reference these). |
 | `d3bs cache status/clean` | Inspect and reclaim the clone/profile/context caches. |
-| `d3bs daemon start/status` | Legacy webhook server (superseded by `d3bs serve`). |
+
+### Legacy pipeline (deprecated, removed in v0.3)
+
+The original fixed 6-stage ticket→MR pipeline (`d3bs solve`, `d3bs run`,
+`d3bs comments`, `d3bs agent run`, `d3bs pipelines`, `d3bs daemon ...`) is
+frozen and lives under `d3bs legacy ...` — see
+[`docs/legacy-pipeline.md`](docs/legacy-pipeline.md).
 
 All commands accept `--config <path>` to point at a YAML and `-v/--verbose`
 for DEBUG logs. Use `d3bs <cmd> --help` for the full flag set. The agent
@@ -321,7 +318,7 @@ the Configuration table above).
 - [`docs/hosted.md`](docs/hosted.md) — hosted multi-tenant mode: tenancy, credentials, workers, metering.
 - [`docs/export.md`](docs/export.md) — export packs: run workflows in your own AI harness.
 - [`docs/sandbox-decision.md`](docs/sandbox-decision.md) — hosted sandbox architecture decision.
-- [`docs/legacy-pipeline.md`](docs/legacy-pipeline.md) — the original 6-stage ticket→MR engine.
+- [`docs/legacy-pipeline.md`](docs/legacy-pipeline.md) — the frozen `d3bs legacy ...` pipeline (removed in v0.3) and the migration path to graph workflows.
 - [`docs/deployment.md`](docs/deployment.md) — deployment notes (web / serve / worker; legacy daemon).
 - [`docs/soak-methodology.md`](docs/soak-methodology.md) — five-tier methodology for measuring quality, cost, and latency.
 - [`docs/threat-model.md`](docs/threat-model.md) — assets, trust boundaries, attacker set, and what each delivery mode does and does not defend against.

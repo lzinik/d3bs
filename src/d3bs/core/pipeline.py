@@ -1,9 +1,15 @@
-"""Pipeline orchestrator.
+"""Legacy pipeline orchestrator (FROZEN — removed in v0.3).
 
 Runs a fixed sequence of stages defined by a pipeline YAML. Each stage
 executes exactly one agent (or a non-LLM runner) and produces a dict of
 named outputs. Later stages can refer to earlier outputs via `$stages.*`
 references and to the triggering event via `$event.*`.
+
+Frozen per the 2026-09-04 review (decision #2): this module gets no new
+features, only the fixes needed to keep `d3bs legacy ...` working until
+removal. New work belongs in the graph workflow engine
+(`d3bs.core.workflow`, driven by `d3bs workflow ...` / `d3bs web`) — see
+`docs/legacy-pipeline.md` for the migration path.
 
 Intentional non-goals:
   - No dynamic branching beyond `skip_if`. If a workflow doesn't fit a
@@ -16,16 +22,20 @@ default runner would call `claude_agent_sdk.query()` with the agent spec's
 prompt/tools, but the pipeline treats it as an opaque async function. This
 makes the pipeline trivially testable with a fake runner that returns a
 canned dict of outputs.
+
+`StageSpec`/`StageResult`/`StageRunner`/`PipelineError`/`resolve_ref` now
+live in `core/workflow/stage.py` (the graph engine needs them too, and
+must not depend on this module) and are re-exported below so nothing
+importing them from here breaks.
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import yaml
 from jinja2 import StrictUndefined, TemplateError
@@ -36,6 +46,33 @@ from .agent_loader import AgentSpec
 from .config import ConfigError, _read_yaml_bounded, _walk_and_expand
 from .log import log_event
 from .sandbox import Sandbox
+from .workflow.stage import (
+    PipelineError,
+    RetryPolicy,
+    StageResult,
+    StageRunner,
+    StageSpec,
+    StageStatus,
+    _resolve_ref,
+    resolve_ref,
+)
+
+__all__ = [
+    "PipelineError",
+    "PipelineResult",
+    "PipelineSpec",
+    "RetryPolicy",
+    "StageResult",
+    "StageRunner",
+    "StageSpec",
+    "StageStatus",
+    "_resolve_ref",
+    "load_pipeline",
+    "load_pipeline_spec",
+    "make_runner_dispatcher",
+    "resolve_ref",
+    "run_pipeline",
+]
 
 _log = logging.getLogger(__name__)
 
@@ -43,27 +80,6 @@ _log = logging.getLogger(__name__)
 # ----------------------------------------------------------------------------
 #  Pipeline schema
 # ----------------------------------------------------------------------------
-
-
-class RetryPolicy(BaseModel):
-    max: int = 0
-    backoff: Literal["none", "linear", "exponential"] = "exponential"
-    # Terminal action when `max` is exhausted.
-    on_failure: Literal["escalate", "skip_remaining", "raise"] = "escalate"
-    # For validator-style stages: re-enter a prior stage before giving up.
-    feedback_to: str | None = None
-
-
-class StageSpec(BaseModel):
-    id: str
-    agent: str | None = None  # agent name; None means non-LLM runner
-    runner: str | None = None  # non-LLM runner name (e.g. "builtin:noop")
-    inputs: dict[str, str] = Field(default_factory=dict)
-    # Declared output keys. If the stage returns something else, we raise.
-    outputs: list[str] = Field(default_factory=list)
-    retry: RetryPolicy = Field(default_factory=RetryPolicy)
-    skip_if: str | None = None
-    needs_sandbox: bool = False
 
 
 class PipelineSpec(BaseModel):
@@ -150,24 +166,9 @@ def load_pipeline(
 
 
 # ----------------------------------------------------------------------------
-#  Stage runner contract
+#  Stage runner contract — StageResult/StageRunner/StageStatus live in
+#  core/workflow/stage.py (imported + re-exported above).
 # ----------------------------------------------------------------------------
-
-
-StageStatus = Literal["ok", "skipped", "failed", "escalated"]
-
-
-@dataclass
-class StageResult:
-    """What a stage returns. `outputs` keys must match `StageSpec.outputs`."""
-
-    status: StageStatus
-    outputs: dict[str, Any] = field(default_factory=dict)
-    error: str | None = None
-    # Number of attempts used (1 = succeeded on first try).
-    attempts: int = 1
-    # Token usage from the underlying LLM call, if available.
-    token_usage: dict[str, Any] | None = None
 
 
 @dataclass
@@ -178,13 +179,6 @@ class PipelineResult:
     status: StageStatus
     stages: dict[str, StageResult] = field(default_factory=dict)
     error: str | None = None
-
-
-# Stage runner signature: (stage, agent_spec_or_None, resolved_inputs, sandbox) → StageResult.
-StageRunner = Callable[
-    [StageSpec, AgentSpec | None, dict[str, Any], Sandbox | None],
-    Awaitable[StageResult],
-]
 
 
 def make_runner_dispatcher(
@@ -221,49 +215,9 @@ def make_runner_dispatcher(
 
 
 # ----------------------------------------------------------------------------
-#  Reference resolution
+#  Reference resolution — moved to core/workflow/stage.py; `_resolve_ref`
+#  and `resolve_ref` are re-exported at module top for backward compat.
 # ----------------------------------------------------------------------------
-
-
-_REF_PREFIX = "$"
-
-
-def _resolve_ref(ref: str, ctx: dict[str, Any]) -> Any:
-    """Resolve a `$event.foo.bar` or `$stages.x.outputs.y` reference.
-
-    References are dotted paths starting with `$`. Anything without a leading
-    `$` is returned unchanged (it's a literal).
-
-    Security: reject path parts that begin with `_` to prevent a malicious
-    pipeline YAML from reaching Python internals (e.g.
-    `$event.ticket.__class__.__mro__` exposing base classes) — the same class
-    of attack SandboxedEnvironment blocks for Jinja2, applied here for our
-    own reference resolver.
-    """
-    if not isinstance(ref, str) or not ref.startswith(_REF_PREFIX):
-        return ref
-    path = ref[len(_REF_PREFIX):]
-    parts = path.split(".")
-    for part in parts:
-        if not part or part.startswith("_"):
-            raise PipelineError(
-                f"Reference {ref!r} is invalid: underscore-prefixed or empty "
-                f"path parts are rejected (got {part!r})."
-            )
-    cur: Any = ctx
-    for i, part in enumerate(parts):
-        if isinstance(cur, dict) and part in cur:
-            cur = cur[part]
-        elif hasattr(cur, part):
-            cur = getattr(cur, part)
-        else:
-            # Build a friendly error showing how far we got.
-            got = ".".join(parts[:i]) or "<root>"
-            raise PipelineError(
-                f"Reference {ref!r} could not be resolved: "
-                f"{got} has no attribute {part!r}"
-            )
-    return cur
 
 
 def _resolve_inputs(
@@ -321,15 +275,6 @@ def _eval_skip_if(expr: str, ctx: dict[str, Any]) -> bool:
         return False
     # Fallback: any non-empty string is truthy.
     return bool(result.strip())
-
-
-# ----------------------------------------------------------------------------
-#  Errors
-# ----------------------------------------------------------------------------
-
-
-class PipelineError(RuntimeError):
-    """Any pipeline-level failure."""
 
 
 # ----------------------------------------------------------------------------

@@ -1,10 +1,18 @@
-"""Tier-1 soak: fix-typo-in-README round trip.
+"""Tier-1 soak: fix-typo-in-README round trip (LEGACY pipeline).
 
 See ``docs/soak-methodology.md`` and ``tests/soak/fixtures/tier1_typo``
 for the full fixture spec. This test runs the real ``solve_ticket``
 orchestrator end-to-end with mock providers and a stage runner that
 short-circuits the LLM SDK — the cheapest, most repeatable signal we
 can get on "did the pipeline plumbing break".
+
+Phase 3 (decision #2 — legacy freeze): this module is marked
+``@pytest.mark.legacy`` — it drives the frozen ``core.pipeline`` /
+``orchestrator.solve_ticket`` path, removed at v0.3. The engine-side
+equivalent, ``test_tier1_workflow_parity.py``, compares the graph
+engine's ``ticket_to_mr`` run against the same fixture's recorded
+expectations WITHOUT depending on this module or a live legacy run.
+Both run in nightly's soak job until v0.3; this one is then deleted.
 """
 
 from __future__ import annotations
@@ -22,6 +30,8 @@ from tests.soak.harness import (
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 BASELINES_DIR = Path(__file__).parent / "baselines"
+
+pytestmark = pytest.mark.legacy
 
 
 async def test_tier1_typo_smoke(monkeypatch: pytest.MonkeyPatch) -> None:

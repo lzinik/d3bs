@@ -27,8 +27,10 @@ Grammar:
 
 The dotted walk itself — including the security rule that rejects empty or
 ``_``-prefixed path parts (blocking ``__class__``-style escapes) — is
-delegated to :func:`d3bs.core.pipeline._resolve_ref` so there is exactly one
-implementation of the traversal in the codebase.
+delegated to :func:`d3bs.core.workflow.stage.resolve_ref` so there is
+exactly one implementation of the traversal in the codebase (the legacy
+``core.pipeline`` module re-exports the same function under its old name,
+``_resolve_ref``, for backward compatibility).
 
 On top of the flat resolver this module adds :func:`resolve_structure`,
 which recursively resolves references inside nested dicts/lists — needed
@@ -40,7 +42,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from ..pipeline import PipelineError, _resolve_ref
+from .stage import PipelineError
+from .stage import resolve_ref as _stage_resolve_ref
 
 #: a value that IS a reference (resolves to any type, dicts included).
 #: Hyphens stay legal in whole-ref segments for backward compatibility.
@@ -74,7 +77,7 @@ class WorkflowRefError(Exception):
 def resolve_ref(ref: str, ctx: dict[str, Any]) -> Any:
     """Resolve one whole-string value; non-`$` strings pass through."""
     try:
-        return _resolve_ref(ref, ctx)
+        return _stage_resolve_ref(ref, ctx)
     except PipelineError as e:
         raise WorkflowRefError(str(e)) from e
 

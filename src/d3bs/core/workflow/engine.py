@@ -35,8 +35,10 @@ Semantics (see the Phase 1 plan and docs/platform-roadmap.md §3-4):
   writes terminal status ``cancelled``.
 
 Vendor cleanliness: agent nodes execute through the injected
-``StageRunner`` callable (``core.pipeline`` type). This module must not
-import ``claude_agent_sdk`` — see ``tests/unit/test_workflow_import_clean.py``.
+``StageRunner`` callable (``core.workflow.stage`` type — shared with the
+frozen legacy pipeline, but this module must not import ``core.pipeline``
+itself). This module must not import ``claude_agent_sdk`` — see
+``tests/unit/test_workflow_import_clean.py``.
 """
 
 from __future__ import annotations
@@ -58,7 +60,6 @@ from typing import Any
 from .. import telemetry
 from ..config import DevflowConfig
 from ..log import log_event
-from ..pipeline import StageResult, StageRunner, StageSpec
 from ..sandbox import Sandbox
 from .actions import (
     ActionContext,
@@ -76,6 +77,7 @@ from .schema import (
     WorkflowDoc,
     parse_duration,
 )
+from .stage import StageResult, StageRunner, StageSpec
 from .store_protocol import (
     ACQUIRE_FROM_FRESH,
     ACQUIRE_FROM_RESUME,
