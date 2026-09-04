@@ -4,7 +4,12 @@
 ``claude_agent_sdk`` — directly or through the two modules that do
 (``core.stage_runner``, ``core.tool_server``). Agent execution enters
 through the injected ``StageRunner`` callable; the Claude driver is
-wired only in ``d3bs.workflow_runtime``.
+wired only in ``d3bs.workflow_runtime``. It also must not import
+``d3bs.core.pipeline`` — the frozen legacy pipeline (Phase 3, decision
+#2): the types the engine needs (``StageSpec``/``StageResult``/
+``StageRunner``/``PipelineError``/``resolve_ref``) live in
+``core/workflow/stage.py`` instead, and ``core.pipeline`` re-exports
+them for its own (legacy) callers.
 
 ``api/`` has a related but weaker invariant: it must not import
 ``d3bs.hosted`` *at module level* (the no-postgres unit leg would fail
@@ -36,6 +41,11 @@ FORBIDDEN = (
     "claude_agent_sdk",
     "d3bs.core.stage_runner",
     "d3bs.core.tool_server",
+    # Phase 3 legacy freeze (decision #2): the legacy pipeline is frozen
+    # and removed at v0.3. StageSpec/StageResult/StageRunner/PipelineError/
+    # resolve_ref moved to core/workflow/stage.py precisely so the engine
+    # core never needs core.pipeline again.
+    "d3bs.core.pipeline",
 )
 
 #: api/-only, module-level-only (see module docstring): lazy, function-local
@@ -96,9 +106,14 @@ def _module_level_imports_of(path: Path) -> list[str]:
     ``TYPE_CHECKING`` guard, or any other nested block. This is the
     weaker, api/-appropriate check: it lets a route handler import
     ``d3bs.hosted`` lazily (the established pattern — see api/app.py's
-    ``_serve_lifespan`` and api/auth.py's ``_verify_serve_token``) while
-    still catching an accidental module-level import that would break
-    the no-postgres unit leg at collection time.
+    ``_serve_lifespan`` and api/workflows.py's ``trigger_workflow``,
+    which imports ``hosted.dispatch`` inside the handler) while still
+    catching an accidental module-level import that would break the
+    no-postgres unit leg at collection time. PR 3.5 removed api/auth.py's
+    own lazy hosted import — auth now reaches Postgres only through
+    ``TenantDirectory.verify_token`` on ``app.state.tenant_directory``,
+    no ``d3bs.hosted`` import at all — see ``test_api_no_asyncpg_or_pool_tokens``
+    below for the stronger rule that replaced it.
     """
     import d3bs
 
@@ -116,6 +131,62 @@ def _module_level_imports_of(path: Path) -> list[str]:
             elif node.module:
                 found.append(node.module)
     return found
+
+
+#: PR 3.5: `api/` reaches Postgres only through the `TenantDirectory`/
+#: `ClaimableStore` Protocol methods on `app.state.base_store`/
+#: `tenant_directory` (`core/workflow/store_protocol.py`) — never a raw
+#: asyncpg pool. A plain TEXT scan, not AST: both tokens are banned as
+#: SUBSTRINGS anywhere in a file (comments/docstrings included), matching
+#: the brief's acceptance check verbatim (`grep -rn "asyncpg\|_pool"
+#: src/d3bs/api`).
+API_BANNED_TOKENS = ("asyncpg", "_pool")
+
+
+def _banned_token_hits(paths: list[Path], tokens: tuple[str, ...]) -> list[str]:
+    offenders: list[str] = []
+    for path in paths:
+        for lineno, line in enumerate(path.read_text().splitlines(), start=1):
+            for token in tokens:
+                if token in line:
+                    offenders.append(f"{path.name}:{lineno}: contains {token!r}")
+    return offenders
+
+
+def test_api_no_asyncpg_or_pool_tokens() -> None:
+    import d3bs
+
+    root = Path(d3bs.__file__).parent
+    api_dir = root / "api"
+    offenders = _banned_token_hits(sorted(api_dir.rglob("*.py")), API_BANNED_TOKENS)
+    assert offenders == [], (
+        "api/ must reach Postgres only through TenantDirectory/ClaimableStore "
+        f"Protocol methods, never a raw asyncpg pool: {offenders}"
+    )
+
+
+def test_api_no_asyncpg_or_pool_tokens_catches_a_reintroduced_pool_call(
+    tmp_path: Path,
+) -> None:
+    """Test the test: a negative fixture with a reintroduced ``_pool(``
+    call must fail the same scan the real api/ tree is checked against
+    above — proves the hygiene rule actually catches a regression rather
+    than vacuously passing on an api/ tree that happens to be clean today."""
+    bad = tmp_path / "bad_module.py"
+    bad.write_text(
+        "async def leak(store):\n"
+        "    pool = await store._pool()\n"
+        "    return pool\n"
+    )
+    offenders = _banned_token_hits([bad], API_BANNED_TOKENS)
+    assert offenders, "the scan must flag a reintroduced `_pool(` call"
+
+    clean = tmp_path / "clean_module.py"
+    clean.write_text(
+        "async def ok(directory):\n"
+        "    return await directory.verify_token('t')\n"
+    )
+    assert _banned_token_hits([clean], API_BANNED_TOKENS) == []
 
 
 def test_api_no_module_level_hosted_import() -> None:
@@ -150,7 +221,9 @@ def test_no_module_level_sdk_import_in_entry_chain() -> None:
 
     root = Path(d3bs.__file__).parent
     modules = [
-        root / "cli.py",
+        # PR 3.2 split the former single `cli.py` into a package — scan
+        # every module in it, not a single hardcoded file.
+        *sorted((root / "cli").glob("*.py")),
         root / "workflow_runtime.py",
         root / "orchestrator.py",
         root / "agent_runner.py",

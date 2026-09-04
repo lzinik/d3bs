@@ -418,21 +418,42 @@ d3bs workflows are durable graphs:
   `$nodes.<id>.outputs.decision`).
 - Edges connect node ids; `to` may also be a terminal sentinel: done,
   failed, escalated. At least one edge must reach a terminal. An edge
-  without `if` always fires. Conditions read run data:
-  `$trigger.<input>` and `$nodes.<id>.outputs.<key>`, e.g.
-  "$nodes.check.outputs.status | default('') == 'failed'".
+  without `if` always fires. Conditions are a small restricted
+  expression language (NOT Jinja/Python — no arithmetic, no method
+  calls): `$trigger.<path>` / `$nodes.<id>.status` /
+  `$nodes.<id>.outputs.<key>` / `$nodes.<id>.error` / `$run.<field>`
+  refs (dotted, `[n]`/`['key']` indexing); operators `== != < <= > >=
+  in not in and or not`; string/number/true/false/null literals and
+  `[a, b]` list literals; pipe filters `default(x) lower upper trim
+  length int string startswith(s) endswith(s) contains(s) matches(re)`.
+  A missing ref reads as `null`, never an error — write
+  "$nodes.check.outputs.status | default('') == 'failed'" rather than
+  assuming the key exists yet. `$nodes.<id>` must name a real node id
+  (checked at validation).
 - Cycles are allowed and must be bounded: give loop-back edges a
   `max_fires` cap.
 - Values in `params` may reference `$trigger.<input>` /
   `$nodes.<id>.outputs.<key>` or be literals; refs may also be embedded
   inside longer strings ("d3bs/$trigger.ticket_id"). $trigger, $nodes and
-  $run are the ONLY roots: a dotted $token with any other root (e.g.
-  $stages.x) is rejected at validation, so write literal text that looks
-  like a ref with a doubled dollar ("$$stages.x"). NEVER emit ${VAR} or
-  ${secret:...} references — connectors are configured separately.
+  $run are the ONLY roots there (`$secrets.NAME` too, but ONLY inside an
+  action node's `with:` — see below); a dotted $token with any other
+  root (e.g. $stages.x) is rejected at validation, so write literal text
+  that looks like a ref with a doubled dollar ("$$stages.x").
+- A webhook-triggered run's raw delivery payload is available as
+  `$trigger.payload` from any condition or param, not just from values
+  listed in `trigger_map` — e.g. "$trigger.payload.pull_request.number".
+- Credentials: NEVER emit a raw token/secret VALUE anywhere in the
+  document. To use one inside an action's `with:`, first declare it in
+  a top-level `secrets` block — `{NAME: {secret: KEY}}` (a tenant
+  credential) or `{NAME: {env: VAR}}` (a server environment variable) —
+  then reference it as `$secrets.NAME` in that action's `with:` ONLY
+  (never in a condition, `inputs:`, `description`, or `prompt:` —
+  rejected at validation). Connectors themselves are configured
+  separately; you are only ever naming which declared secret an action
+  argument uses.
 - `trigger_inputs` maps input name -> "!required" (caller must supply)
   or a default value. Webhook triggers also need `trigger_provider`,
-  `trigger_events`, and `trigger_map` (input -> $payload.<path>)
+  `trigger_events`, and `trigger_map` (input -> $trigger.payload.<path>)
   covering every required input.
 - Scheduled runs: `trigger_type schedule` + `trigger_cron` (a standard
   5-field cron expression, e.g. "0 9 * * mon-fri") — all inputs need

@@ -58,6 +58,89 @@ def test_build_driver_anthropic_returns_claude_driver() -> None:
     assert isinstance(driver, ClaudeSdkDriver)
 
 
+# ---------------------------------------------------------------------------
+#  PR 3.4 routing matrix: anthropic == claude-code (alias), anthropic-messages,
+#  openai-compatible, unknown -> ConfigError.
+# ---------------------------------------------------------------------------
+
+
+def test_build_driver_claude_code_explicit_name_same_class() -> None:
+    """'claude-code' is the explicit provider name for the SDK harness;
+    'anthropic' (tested above) is an alias of it — both routes must
+    return the SAME driver class."""
+    pytest.importorskip("claude_agent_sdk", reason="requires the d3bs[claude] extra")
+    from d3bs.core.stage_runner import ClaudeSdkDriver
+
+    driver = build_driver(DevflowConfig(llm=LLMConfig(provider="claude-code")))
+    assert isinstance(driver, ClaudeSdkDriver)
+
+
+def test_build_driver_anthropic_alias_logs_info_not_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The user's live setup is llm.provider=anthropic riding Claude Code
+    OAuth — its meaning must not change, and the suggestion to use the
+    explicit name must be a quiet INFO line, never a WARNING (must not
+    spam a healthy, working configuration)."""
+    pytest.importorskip("claude_agent_sdk", reason="requires the d3bs[claude] extra")
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="d3bs.core.drivers"):
+        build_driver(DevflowConfig(llm=LLMConfig(provider="anthropic")))
+    info_records = [r for r in caplog.records if r.name == "d3bs.core.drivers"]
+    assert any("alias" in r.message.lower() for r in info_records)
+    assert all(r.levelno <= logging.INFO for r in info_records)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="d3bs.core.drivers"):
+        build_driver(DevflowConfig(llm=LLMConfig(provider="claude-code")))
+    # the explicit name gets no alias suggestion at all
+    assert not [r for r in caplog.records if r.name == "d3bs.core.drivers"]
+
+
+def test_build_driver_anthropic_messages_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    from d3bs.core.drivers import AnthropicMessagesDriver
+
+    for var in ("ANTHROPIC_API_KEY", "D3BS_API_KEY", "D3BS_LLM_BASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "env-anthropic-key")
+    cfg = DevflowConfig(llm=LLMConfig(provider="anthropic-messages", model="claude-sonnet-5"))
+    driver = build_driver(cfg)
+    assert isinstance(driver, AnthropicMessagesDriver)
+    assert driver._base_url == "https://api.anthropic.com"
+    assert driver._api_key == "env-anthropic-key"
+    assert driver._default_model == "claude-sonnet-5"
+
+
+def test_build_driver_anthropic_messages_base_url_egress_rejected() -> None:
+    """H4: an untrusted, non-allowlisted loopback base_url is rejected at
+    construction time — no request is ever attempted."""
+    from d3bs.core.config import ConfigError
+
+    cfg = DevflowConfig(
+        llm=LLMConfig(provider="anthropic-messages", base_url="http://127.0.0.1:9/v1")
+    )
+    with pytest.raises(ConfigError, match="llm.base_url rejected"):
+        build_driver(cfg)
+
+
+def test_build_driver_unknown_provider_raises_config_error() -> None:
+    """Defensive: Literal already rejects bad values for every normal
+    caller (pydantic ValidationError at LLMConfig construction);
+    model_construct bypasses that to prove build_driver's own guard
+    fires too."""
+    from d3bs.core.config import ConfigError
+
+    llm = LLMConfig.model_construct(
+        provider="bogus-provider", model="m", api_key=None, base_url=None,
+        default_max_iterations=40, default_timeout_seconds=1800.0,
+        default_max_tokens=8192, per_node_request_budget=60,
+        openai_strict_schemas=False, anthropic_prompt_caching=False,
+    )
+    with pytest.raises(ConfigError, match="unknown llm.provider"):
+        build_driver(DevflowConfig(llm=llm))
+
+
 def test_workflow_runtime_build_stage_runner_dispatches_generic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

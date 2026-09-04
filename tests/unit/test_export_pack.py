@@ -29,6 +29,37 @@ def test_describe_condition_hints() -> None:
     assert f"`{expr}`" in describe_condition(expr)
 
 
+def test_describe_condition_restricted_ast_prose_fallback() -> None:
+    """PR 3.3: a restricted-grammar expression that matches none of the
+    canned `_PATTERNS` shapes gets an exact per-operator/per-filter
+    prose built FROM THE AST — never the generic checkpoint_read
+    pointer (that stays reserved for Jinja-only expressions)."""
+    out = describe_condition("$trigger.n > 5 and $nodes.a.status == 'ok'")
+    assert "checkpoint_read" not in out
+    assert "the run input `n` is greater than 5" in out
+    assert "node `a`'s status is 'ok'" in out
+
+    out2 = describe_condition("$trigger.s | upper == 'ABC'")
+    assert "run input `s`, uppercased is 'ABC'" in out2
+
+    out3 = describe_condition("not ($trigger.b == true)")
+    assert "not (the run input `b` is true)" in out3
+
+    out4 = describe_condition("$trigger.n in [1, 2, 3]")
+    assert "the run input `n` is one of [1, 2, 3]" in out4
+
+    out5 = describe_condition("$trigger.s | startswith('a')")
+    assert "the run input `s` starts with 'a'" in out5
+
+
+def test_describe_condition_genuinely_jinja_only_keeps_checkpoint_read_fallback() -> None:
+    # Arithmetic and a bare (non-$) ref never parse under the restricted
+    # grammar (decision #4's mandatory-$ sigil) — the fallback pointer
+    # is the best this module can do for those.
+    assert "checkpoint_read" in describe_condition("trigger.n == 5")
+    assert "checkpoint_read" in describe_condition("2 ** 10 > 0")
+
+
 # ---------------------------------------------------------------------------
 #  Runbook content
 # ---------------------------------------------------------------------------

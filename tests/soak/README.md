@@ -2,21 +2,33 @@
 
 Implements the methodology in [`docs/soak-methodology.md`](../../docs/soak-methodology.md).
 
-The harness drives the real `solve_ticket` orchestrator against
-fixture-based inputs. Mock providers replace Jira / GitLab so no
-network calls happen, and a `FakeStageRunner` short-circuits every
-LLM-backed stage so no Anthropic tokens are spent. What's left is the
-plumbing — and that's exactly what these tests are designed to catch
-regressions in.
+The harness drives fixture-based inputs through mock providers (Jira /
+GitLab — no network calls) and a `FakeStageRunner`/canned-agent-node
+setup (no Anthropic tokens spent). What's left is the plumbing — and
+that's exactly what these tests are designed to catch regressions in.
+
+Two Tier-1 tests exercise the SAME `tier1_typo` fixture through two
+different runtimes, until the legacy one is deleted at v0.3 (2026-09-04
+review, decision #2 — legacy freeze):
+
+* `test_tier1_typo.py` (`@pytest.mark.legacy`) drives the frozen
+  `orchestrator.solve_ticket` / `core.pipeline` orchestrator.
+* `test_tier1_workflow_parity.py` drives the graph engine's
+  `ticket_to_mr` workflow — the supported path. It does NOT run the
+  legacy orchestrator at all; it compares the engine run against the
+  fixture's own recorded expectations (`expected.json` structurally,
+  `baselines/tier1_typo.json` for exact-value drift on the fields that
+  mean the same thing on both runtimes).
 
 ## Layout
 
 ```
 tests/soak/
   __init__.py
-  conftest.py           # LocalSandbox, mock providers, FakeStageRunner
-  harness.py            # run_soak_fixture, assert_matches_expected, write_baseline
-  test_tier1_typo.py    # the Tier-1 test
+  conftest.py                     # LocalSandbox, mock providers, FakeStageRunner
+  harness.py                      # run_soak_fixture, assert_matches_expected, write_baseline
+  test_tier1_typo.py              # legacy Tier-1 test (@pytest.mark.legacy, removed at v0.3)
+  test_tier1_workflow_parity.py   # engine Tier-1 test (the supported path)
   fixtures/
     tier1_typo/
       README.md
@@ -33,8 +45,10 @@ tests/soak/
 pytest tests/soak/ -q
 ```
 
-Tier 1 wired into the nightly job (`.github/workflows/nightly.yml`,
-`soak-tier1`). PR CI does not gate on it — soak runs nightly only.
+Both Tier-1 tests are wired into the nightly job
+(`.github/workflows/nightly.yml`, `soak-tier1`) until v0.3, when the
+legacy one is deleted along with the rest of `core.pipeline`. PR CI does
+not gate on either — soak runs nightly only.
 
 ## Adding a new tier fixture
 

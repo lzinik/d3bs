@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import secrets as pysecrets
@@ -42,11 +43,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..api.events import EventBus, RunEventHandler, current_run_id, current_tenant_id
+from ..api.workflows import first_workspace_node, workspace_allowed
 from ..core import telemetry
 from ..core.config import resolve_master_keys, resolve_tenant_max_concurrent_runs
 from ..core.log import log_event, register_known_secrets
 from ..core.secret_scrubber import SecretRedactor
-from ..core.workflow.schema import WorkflowValidationError, load_workflow_yaml_text
+from ..core.workflow.schema import WorkflowDoc, WorkflowValidationError, load_workflow_yaml_text
 from ..core.workflow.store_protocol import ScheduleRow
 from ..core.workflow.work_queue import QueueEvent
 from ..tenant_runtime import build_tenant_runtime
@@ -369,6 +371,27 @@ class HostedWorker:
             self._active_epochs[claimed.run_id] = epoch
 
         try:
+            # PR 3.5 private-beta gate, defense in depth: a resume can
+            # reach a workspace-touching doc that was accepted (PUT'd, or
+            # dispatched from a webhook) while the operator flag was set,
+            # then parked (a timer node, a plain resume request) and
+            # resumed after the flag was turned back off. `_drive_event`
+            # (fresh runs) checks the same way; see `hosted/dispatch.py`.
+            current = await self._store.get_run(claimed.run_id)
+            if current is not None and not workspace_allowed():
+                node = first_workspace_node(
+                    WorkflowDoc.model_validate(json.loads(current.doc_json))
+                )
+                if node is not None:
+                    await self._store.set_run_status(
+                        claimed.run_id, "escalated",
+                        reason="hosted:workspace_disabled", epoch=current.owner_epoch,
+                    )
+                    log_event(
+                        _log, logging.WARNING, "worker.resume_workspace_disabled",
+                        run_id=claimed.run_id, owner=self.owner, node_id=node.id,
+                    )
+                    return
             runtime = await build_tenant_runtime(
                 claimed.tenant_id,
                 base_store=self._store,

@@ -11,7 +11,12 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-import d3bs.cli as cli_mod
+# `_build_workflow_runtime`/`_cancel_via_api` live in `d3bs.cli._workflow`
+# (PR 3.2 split `cli.py` into a package, then split platform.py's
+# `workflow *` section into its own module to stay under the
+# ~1,200-line guideline) — monkeypatch them there, where the
+# `workflow *` commands actually look the names up.
+import d3bs.cli._workflow as cli_mod
 from d3bs.cli import _parse_inputs, app
 from d3bs.core.config import DevflowConfig
 from d3bs.core.workflow.actions import ActionContext, ActionRegistry

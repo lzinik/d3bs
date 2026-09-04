@@ -1,8 +1,17 @@
-"""Unit tests for d3bs.core.pipeline with stub stage runners.
+"""Unit tests for d3bs.core.pipeline (the FROZEN legacy pipeline) with stub
+stage runners.
 
 These tests inject a fake `StageRunner` that returns canned outputs, so we
 verify the orchestrator's retry/skip/ref-resolution/escalation logic without
 any Claude calls, Docker, or network.
+
+Phase 3 (decision #2 — legacy freeze): the ref-resolution tests that used
+to live here moved to `test_workflow_stage.py` along with the code
+(`StageSpec`/`StageResult`/`PipelineError`/`resolve_ref` now live in
+`core/workflow/stage.py`). What remains here tests pipeline orchestration
+proper — retry, skip_if, feedback_to, YAML loading — which is still
+`core/pipeline.py`'s own logic, imported here via its re-exports so this
+file keeps exercising the legacy-facing import path.
 """
 
 from __future__ import annotations
@@ -20,39 +29,10 @@ from d3bs.core.pipeline import (
     StageResult,
     StageSpec,
     _eval_skip_if,
-    _resolve_ref,
     _skip_if_cache,
     load_pipeline_spec,
     run_pipeline,
 )
-from d3bs.core.providers import Ticket
-
-# ---------- reference resolution -------------------------------------------
-
-
-def test_resolve_event_ref() -> None:
-    ctx = {"event": {"ticket": {"id": "PROJ-1"}}}
-    assert _resolve_ref("$event.ticket.id", ctx) == "PROJ-1"
-
-
-def test_resolve_stages_ref() -> None:
-    ctx = {
-        "event": {},
-        "stages": {"x": {"outputs": {"y": 42}}},
-    }
-    assert _resolve_ref("$stages.x.outputs.y", ctx) == 42
-
-
-def test_resolve_literal_passes_through() -> None:
-    ctx: dict[str, Any] = {}
-    assert _resolve_ref("plain string", ctx) == "plain string"
-    assert _resolve_ref(42, ctx) == 42  # type: ignore[arg-type]
-
-
-def test_resolve_missing_ref_raises() -> None:
-    with pytest.raises(PipelineError, match="could not be resolved"):
-        _resolve_ref("$event.missing.deeper", {"event": {"x": 1}})
-
 
 # ---------- skip_if --------------------------------------------------------
 
@@ -297,13 +277,9 @@ def test_m9_skip_if_templates_cached() -> None:
 # ===========================================================================
 #  S2 (round-2 audit) — skip_if uses SandboxedEnvironment: blocks
 #  `__class__`-style attribute escape even in a Jinja2 expression
-#  S4 (round-2 audit) — pipeline $ref rejects underscore/dunder path parts
-#  (folded from test_audit_round2.py — Phase 4.4 / M22 test-file fold. This
-#  is the LEGACY pipeline's own dunder guard on `_eval_skip_if`/
-#  `_resolve_ref`; the new workflow engine has the analogous guard on its
-#  own `refs.py`/`conditions.py`, covered separately in
-#  test_workflow_refs.py / test_workflow_conditions.py / test_props_refs.py
-#  — different modules, not duplicates of these.)
+#  (folded from test_audit_round2.py — Phase 4.4 / M22 test-file fold. The
+#  sibling S4 ref-resolution dunder guard moved to test_workflow_stage.py
+#  in Phase 3, along with `_resolve_ref` itself.)
 # ===========================================================================
 
 
@@ -317,17 +293,3 @@ def test_s2_skip_if_cannot_access_dunder_attributes() -> None:
 
     with pytest.raises(PipelineError):
         _eval_skip_if("obj.__class__", {"obj": Obj()})
-
-
-def test_s4_ref_with_dunder_part_is_rejected() -> None:
-    with pytest.raises(PipelineError, match="underscore-prefixed"):
-        _resolve_ref("$event.ticket.__class__", {"event": {"ticket": Ticket(id="X", title="t")}})
-
-
-def test_s4_ref_with_single_underscore_is_rejected() -> None:
-    with pytest.raises(PipelineError, match="underscore-prefixed"):
-        _resolve_ref("$event._private", {"event": {"_private": "secret"}})
-
-
-def test_s4_normal_ref_still_resolves() -> None:
-    assert _resolve_ref("$event.ticket.id", {"event": {"ticket": {"id": "PROJ-1"}}}) == "PROJ-1"

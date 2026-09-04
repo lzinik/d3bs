@@ -153,7 +153,11 @@ async def test_webhook_to_done_run(stack: dict[str, Any]) -> None:
     scoped = app.state.base_store.scoped("acme")
     run = await scoped.get_run(result.run_id)
     assert run is not None and run.status == "done"
-    assert run.trigger == {"repo_path": "acme/web", "mr_id": 42}
+    # PR 3.3 / decision #4: trigger_map.resolve_map now always attaches
+    # the raw delivery payload too, under "payload" — that's what makes
+    # $trigger.payload.<path> resolve from conditions/params, not just
+    # from values explicitly listed in trigger.map.
+    assert run.trigger == {"repo_path": "acme/web", "mr_id": 42, "payload": body}
     execs = await scoped.list_executions(result.run_id)
     assert [(e.node_id, e.status) for e in execs] == [("check", "ok")]
 
