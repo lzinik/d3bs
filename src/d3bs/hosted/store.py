@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -54,6 +55,22 @@ from .tenants import verify_token as _verify_tenant_token
 
 __all__ = ["PostgresWorkflowStore"]
 
+_log = logging.getLogger(__name__)
+
+# H9 (fail-stopped worker never exits): graceful `Pool.close()` waits for
+# every acquired connection to be released; asyncpg 0.31's
+# `PoolConnectionHolder.release()` early-returns on `is_closed()` and the
+# `connection_lost` "closing" branch skips `Connection._cleanup()`, so a
+# connection killed mid-operation (e.g. `pg_terminate_backend` during a DB
+# outage) can leave a holder "in use" forever and `Pool.close()` waiting
+# forever. Observed as a fail-stopped worker (H9) that logged "Pool.close()
+# is taking over 60 seconds" and never exited (phase5_exit H9
+# returncode=None, 2 of 10 runs). 10s is generous for legitimately
+# in-flight statements at shutdown (the worker already drains runs for up
+# to 30s before closing) while keeping fail-stop -> exit well inside the
+# harness's 30s window.
+POOL_CLOSE_TIMEOUT_SECONDS: float = 10.0
+
 
 def _now() -> datetime:
     return datetime.now(UTC)
@@ -75,11 +92,30 @@ class _PoolHolder:
                 self._pool = pool
             return self._pool
 
-    async def close(self) -> None:
+    async def close(self, *, timeout: float = POOL_CLOSE_TIMEOUT_SECONDS) -> None:
         async with self._lock:
             if self._pool is not None:
-                await self._pool.close()
-                self._pool = None
+                try:
+                    await asyncio.wait_for(self._pool.close(), timeout)
+                except TimeoutError:
+                    _log.warning(
+                        "Pool.close() did not complete within %.1fs; terminating"
+                        " the pool. At least one connection was never released"
+                        " to its holder (asyncpg 0.31 quirk: a connection"
+                        " aborted mid-operation skips the cleanup that would"
+                        " normally free it) — see POOL_CLOSE_TIMEOUT_SECONDS.",
+                        timeout,
+                    )
+                    # asyncpg's cancelled close() already calls
+                    # self.terminate() internally on CancelledError, but call
+                    # it again defensively — terminate() is idempotent once
+                    # the pool is _closed, and we never want to rely on an
+                    # implementation detail of a library we don't own.
+                    self._pool.terminate()
+                finally:
+                    # Even an outer cancellation (SIGTERM mid-shutdown) must not
+                    # leave a terminated pool bound here for a later `get()`.
+                    self._pool = None
 
 
 def _run_from_record(r: asyncpg.Record) -> RunRow:
@@ -209,9 +245,16 @@ class PostgresWorkflowStore:
     async def init(self) -> None:
         await self._holder.get()
 
-    async def close(self) -> None:
-        """Closes the shared pool — call on the root store at shutdown."""
-        await self._holder.close()
+    async def close(self, *, timeout: float = POOL_CLOSE_TIMEOUT_SECONDS) -> None:
+        """Closes the shared pool — call on the root store at shutdown.
+
+        Bounded by ``timeout`` (default ``POOL_CLOSE_TIMEOUT_SECONDS``): a
+        graceful asyncpg ``Pool.close()`` can hang forever if a connection
+        was aborted mid-operation and its holder never got released (see
+        the ``POOL_CLOSE_TIMEOUT_SECONDS`` comment) — this ensures a
+        fail-stopped worker's shutdown always exits.
+        """
+        await self._holder.close(timeout=timeout)
 
     async def _pool(self) -> asyncpg.Pool:
         return await self._holder.get()
