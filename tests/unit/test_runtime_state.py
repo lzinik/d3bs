@@ -201,8 +201,24 @@ async def test_graph_init_explicit_limits_override_doc_defaults(graph_state: Run
 
 
 async def test_graph_record_non_eligible_node_rejected(graph_state: RunStateFile) -> None:
+    """The refusal must name a concrete recovery action (a small model
+    following it verbatim, not just being told a fact, is the point)."""
     await graph_state.init("graph_demo", inputs={"target": "t"})
-    with pytest.raises(StateError, match=r"not eligible.*eligible: \['check'\]"):
+    with pytest.raises(
+        StateError,
+        match=r"not eligible.*do not retry it.*node_id='check'.*eligible node id\(s\): \['check'\]",
+    ):
+        await graph_state.record_node("fix", "ok")
+
+
+async def test_graph_record_no_node_eligible_message_distinct(
+    graph_state: RunStateFile,
+) -> None:
+    """When NOTHING is eligible (the run already reached a terminal
+    status), the refusal says so instead of pointing at an empty list."""
+    await graph_state.init("graph_demo", inputs={"target": "t"})
+    await graph_state.record_node("check", "ok", outputs={"state": "merged"})  # -> done
+    with pytest.raises(StateError, match=r"no node is currently eligible.*terminal status"):
         await graph_state.record_node("fix", "ok")
 
 

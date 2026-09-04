@@ -285,19 +285,36 @@ class RunStateFile:
                 if breach is not None:
                     if run_status != "escalated":
                         raise StateError(
-                            f"execution budget exhausted ({breach}): the only "
-                            "accepted record now is one with "
-                            "run_status='escalated' — stop, mark the run "
-                            "escalated, and report to the user (eligible "
-                            f"nodes ignored while the budget is exhausted: "
-                            f"{eligible_now})"
+                            f"execution budget exhausted ({breach}). Call "
+                            f"checkpoint_node again with node_id={node_id!r}, "
+                            'status="escalated", run_status="escalated" — '
+                            "that is the ONLY record now accepted. Then stop "
+                            "and report to the user (eligible nodes ignored "
+                            f"while the budget is exhausted: {eligible_now})"
                         )
                     # else: an explicit escalation bypasses the eligibility
                     # gate outright — the model must always be able to stop.
                 elif node_id not in eligible_now:
+                    if eligible_now:
+                        raise StateError(
+                            f"node {node_id!r} is not eligible for "
+                            "checkpoint_node right now — do not retry it. "
+                            "Call checkpoint_node again with node_id="
+                            f"{eligible_now[0]!r} (one of the currently "
+                            f"eligible node id(s): {eligible_now}). If "
+                            "unsure which one to use or why, call "
+                            "checkpoint_next first — it reports this same "
+                            "eligible list without recording anything."
+                        )
                     raise StateError(
-                        f"node {node_id!r} is not eligible for checkpoint_node "
-                        f"right now; eligible: {eligible_now}"
+                        f"node {node_id!r} is not eligible for "
+                        "checkpoint_node right now, and no node is "
+                        "currently eligible — the run has most likely "
+                        "already reached a terminal status. Call "
+                        "checkpoint_next (or checkpoint_read) to confirm; "
+                        "if the run is done/failed/escalated, STOP calling "
+                        "checkpoint_node and report the result to the user "
+                        "instead."
                     )
 
             counts = state.setdefault("counts", {"node_executions": 0})

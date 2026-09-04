@@ -203,7 +203,9 @@ async def test_graph_mode_checkpoint_cycle_over_mcp(tmp_path: Path) -> None:
         # out-of-order: `fix` is not eligible before `check` has been recorded
         bad = await client.call_tool("checkpoint_node", {"node_id": "fix", "status": "ok"})
         assert bad.is_error
-        assert "eligible: ['check']" in _text(bad)
+        # the refusal names a concrete recovery call, not just a fact
+        assert "node_id='check'" in _text(bad)
+        assert "eligible node id(s): ['check']" in _text(bad)
 
         ok = await client.call_tool(
             "checkpoint_node",

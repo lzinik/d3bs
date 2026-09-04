@@ -287,11 +287,14 @@ def build_runbook(doc: WorkflowDoc) -> str:
         "`--workflow workflow.json`): `checkpoint_init` and every "
         "`checkpoint_node` answer with `next` (what just fired) and "
         "`eligible` (what you may record next) — do exactly those, do not "
-        "re-derive routing yourself. An out-of-order record is refused "
-        "with the eligible node(s) named in the error; call "
-        "`checkpoint_next` if you are ever unsure what to do next (it "
-        "reports the same view without recording anything — safe to call "
-        "after a crash-resume, too).",
+        "re-derive routing yourself. An out-of-order record is REFUSED "
+        "with an error naming the eligible node id(s) — when that "
+        "happens, do not retry the node you just tried: call "
+        "`checkpoint_node` again with `node_id` set to one of the named "
+        "eligible id(s) instead. Call `checkpoint_next` any time you are "
+        "unsure what to do next — it reports `{status, eligible, "
+        "last_node, budget}` without recording anything, and is always "
+        "safe to call (including right after a crash-resume).",
         "3. After every node, `checkpoint_node`. For any `nodes.*` or "
         "`trigger.*` value a rule references, consult `checkpoint_read`. A "
         "node missing from `nodes` has status `pending`.",
