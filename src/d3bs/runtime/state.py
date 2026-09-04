@@ -269,17 +269,12 @@ class RunStateFile:
 
             if guide is not None:
                 try:
-                    guide.doc.node(node_id)
+                    node_spec = guide.doc.node(node_id)
                 except KeyError:
                     raise StateError(
                         f"node {node_id!r} is not in workflow "
                         f"{state.get('workflow')!r}"
                     ) from None
-                # NOTE (PR 5.1, `type: human`): once that node type has
-                # merged, a human node's outputs.decision requirement
-                # (must be one of its `choices`) is validated here,
-                # before the record is accepted. Not present as of this
-                # PR's final rebase — see the PR description.
                 breach = self._budget_breach(state)
                 eligible_now = guide.eligible(state)
                 if breach is not None:
@@ -293,29 +288,59 @@ class RunStateFile:
                             f"while the budget is exhausted: {eligible_now})"
                         )
                     # else: an explicit escalation bypasses the eligibility
-                    # gate outright — the model must always be able to stop.
-                elif node_id not in eligible_now:
-                    if eligible_now:
+                    # gate AND the human-node outputs check below outright
+                    # — the model must always be able to force-stop.
+                else:
+                    if node_id not in eligible_now:
+                        if eligible_now:
+                            raise StateError(
+                                f"node {node_id!r} is not eligible for "
+                                "checkpoint_node right now — do not retry "
+                                "it. Call checkpoint_node again with "
+                                f"node_id={eligible_now[0]!r} (one of the "
+                                "currently eligible node id(s): "
+                                f"{eligible_now}). If unsure which one to "
+                                "use or why, call checkpoint_next first — "
+                                "it reports this same eligible list without "
+                                "recording anything."
+                            )
                         raise StateError(
                             f"node {node_id!r} is not eligible for "
-                            "checkpoint_node right now — do not retry it. "
-                            "Call checkpoint_node again with node_id="
-                            f"{eligible_now[0]!r} (one of the currently "
-                            f"eligible node id(s): {eligible_now}). If "
-                            "unsure which one to use or why, call "
-                            "checkpoint_next first — it reports this same "
-                            "eligible list without recording anything."
+                            "checkpoint_node right now, and no node is "
+                            "currently eligible — the run has most likely "
+                            "already reached a terminal status. Call "
+                            "checkpoint_next (or checkpoint_read) to "
+                            "confirm; if the run is done/failed/escalated, "
+                            "STOP calling checkpoint_node and report the "
+                            "result to the user instead."
                         )
-                    raise StateError(
-                        f"node {node_id!r} is not eligible for "
-                        "checkpoint_node right now, and no node is "
-                        "currently eligible — the run has most likely "
-                        "already reached a terminal status. Call "
-                        "checkpoint_next (or checkpoint_read) to confirm; "
-                        "if the run is done/failed/escalated, STOP calling "
-                        "checkpoint_node and report the result to the user "
-                        "instead."
-                    )
+                    # PR 5.1 (`type: human`, merged): the routing edges
+                    # read $nodes.<id>.outputs.decision — an omitted or
+                    # invalid decision would silently fall through every
+                    # edge condition as `undefined`/`None`, stalling the
+                    # run with no eligible node and no explanation. Catch
+                    # it here instead, with the same "name the exact fix"
+                    # shape as the eligibility refusals above. `"timeout"`
+                    # is accepted iff the node itself declares a
+                    # `timeout:` — mirrors `_human_node`'s runbook
+                    # rendering (export/runbook.py) and the engine's own
+                    # RESERVED_CHOICE fabrication on an unattended timeout.
+                    if node_spec.type == "human":
+                        allowed = set(node_spec.choices)
+                        if node_spec.timeout is not None:
+                            allowed.add("timeout")
+                        decision = (outputs or {}).get("decision")
+                        if decision not in allowed:
+                            raise StateError(
+                                f"human node {node_id!r} requires "
+                                f"outputs.decision to be one of {sorted(allowed)}"
+                                f"; got {decision!r}. Ask the user for "
+                                "their actual decision (per the runbook's "
+                                "STOP-and-ask instruction), then call "
+                                f"checkpoint_node again with node_id="
+                                f"{node_id!r} and a valid outputs.decision "
+                                "— do not guess or invent one."
+                            )
 
             counts = state.setdefault("counts", {"node_executions": 0})
             counts["node_executions"] = int(counts.get("node_executions", 0)) + 1
