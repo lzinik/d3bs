@@ -157,6 +157,14 @@ async def test_tick_sweeps_dead_letter_exhausted_every_cadence(
     worker._queue = _CountingQueue()  # type: ignore[assignment]
     monkeypatch.setattr("d3bs.hosted.worker.reap_expired", _noop_reap_expired)
     monkeypatch.setattr("d3bs.hosted.worker.claim_due_runs", _noop_claim_due_runs)
+    # PR 5.2: `tick()` also claims due `schedule` triggers via
+    # `self._store.claim_due_schedules(...)` — a real store method that
+    # would otherwise open a real connection to the fake DSN above (see
+    # `test_hosted_worker_unit.py`'s `_no_due_schedules` for the same fix).
+    async def _no_due_schedules(*, now: Any, limit: int) -> list[Any]:
+        return []
+
+    worker._store.claim_due_schedules = _no_due_schedules  # type: ignore[method-assign]
 
     await worker.tick()
     await worker.tick()

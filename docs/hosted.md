@@ -248,6 +248,78 @@ tenant-status checks:
   default` to use it for local dogfood, or `d3bs tenant create` a real
   tenant instead.
 
+## Schedules
+
+The `schedule` trigger (PR 5.2, plan §3 item 6): `trigger: {type:
+schedule, cron: "0 9 * * mon-fri", timezone: "America/New_York"}`.
+No `croniter` dependency (`uv.lock` is frozen) — `core/workflow/cron.py`
+is an in-house standard 5-field parser (`*`, lists, ranges, steps,
+month/day names, `@hourly|@daily|@weekly|@monthly`, Vixie
+dom/dow OR-semantics) plus a DST-safe `next_after`.
+
+- **The binding is a store row**, not hosted-only raw SQL like
+  `webhook_bindings`: `workflow_schedules` (`tenant_id, workflow_name,
+  cron, timezone, next_fire_at, last_fired_at, last_run_id, enabled,
+  updated_at`, `PRIMARY KEY (tenant_id, workflow_name)`) is on the
+  `WorkflowStore` Protocol (`sync_schedule` / `get_schedule` /
+  `list_schedules` / `delete_schedule` / `claim_due_schedules` /
+  `mark_schedule_run`), implemented identically by `d3bs web`'s SQLite
+  backend (`workflow_schedules`, schema v9) and this backend's Postgres
+  one (migration `0009_workflow_schedules`) — the self-hosted
+  `WakeScheduler` and the hosted `HostedWorker` both fire schedules
+  through the exact same store surface, just against different rows.
+  `PUT /api/workflows/{name}` syncs the binding whenever the trigger is
+  `schedule` (and deletes it otherwise); `DELETE /api/workflows/{name}`
+  cascades via `store.delete_workflow` itself, not a separate call.
+  `GET /api/workflows/{name}` echoes `schedule: {cron, timezone,
+  next_fire_at, last_fired_at, last_run_id} | null`; `GET
+  /api/schedules` lists every binding for the caller's tenant (the
+  unscoped root store sees every tenant — the worker's claim loop).
+- **The claim CAS**: read due, enabled rows (`next_fire_at <= now()`),
+  then per row — in Python, since the next fire time depends on THAT
+  row's own cron/timezone —
+
+  ```sql
+  UPDATE workflow_schedules
+  SET next_fire_at = $new_next_fire_at, last_fired_at = $now, updated_at = $now
+  WHERE tenant_id = $tenant_id AND workflow_name = $workflow_name
+    AND next_fire_at = $value_just_read
+  RETURNING *
+  ```
+
+  A concurrent claimer that read the same row loses this CAS (0 rows,
+  `RETURNING` empty) instead of double-firing — proven under REAL
+  concurrent tasks in `tests/integration/test_pg_store.py::
+  test_claim_due_schedules_concurrent_claimers_exactly_one_wins`
+  (10 racing `claim_due_schedules` calls against one due row: exactly
+  one winner). SQLite has no concurrent connections to race, but runs
+  the identical CAS shape (`store.py`'s single global lock makes the
+  "loser sees 0 rows" branch structurally unreachable there, not
+  skipped).
+- **Misfire policy**: the CAS recomputes `next_fire_at` from `now()`,
+  never from the missed occurrence — a schedule that was due hours or
+  days ago (the process was down, or capacity was full) still fires
+  exactly ONCE when finally claimed, and reschedules from the moment
+  it fires, not a backlog of every period it missed. No catch-up
+  storm, ever.
+- **`HostedWorker.tick`**: claims due schedules AFTER its event/run
+  claiming, bounded by whatever capacity (`free`) those left — an
+  over-capacity worker just leaves excess due schedules unclaimed
+  (their `next_fire_at` untouched) for a later tick or another worker,
+  never double-fires them. Per claimed row: resolve the tenant-scoped
+  stored document, the SAME managed-quota admission gate
+  `POST .../trigger` uses (`BillingService.managed_admission_error`) —
+  refused admission logs `worker.schedule_deferred` and skips creating
+  a run THIS fire (the schedule stays `enabled`, fires again next
+  time; it is never disabled by an admission refusal) — then
+  `create_leased_run(..., start_parked=True)` (parked, unleased: it
+  joins the ordinary `claim_due_runs` pool rather than being driven
+  immediately by the firing worker) and `mark_schedule_run`. Counter:
+  `d3bs_schedule_fires_total`.
+- **Multi-worker**: any number of `d3bs worker` processes can claim
+  schedules concurrently — the CAS above is the only coordination
+  needed; there is no separate lock or leader election for firing.
+
 ## OpenAPI / Swagger
 
 `docs_url`/`redoc_url`/`openapi_url` are all `None` under `d3bs serve`
@@ -404,31 +476,31 @@ The Postgres schema is versioned: numbered modules under
 `hosted/migrations/` (`_0001_baseline`, `_0002_key_rotation`,
 `_0003_run_cancel`, `_0004_owner_epoch_edge_fires`,
 `_0005_tenant_limits`, `_0006_claim_cap_index`,
-`_0007_drop_edge_fires_json`, `_0008_workflow_revisions`, ...), each
-applying one migration inside its own transaction, tracked in
-`schema_migrations (version, name, applied_at)`. `0001_baseline`
-creates the full schema for a fresh database; an existing database
-from before this framework (no `schema_migrations` rows, but its
-tables already exist) is bootstrapped straight to version 1 without
-re-running that DDL — `hosted/pg.py`'s module docstring has the full
-detection rule. New schema changes always ship as a NEW numbered
-module; nothing already applied to a real database is ever edited in
-place. `0007` is a worked example of that rule in the other
-direction — dropping a column: `0004` replaced
-`workflow_runs.edge_fires_json` (a denormalized JSON map) with the
-`edge_fires` table (one row per fired edge) but kept the column,
-unwritten, for a few releases; `0007` drops it (numbered past
-`0005`/`0006` — two other concurrent worktree agents' migrations
-landed first). `DROP COLUMN` is metadata-only in Postgres — cheap even
-on a large table. `0008` (PR 5.5, workflow document revisions) is the
-"new table + backfill of pre-existing rows" worked example: it adds
-`workflows.rev` and the `workflow_revisions` history table, then
-backfills a synthetic rev-1 row (`created_by = 'migration'`) for every
-`workflows` row that already existed — a document saved before this
-migration ships does not suddenly report "no history". It also carries
-its own numbering caveat around PR "5.2" (see that migration's own
-module docstring) — the same concurrent-worktree-agent renumbering
-rule as `0007`.
+`_0007_drop_edge_fires_json`, `_0008_workflow_revisions`,
+`_0009_workflow_schedules`, ...), each applying one migration inside
+its own transaction, tracked in `schema_migrations (version, name,
+applied_at)`. `0001_baseline` creates the full schema for a fresh
+database; an existing database from before this framework (no
+`schema_migrations` rows, but its tables already exist) is
+bootstrapped straight to version 1 without re-running that DDL —
+`hosted/pg.py`'s module docstring has the full detection rule. New
+schema changes always ship as a NEW numbered module; nothing already
+applied to a real database is ever edited in place. `0007` is a
+worked example of that rule in the other direction — dropping a
+column: `0004` replaced `workflow_runs.edge_fires_json` (a
+denormalized JSON map) with the `edge_fires` table (one row per fired
+edge) but kept the column, unwritten, for a few releases; `0007` drops
+it (numbered past `0005`/`0006` — two other concurrent worktree
+agents' migrations landed first). `DROP COLUMN` is metadata-only in
+Postgres — cheap even on a large table. `0008` (PR 5.5, workflow
+document revisions) is the "new table + backfill of pre-existing rows"
+worked example: it adds `workflows.rev` and the `workflow_revisions`
+history table, then backfills a synthetic rev-1 row (`created_by =
+'migration'`) for every `workflows` row that already existed — a
+document saved before this migration ships does not suddenly report
+"no history". `0009` (PR 5.2, the `schedule` trigger's binding table)
+renumbered around `0008` at rebase, the same concurrent-worktree-agent
+rule as `0007` — see that migration's own module docstring.
 
 `d3bs serve` and `d3bs worker` auto-apply pending migrations at boot
 (`D3BS_AUTO_MIGRATE=1` by default). Set `D3BS_AUTO_MIGRATE=0` to

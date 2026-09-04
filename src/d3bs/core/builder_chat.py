@@ -136,11 +136,15 @@ class RemoveEdgeArgs(BaseModel):
 class SetWorkflowMetaArgs(BaseModel):
     description: str | None = None
     limits: dict[str, float | int | str] | None = None
-    trigger_type: Literal["manual", "webhook"] | None = None
+    trigger_type: Literal["manual", "webhook", "schedule"] | None = None
     trigger_provider: str | None = None
     trigger_events: list[str] | None = None
     trigger_inputs: dict[str, str] | None = None
     trigger_map: dict[str, str] | None = None
+    #: schedule trigger only — a standard 5-field cron expression.
+    trigger_cron: str | None = None
+    #: schedule trigger only — an IANA zone name (default "UTC").
+    trigger_timezone: str | None = None
 
     @model_validator(mode="after")
     def _check_limits_caps(self) -> SetWorkflowMetaArgs:
@@ -504,6 +508,12 @@ class GraphSession:
         if a.trigger_map is not None:
             trigger["map"] = dict(a.trigger_map)
             trigger_changed = True
+        if a.trigger_cron is not None:
+            trigger["cron"] = a.trigger_cron
+            trigger_changed = True
+        if a.trigger_timezone is not None:
+            trigger["timezone"] = a.trigger_timezone
+            trigger_changed = True
         if trigger_changed:
             self.doc["trigger"] = trigger
             changed.append("trigger")
@@ -672,7 +682,11 @@ def build_graph_tools(session: GraphSession) -> list[SessionTool]:
             "set_workflow_meta",
             "Set document-level fields: description, limits "
             "(max_node_executions/max_duration/max_llm_calls), and the "
-            "trigger (type/provider/events/inputs with '!required'/map).",
+            "trigger (type manual|webhook|schedule; webhook needs "
+            "provider/events/map; schedule needs cron, optionally "
+            "timezone; inputs with '!required' marks a caller-supplied "
+            "one — schedule triggers reject '!required', every input "
+            "needs a default).",
             {
                 "description": str,
                 "limits": dict,
@@ -681,6 +695,8 @@ def build_graph_tools(session: GraphSession) -> list[SessionTool]:
                 "trigger_events": list,
                 "trigger_inputs": dict,
                 "trigger_map": dict,
+                "trigger_cron": str,
+                "trigger_timezone": str,
             },
             SetWorkflowMetaArgs,
             session.set_workflow_meta,

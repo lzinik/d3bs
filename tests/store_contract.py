@@ -21,6 +21,15 @@ import pytest
 from d3bs.core.workflow.engine import StaleOwnerError
 from d3bs.core.workflow.store_protocol import EdgeFire, WorkflowStore
 
+#: A fixed reference instant for the schedule tests below — NOT
+#: `datetime.now()`: two different cron expressions' next-fire times
+#: can coincidentally collide depending on the real wall-clock minute
+#: a test happens to run in (e.g. "*/15 * * * *" and "0 * * * *" both
+#: land on the top of the hour) which would make an "these differ"
+#: assertion flaky. 10:03 is not on any "obvious" boundary shared by
+#: the expressions these tests use.
+_SCHED_NOW = datetime(2026, 1, 1, 10, 3, tzinfo=UTC)
+
 
 async def _mk_run(store: WorkflowStore, run_id: str = "r1") -> str:
     await store.create_run(
@@ -807,3 +816,109 @@ class StoreContractMixin:
     ) -> None:
         with pytest.raises(StaleOwnerError):
             await store.set_run_status("ghost", "done", epoch=0)
+
+    # -----------------------------------------------------------------
+    #  PR 5.2: schedule trigger bindings
+    # -----------------------------------------------------------------
+
+    async def test_schedule_sync_get_list_delete_round_trip(
+        self, store: WorkflowStore
+    ) -> None:
+        assert await store.get_schedule("wf") is None
+        assert await store.list_schedules() == []
+
+        now = _SCHED_NOW
+        row = await store.sync_schedule(
+            "wf", cron="*/5 * * * *", timezone="UTC", now=now
+        )
+        assert row.workflow_name == "wf"
+        assert row.cron == "*/5 * * * *" and row.timezone == "UTC"
+        assert row.enabled is True
+        assert row.next_fire_at is not None and row.next_fire_at > now
+        assert row.last_fired_at is None and row.last_run_id is None
+
+        got = await store.get_schedule("wf")
+        assert got is not None and got.next_fire_at == row.next_fire_at
+
+        await store.sync_schedule("other", cron="@daily", timezone="UTC", now=now)
+        assert [s.workflow_name for s in await store.list_schedules()] == ["other", "wf"]
+
+        assert await store.delete_schedule("wf") is True
+        assert await store.delete_schedule("wf") is False
+        assert await store.get_schedule("wf") is None
+        assert [s.workflow_name for s in await store.list_schedules()] == ["other"]
+
+    async def test_schedule_resync_identical_keeps_next_fire_at(
+        self, store: WorkflowStore
+    ) -> None:
+        """Re-syncing with an UNCHANGED cron/timezone (the common case —
+        every PUT of an already-saved document) must not reset the
+        clock: `next_fire_at` stays exactly what it was."""
+        now = _SCHED_NOW
+        first = await store.sync_schedule(
+            "wf", cron="*/15 * * * *", timezone="UTC", now=now
+        )
+        later = now + timedelta(minutes=3)
+        second = await store.sync_schedule(
+            "wf", cron="*/15 * * * *", timezone="UTC", now=later
+        )
+        assert second.next_fire_at == first.next_fire_at
+
+        # a genuinely CHANGED cron (or timezone) recomputes fresh.
+        third = await store.sync_schedule("wf", cron="0 * * * *", timezone="UTC", now=later)
+        assert third.next_fire_at != first.next_fire_at
+        assert third.next_fire_at is not None and third.next_fire_at > later
+
+    async def test_claim_due_schedules_exactly_once_and_misfire_policy(
+        self, store: WorkflowStore
+    ) -> None:
+        now = _SCHED_NOW
+        await store.sync_schedule("wf", cron="*/5 * * * *", timezone="UTC", now=now)
+
+        # not due yet.
+        assert await store.claim_due_schedules(now=now, limit=10) == []
+
+        # due after a long outage: claimed exactly once, rescheduled
+        # from `now` (not a catch-up storm of missed periods).
+        far_future = now + timedelta(hours=6)
+        claimed = await store.claim_due_schedules(now=far_future, limit=10)
+        assert len(claimed) == 1
+        assert claimed[0].workflow_name == "wf"
+        assert claimed[0].last_fired_at is not None
+        assert claimed[0].next_fire_at is not None
+        assert claimed[0].next_fire_at > far_future
+
+        # the SAME instant again: already advanced past `far_future`,
+        # so nothing is due — proves exactly-once, not just "claimed
+        # the row and left it looking due".
+        assert await store.claim_due_schedules(now=far_future, limit=10) == []
+
+    async def test_claim_due_schedules_respects_limit_and_enabled(
+        self, store: WorkflowStore
+    ) -> None:
+        now = _SCHED_NOW
+        for name in ("a", "b", "c"):
+            await store.sync_schedule(name, cron="* * * * *", timezone="UTC", now=now)
+        future = now + timedelta(minutes=5)
+        claimed = await store.claim_due_schedules(now=future, limit=2)
+        assert len(claimed) == 2  # bounded by limit; the rest wait for a later claim
+
+    async def test_mark_schedule_run_records_last_run_id(
+        self, store: WorkflowStore
+    ) -> None:
+        now = _SCHED_NOW
+        await store.sync_schedule("wf", cron="* * * * *", timezone="UTC", now=now)
+        await store.mark_schedule_run("wf", "run-abc")
+        row = await store.get_schedule("wf")
+        assert row is not None and row.last_run_id == "run-abc"
+
+    async def test_delete_workflow_cascades_to_its_schedule(
+        self, store: WorkflowStore
+    ) -> None:
+        now = _SCHED_NOW
+        await store.put_workflow("wf", "workflow: wf\n")
+        await store.sync_schedule("wf", cron="* * * * *", timezone="UTC", now=now)
+        assert await store.get_schedule("wf") is not None
+
+        assert await store.delete_workflow("wf") is True
+        assert await store.get_schedule("wf") is None

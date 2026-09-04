@@ -2832,6 +2832,38 @@ def workflow_restore(
     sys.exit(asyncio.run(run()))
 
 
+@workflow_app.command("schedules")
+def workflow_schedules(
+    db: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """List `schedule` trigger bindings (PR 5.2): name, cron, tz, next
+    fire, last fire, last run id. `d3bs workflow watch` (or `d3bs web`)
+    is what actually fires them — this only shows the projection."""
+
+    async def run() -> int:
+        from .core.workflow.store import WorkflowStore, default_db_path
+
+        store = WorkflowStore(db if db is not None else default_db_path())
+        try:
+            schedules = await store.list_schedules()
+            if not schedules:
+                typer.echo("no schedule trigger bindings")
+                return 0
+            for s in schedules:
+                next_fire = s.next_fire_at.isoformat() if s.next_fire_at else "-"
+                last_fire = s.last_fired_at.isoformat() if s.last_fired_at else "-"
+                last_run = s.last_run_id or "-"
+                typer.echo(
+                    f"  {s.workflow_name:20} {s.cron:16} {s.timezone:20}"
+                    f" next {next_fire:26} last {last_fire:26} run {last_run}"
+                )
+            return 0
+        finally:
+            await store.close()
+
+    sys.exit(asyncio.run(run()))
+
+
 @workflow_app.command("watch")
 def workflow_watch(
     interval: str = typer.Option("30s", "--interval", help="Poll interval (e.g. 30s, 2m)."),
@@ -2842,7 +2874,9 @@ def workflow_watch(
     verbose: bool = typer.Option(False, "--verbose", "-v"),
     log_format: str = typer.Option("text", "--log-format", envvar="D3BS_LOG_FORMAT"),
 ) -> None:
-    """Foreground scheduler: wake due parked runs until interrupted."""
+    """Foreground scheduler: wake due parked runs AND fire due
+    `schedule` (cron) trigger bindings until interrupted — see `d3bs
+    workflow schedules` for the current binding list."""
     _setup_logging(verbose, log_format)
     from .core.config import ConfigError
 
@@ -2874,7 +2908,10 @@ def workflow_watch(
                 resumed = await scheduler.tick()
                 typer.echo(f"tick: resumed {resumed} run(s)")
                 return 0
-            typer.echo(f"watching for due runs every {interval} (Ctrl-C to stop)")
+            typer.echo(
+                f"watching for due runs and cron schedules every {interval}"
+                " (Ctrl-C to stop)"
+            )
             await scheduler.run_forever()
             return 0
         except KeyboardInterrupt:

@@ -33,6 +33,12 @@ export packs.
   CLI (`d3bs workflow status`, `run` from another terminal) is not
   blocked but not recommended while the server is up; the store's
   `busy_timeout` makes casual reads safe.
+- **`schedule` triggers** (PR 5.2): the SAME in-process wake scheduler
+  also fires due `schedule` (cron) trigger bindings — no separate
+  process. `d3bs workflow schedules` lists the current binding
+  projection (name, cron, tz, next/last fire, last run id); see
+  `docs/hosted.md`'s Schedules section for the claim CAS and misfire
+  policy, identical on this SQLite backend.
 - **Auth.** Two credential shapes, both bearer tokens, both checked by
   `api/auth.py::require_token`. The **bootstrap file token** is
   generated on first start, stored 0600 next to the workflow DB

@@ -275,6 +275,36 @@ def test_set_workflow_meta_and_provider_check() -> None:
     assert "bitbucket" in msg and "github" in msg  # alternatives
 
 
+def test_set_workflow_meta_schedule_trigger() -> None:
+    """PR 5.2: the copilot can set a `schedule` trigger (cron/timezone),
+    and validate_graph surfaces schema.py's own errors (bad cron,
+    `!required` input) the same way node/edge mutations already do."""
+    s = _session()
+    from d3bs.core.builder_chat import SetWorkflowMetaArgs
+
+    msg = s.set_workflow_meta(
+        SetWorkflowMetaArgs(
+            trigger_type="schedule",
+            trigger_cron="0 9 * * mon-fri",
+            trigger_timezone="America/New_York",
+        )
+    )
+    assert "trigger" in msg
+    assert s.doc["trigger"] == {
+        "type": "schedule",
+        "cron": "0 9 * * mon-fri",
+        "timezone": "America/New_York",
+        "inputs": {"mr_id": "!required"},  # unchanged by this mutation
+    }
+    # the doc is now invalid (schedule + '!required' input) — surfaced
+    # by validate_graph, not silently accepted.
+    assert s.validate_graph() != "Document is valid."
+
+    # fix it: default the input, and confirm the doc becomes valid.
+    s.set_workflow_meta(SetWorkflowMetaArgs(trigger_inputs={"mr_id": "1"}))
+    assert s.validate_graph() == "Document is valid."
+
+
 # ---------------------------------------------------------------------------
 #  M2: the copilot's own tool-argument models enforce the same numeric
 #  ceilings as the workflow schema, with a repair-bounce message — a

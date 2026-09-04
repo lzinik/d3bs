@@ -99,6 +99,93 @@ async def test_crud_round_trip_and_catalog(tmp_path: Path) -> None:
         ).status_code == 404
 
 
+CRON_WF_YAML = """\
+workflow: cron_watch
+trigger:
+  type: schedule
+  cron: "*/5 * * * *"
+  timezone: UTC
+  inputs:
+    greeting: hi
+nodes:
+  - id: ping
+    type: action
+    action: x.a
+edges:
+  - from: ping
+    to: done
+limits:
+  max_node_executions: 10
+  max_duration: 1h
+  max_llm_calls: 5
+"""
+
+
+async def test_schedule_trigger_sync_get_and_list(tmp_path: Path) -> None:
+    """PR 5.2: PUT syncs the schedule binding (mode-agnostic — this is
+    `d3bs web`'s SQLite store); GET shows it; GET /api/schedules lists
+    it; editing the trigger away from `schedule` removes it; deleting
+    the workflow removes it too (store.delete_workflow's cascade)."""
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        resp = await client.put(
+            "/api/workflows/cron_watch", headers=AUTH, json={"yaml": CRON_WF_YAML}
+        )
+        assert resp.status_code == 200, resp.text
+
+        got = (await client.get("/api/workflows/cron_watch", headers=AUTH)).json()
+        sched = got["schedule"]
+        assert sched is not None
+        assert sched["cron"] == "*/5 * * * *"
+        assert sched["timezone"] == "UTC"
+        assert sched["next_fire_at"] is not None
+        assert sched["last_fired_at"] is None and sched["last_run_id"] is None
+
+        listed = (await client.get("/api/schedules", headers=AUTH)).json()["schedules"]
+        assert len(listed) == 1
+        assert listed[0]["workflow_name"] == "cron_watch"
+        assert listed[0]["enabled"] is True
+
+        # a builtin (never synced) reports schedule: null.
+        builtin = (await client.get("/api/workflows/ci_babysitter", headers=AUTH)).json()
+        assert builtin["schedule"] is None
+
+        # re-syncing the SAME cron/timezone keeps next_fire_at (a no-op
+        # save must not reset the clock).
+        first_next = sched["next_fire_at"]
+        resp = await client.put(
+            "/api/workflows/cron_watch", headers=AUTH, json={"yaml": CRON_WF_YAML}
+        )
+        assert resp.status_code == 200
+        got2 = (await client.get("/api/workflows/cron_watch", headers=AUTH)).json()
+        assert got2["schedule"]["next_fire_at"] == first_next
+
+        # editing the trigger away from `schedule` removes the binding.
+        manual_yaml = CRON_WF_YAML.replace(
+            'trigger:\n  type: schedule\n  cron: "*/5 * * * *"\n  timezone: UTC\n'
+            "  inputs:\n    greeting: hi\n",
+            "",
+        )
+        resp = await client.put(
+            "/api/workflows/cron_watch", headers=AUTH, json={"yaml": manual_yaml}
+        )
+        assert resp.status_code == 200, resp.text
+        got3 = (await client.get("/api/workflows/cron_watch", headers=AUTH)).json()
+        assert got3["schedule"] is None
+        assert (await client.get("/api/schedules", headers=AUTH)).json()["schedules"] == []
+
+        # re-add the schedule, then delete the workflow — cascades.
+        await client.put(
+            "/api/workflows/cron_watch", headers=AUTH, json={"yaml": CRON_WF_YAML}
+        )
+        assert (
+            await client.get("/api/schedules", headers=AUTH)
+        ).json()["schedules"] != []
+        resp = await client.delete("/api/workflows/cron_watch", headers=AUTH)
+        assert resp.status_code == 204
+        assert (await client.get("/api/schedules", headers=AUTH)).json()["schedules"] == []
+
+
 async def test_put_rejects_invalid_docs_with_graph_errors(tmp_path: Path) -> None:
     app = _app(tmp_path)
     async with app.router.lifespan_context(app), make_client(app) as client:

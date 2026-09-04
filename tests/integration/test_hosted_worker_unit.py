@@ -223,6 +223,20 @@ class _FakePool:
         raise AssertionError(f"_FakePool.execute: unrecognized query: {query[:120]!r}")
 
 
+async def _no_due_schedules(*, now: datetime, limit: int) -> list[Any]:
+    """PR 5.2: `HostedWorker.tick` also claims due `schedule` triggers
+    via `self._store.claim_due_schedules(...)` — a real `PostgresWorkflowStore`
+    method that opens its OWN pool (`self._store._pool()`), a separate
+    object from the `_FakePool` substituted onto `worker._pool` below
+    (nothing in `_mk_worker` swaps `worker._store`'s internals). Left
+    unstubbed, that call would try a REAL network connection to the
+    fake DSN below. None of these DB-free tests exercise scheduling —
+    stub it to the empty-result no-op so `tick()`'s new code path is a
+    silent no-op here, exactly as if no schedule were ever due. Tests
+    that DO want to exercise schedule-firing override this per-test."""
+    return []
+
+
 def _mk_worker(monkeypatch: pytest.MonkeyPatch, *, concurrency: int = 4) -> HostedWorker:
     monkeypatch.setenv("D3BS_MASTER_KEY", Fernet.generate_key().decode())
     worker = HostedWorker(
@@ -231,6 +245,7 @@ def _mk_worker(monkeypatch: pytest.MonkeyPatch, *, concurrency: int = 4) -> Host
     )
     worker._pool = _FakePool()  # type: ignore[assignment]
     worker._queue = PostgresWorkQueue(worker._pool)  # real class, fake pool
+    worker._store.claim_due_schedules = _no_due_schedules  # type: ignore[method-assign]
     return worker
 
 

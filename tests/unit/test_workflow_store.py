@@ -33,7 +33,7 @@ async def test_init_idempotent_and_user_version(tmp_path: Path) -> None:
     await store.init()
     await store.close()
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
     conn.close()
     # reopen: version already set, no error
     store2 = WorkflowStore(db)
@@ -242,7 +242,7 @@ async def test_v1_db_migrates_to_current(tmp_path: Path) -> None:
     assert acquired == 1
     await store2.close()
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
     conn.close()
 
 
@@ -344,7 +344,7 @@ async def test_v1_ddl_db_migrates_forward(tmp_path: Path) -> None:
     await store.close()
 
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
     # v4 migration (PR 2.3 run cancel + Phase 2.1/2.2 owner-epoch
     # fencing/fires-as-rows) actually ran too — none of these existed
     # in the v1 DDL above, so this proves _MIGRATION_V4 applied rather
@@ -357,10 +357,12 @@ async def test_v1_ddl_db_migrates_forward(tmp_path: Path) -> None:
         for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     }
     assert "edge_fires" in tables
+    # v9 migration (PR 5.2, schedule trigger) also actually ran.
+    assert "workflow_schedules" in tables
     # v5 (no-op), v6 (no-op), and v7 (edge_fires_json drop) migrations
     # ran too: the v1 DDL never had `edge_fires_json` (it postdates this
     # snapshot), so there is nothing to assert dropped here specifically
-    # — see `test_v4_db_with_edge_fires_json_migrates_to_v7` below for
+    # — see `test_v4_db_with_edge_fires_json_migrates_to_current` below for
     # the DROP COLUMN path itself.
     conn.close()
 
@@ -368,7 +370,7 @@ async def test_v1_ddl_db_migrates_forward(tmp_path: Path) -> None:
 #: A snapshot of `_SCHEMA` as it stood at v4 (PR 2.3 + Phase 2.1/2.2,
 #: before this PR's v7) — `edge_fires_json` still present alongside the
 #: `edge_fires` table, exactly the shape every real pre-this-PR SQLite
-#: store is in. Used by `test_v4_db_with_edge_fires_json_migrates_to_v7`
+#: store is in. Used by `test_v4_db_with_edge_fires_json_migrates_to_current`
 #: below to exercise v7's actual DROP COLUMN path (unlike
 #: `test_v1_db_migrates_to_current` above, which builds its "old"
 #: database FROM the current store — already missing the column — so it
@@ -454,16 +456,17 @@ CREATE TABLE edge_fires (
 """
 
 
-async def test_v4_db_with_edge_fires_json_migrates_to_v7(tmp_path: Path) -> None:
+async def test_v4_db_with_edge_fires_json_migrates_to_current(tmp_path: Path) -> None:
     """The Phase 2 follow-up (`edge_fires_json` drop): a database shaped
     EXACTLY like v4 — the real shape of every pre-this-PR SQLite store,
     `edge_fires_json` still present — migrates through v5 and v6 (both
-    no-ops — see their docstrings) to v7 cleanly, with pre-existing data
-    intact. On this machine's `sqlite3` (>= 3.35, the common case for
-    any current Python) the column is actually dropped; see
-    `_apply_migration_v7`'s docstring for the pre-3.35 leave-in-place
-    fallback, which this test also documents but cannot exercise
-    without an old sqlite3 build."""
+    no-ops — see their docstrings), v7 (drops the column), v8 (PR 5.5's
+    workflow document revisions), and v9 (PR 5.2's `workflow_schedules`
+    table) cleanly, with pre-existing data intact. On this machine's
+    `sqlite3` (>= 3.35, the common case for any current Python) the
+    column is actually dropped; see `_apply_migration_v7`'s docstring
+    for the pre-3.35 leave-in-place fallback, which this test also
+    documents but cannot exercise without an old sqlite3 build."""
     db = tmp_path / "v4.db"
     now = datetime.now(UTC).isoformat()
     conn = sqlite3.connect(db)
@@ -485,7 +488,7 @@ async def test_v4_db_with_edge_fires_json_migrates_to_v7(tmp_path: Path) -> None
     await store.close()
 
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
     cols = {row[1] for row in conn.execute("PRAGMA table_info(workflow_runs)").fetchall()}
     if sqlite3.sqlite_version_info >= (3, 35):
         assert "edge_fires_json" not in cols
@@ -530,7 +533,8 @@ async def test_v7_db_with_stored_workflow_migrates_to_v8_with_revision_backfill(
     await store.close()
 
     conn = sqlite3.connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+    # v9 (PR 5.2, schedule trigger) also ran on the way to current.
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
     conn.close()
 
 

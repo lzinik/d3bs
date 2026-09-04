@@ -25,9 +25,11 @@ import os
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import asyncpg
 
+from ..core.workflow.cron import CronError, next_after, parse_cron
 from ..core.workflow.engine import StaleOwnerError
 from ..core.workflow.schema import TERMINAL_SENTINELS
 from ..core.workflow.store_protocol import (
@@ -41,6 +43,7 @@ from ..core.workflow.store_protocol import (
     RevisionRow,
     RunRow,
     RunStatus,
+    ScheduleRow,
     WorkflowRow,
 )
 from .pg import init_pg
@@ -144,6 +147,20 @@ def _revisions_keep() -> int:
     except ValueError:
         n = 200
     return max(1, n)
+
+
+def _schedule_from_record(r: asyncpg.Record) -> ScheduleRow:
+    return ScheduleRow(
+        workflow_name=r["workflow_name"],
+        cron=r["cron"],
+        timezone=r["timezone"],
+        next_fire_at=r["next_fire_at"],
+        last_fired_at=r["last_fired_at"],
+        last_run_id=r["last_run_id"],
+        enabled=bool(r["enabled"]),
+        updated_at=r["updated_at"],
+        tenant_id=r["tenant_id"],
+    )
 
 
 def _agent_from_record(r: asyncpg.Record) -> AgentRow:
@@ -1125,6 +1142,13 @@ class PostgresWorkflowStore:
             self._write_tenant(),
             name,
         )
+        # PR 5.2: a deleted workflow's schedule binding, if any, must not
+        # keep firing into a doc that no longer exists.
+        await pool.execute(
+            "DELETE FROM workflow_schedules WHERE tenant_id = $1 AND workflow_name = $2",
+            self._write_tenant(),
+            name,
+        )
         return row is not None
 
     async def list_revisions(
@@ -1154,6 +1178,125 @@ class PostgresWorkflowStore:
             rev,
         )
         return _revision_from_record(row, with_yaml=True) if row is not None else None
+
+    # -- schedule trigger bindings (PR 5.2) -----------------------------
+
+    async def sync_schedule(
+        self, name: str, *, cron: str, timezone: str, now: datetime
+    ) -> ScheduleRow:
+        pool = await self._pool()
+        # Always computed — used only when the row is new or its cron/
+        # timezone actually changed (the CASE below keeps the existing
+        # value otherwise); belt-and-braces (schema.py already validated
+        # both at document-load time).
+        next_fire = next_after(parse_cron(cron), now, ZoneInfo(timezone))
+        row = await pool.fetchrow(
+            "INSERT INTO workflow_schedules"
+            " (tenant_id, workflow_name, cron, timezone, next_fire_at, enabled,"
+            "  updated_at)"
+            " VALUES ($1, $2, $3, $4, $5, true, $6)"
+            " ON CONFLICT (tenant_id, workflow_name) DO UPDATE SET"
+            "   cron = excluded.cron,"
+            "   timezone = excluded.timezone,"
+            "   next_fire_at = CASE"
+            "     WHEN workflow_schedules.cron = excluded.cron"
+            "      AND workflow_schedules.timezone = excluded.timezone"
+            "     THEN workflow_schedules.next_fire_at"
+            "     ELSE excluded.next_fire_at"
+            "   END,"
+            "   enabled = true,"
+            "   updated_at = excluded.updated_at"
+            " RETURNING *",
+            self._write_tenant(),
+            name,
+            cron,
+            timezone,
+            next_fire,
+            now,
+        )
+        assert row is not None
+        return _schedule_from_record(row)
+
+    async def delete_schedule(self, name: str) -> bool:
+        pool = await self._pool()
+        row = await pool.fetchval(
+            "DELETE FROM workflow_schedules WHERE tenant_id = $1 AND workflow_name = $2"
+            " RETURNING workflow_name",
+            self._write_tenant(),
+            name,
+        )
+        return row is not None
+
+    async def get_schedule(self, name: str) -> ScheduleRow | None:
+        pool = await self._pool()
+        row = await pool.fetchrow(
+            "SELECT * FROM workflow_schedules WHERE tenant_id = $1 AND workflow_name = $2",
+            self._write_tenant(),
+            name,
+        )
+        return _schedule_from_record(row) if row else None
+
+    async def list_schedules(self) -> list[ScheduleRow]:
+        pool = await self._pool()
+        rows = await pool.fetch(
+            "SELECT * FROM workflow_schedules WHERE tenant_id = $1"
+            " ORDER BY workflow_name ASC",
+            self._write_tenant(),
+        )
+        return [_schedule_from_record(r) for r in rows]
+
+    async def claim_due_schedules(self, *, now: datetime, limit: int) -> list[ScheduleRow]:
+        pool = await self._pool()
+        if self._tenant is not None:
+            rows = await pool.fetch(
+                "SELECT * FROM workflow_schedules WHERE enabled = true"
+                " AND next_fire_at IS NOT NULL AND next_fire_at <= $1"
+                " AND tenant_id = $3 ORDER BY next_fire_at ASC LIMIT $2",
+                now, limit, self._tenant,
+            )
+        else:
+            # Unscoped (root) store: due rows across EVERY tenant — the
+            # hosted worker's claim loop.
+            rows = await pool.fetch(
+                "SELECT * FROM workflow_schedules WHERE enabled = true"
+                " AND next_fire_at IS NOT NULL AND next_fire_at <= $1"
+                " ORDER BY next_fire_at ASC LIMIT $2",
+                now, limit,
+            )
+        claimed: list[ScheduleRow] = []
+        for row in rows:
+            try:
+                new_next = next_after(parse_cron(row["cron"]), now, ZoneInfo(row["timezone"]))
+            except CronError:
+                # A stored cron that no longer parses (shouldn't happen —
+                # schema.py validates at PUT time — but never let one bad
+                # row wedge the whole claim pass).
+                continue
+            updated = await pool.fetchrow(
+                "UPDATE workflow_schedules SET next_fire_at = $1, last_fired_at = $2,"
+                " updated_at = $2"
+                " WHERE tenant_id = $3 AND workflow_name = $4 AND next_fire_at = $5"
+                " RETURNING *",
+                new_next,
+                now,
+                row["tenant_id"],
+                row["workflow_name"],
+                row["next_fire_at"],
+            )
+            if updated is not None:
+                claimed.append(_schedule_from_record(updated))
+            # else: another concurrent claimer's CAS already won this row.
+        return claimed
+
+    async def mark_schedule_run(self, name: str, run_id: str) -> None:
+        pool = await self._pool()
+        await pool.execute(
+            "UPDATE workflow_schedules SET last_run_id = $3, updated_at = now()"
+            " WHERE tenant_id = $1 AND workflow_name = $2",
+            self._write_tenant(),
+            name,
+            run_id,
+        )
 
     # -- stored agents (web CRUD; shadow builtins by name) -------------
 

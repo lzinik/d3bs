@@ -498,13 +498,17 @@ class WorkflowGraphArgs(BaseModel):
 
     name: str = Field(..., min_length=1)
     description: str = ""
-    trigger_type: Literal["manual", "webhook"] = "manual"
+    trigger_type: Literal["manual", "webhook", "schedule"] = "manual"
     trigger_provider: str = ""
     trigger_events: list[str] = Field(default_factory=list)
     #: input name -> "!required" or a default value.
     trigger_inputs: dict[str, str] = Field(default_factory=dict)
     #: webhook payload extraction: input name -> "$payload.<path>".
     trigger_map: dict[str, str] = Field(default_factory=dict)
+    #: schedule trigger only — a standard 5-field cron expression.
+    trigger_cron: str = ""
+    #: schedule trigger only — an IANA zone name; empty = "UTC".
+    trigger_timezone: str = ""
     nodes: list[IRNode] = Field(..., min_length=1)
     edges: list[IREdge] = Field(..., min_length=1)
     #: optional; the compiler fills safe defaults when omitted.

@@ -52,6 +52,7 @@ from . import (
     _0006_claim_cap_index,
     _0007_drop_edge_fires_json,
     _0008_workflow_revisions,
+    _0009_workflow_schedules,
 )
 
 Up = Callable[[asyncpg.Connection], Awaitable[None]]
@@ -80,8 +81,9 @@ class Migration:
 #: migration"; 0007 is the "drop a column" worked example (see its own
 #: module docstring); 0008 (workflow_revisions) is the "new table +
 #: backfill of pre-existing rows" worked example (see its own module
-#: docstring, including a numbering caveat around PR "5.2"); the next
-#: one to land gets 0009.
+#: docstring); 0009 adds the `schedule` trigger's binding table (PR
+#: 5.2, renumbered around 0008 at rebase — see that module's
+#: docstring); the next one to land gets 0010.
 MIGRATIONS: list[Migration] = [
     Migration(version=1, name=_0001_baseline.NAME, up=_0001_baseline.up),
     Migration(version=2, name=_0002_key_rotation.NAME, up=_0002_key_rotation.up),
@@ -102,6 +104,11 @@ MIGRATIONS: list[Migration] = [
         version=8,
         name=_0008_workflow_revisions.NAME,
         up=_0008_workflow_revisions.up,
+    ),
+    Migration(
+        version=9,
+        name=_0009_workflow_schedules.NAME,
+        up=_0009_workflow_schedules.up,
     ),
 ]
 

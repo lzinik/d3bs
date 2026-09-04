@@ -285,6 +285,34 @@ def test_workflow_restore_invalid_revision_exits_1(tmp_path: Path) -> None:
     result = runner.invoke(app, ["workflow", "restore", "wf", "99", "--db", str(db)])
     assert result.exit_code == 1
     assert "no longer validates" in result.output
+def test_schedules_listing(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    """PR 5.2: `d3bs workflow schedules` lists the `schedule` trigger
+    binding projection — name, cron, tz, next/last fire, last run id."""
+    import asyncio as _asyncio
+    from datetime import UTC as _UTC
+    from datetime import datetime as _dt
+
+    from d3bs.core.workflow.store import WorkflowStore
+
+    db = tmp_path / "wf.db"
+    empty = runner.invoke(app, ["workflow", "schedules", "--db", str(db)])
+    assert empty.exit_code == 0
+    assert "no schedule trigger bindings" in empty.output
+
+    async def _seed() -> None:
+        store = WorkflowStore(db)
+        await store.sync_schedule(
+            "cron_wf", cron="0 9 * * *", timezone="UTC",
+            now=_dt(2026, 1, 1, tzinfo=_UTC),
+        )
+        await store.close()
+
+    _asyncio.run(_seed())
+    listing = runner.invoke(app, ["workflow", "schedules", "--db", str(db)])
+    assert listing.exit_code == 0
+    assert "cron_wf" in listing.output
+    assert "0 9 * * *" in listing.output
+    assert "UTC" in listing.output
 
 
 def test_resume_unknown_run_exits_1(tmp_path: Path, fake_runtime: ActionRegistry) -> None:

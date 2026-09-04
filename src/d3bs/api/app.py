@@ -36,6 +36,7 @@ from . import (
     context,
     revisions,
     runs,
+    schedules,
     tokens,
     webhooks_tenant,
     workflows,
@@ -537,6 +538,7 @@ def create_app(
     app.include_router(billing.router, prefix="/api")
     app.include_router(workflows.router, prefix="/api")
     app.include_router(revisions.router, prefix="/api")
+    app.include_router(schedules.router, prefix="/api")
     app.include_router(connectors.router, prefix="/api")
     app.include_router(context.router, prefix="/api")
     if mode != "serve":

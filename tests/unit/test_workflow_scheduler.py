@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import yaml as pyyaml
+
 from d3bs.core.workflow.actions import ActionContext, ActionRegistry
 from d3bs.core.workflow.scheduler import WakeScheduler
 from d3bs.core.workflow.schema import load_workflow_doc
@@ -98,6 +100,82 @@ async def test_tick_survives_broken_run(monkeypatch: Any) -> None:
     assert resumed == 1  # the good one; the bad one was skipped, not fatal
     bad_row = await store.get_run(bad)
     assert bad_row is not None and bad_row.status == "failed"
+
+
+def _cron_doc() -> dict[str, Any]:
+    return {
+        "workflow": "cron_wf",
+        "trigger": {
+            "type": "schedule",
+            "cron": "*/5 * * * *",
+            "timezone": "UTC",
+            "inputs": {"greeting": "hi"},
+        },
+        "nodes": [{"id": "a", "type": "action", "action": "work"}],
+        "edges": [{"from": "a", "to": "done"}],
+        "limits": _limits(),
+    }
+
+
+async def test_schedule_fires_exactly_one_run_per_due_tick() -> None:
+    """PR 5.2: a due schedule starts exactly one run per due tick, none
+    when not due, and once after a long outage (no catch-up storm)."""
+    engine, store, registry, _, clock = _engine()
+    calls: list[dict[str, Any]] = []
+
+    async def work(ctx: ActionContext, args: dict[str, Any]) -> dict[str, Any]:
+        calls.append(args)
+        return {"ok": True}
+
+    registry.register("work", work, idempotent=True)
+    yaml_text = pyyaml.safe_dump(_cron_doc(), sort_keys=False)
+    await store.put_workflow("cron_wf", yaml_text)
+    await store.sync_schedule(
+        "cron_wf", cron="*/5 * * * *", timezone="UTC", now=clock.now()
+    )
+
+    scheduler = WakeScheduler(store=store, engine=engine)
+
+    # not due yet: no run created.
+    resumed = await scheduler.tick()
+    assert resumed == 0
+    assert await store.list_runs() == []
+
+    # due: exactly one run.
+    clock.advance(301)
+    await scheduler.tick()
+    runs = await store.list_runs()
+    assert len(runs) == 1
+    assert runs[0].workflow_name == "cron_wf"
+    assert runs[0].trigger == {"greeting": "hi"}
+    assert len(calls) == 1
+
+    sched = await store.get_schedule("cron_wf")
+    assert sched is not None
+    assert sched.last_run_id == runs[0].run_id
+
+    # a long outage (many missed periods) still fires exactly once,
+    # scheduled fresh from `now` — not a catch-up storm.
+    clock.advance(3600 * 24)
+    await scheduler.tick()
+    runs2 = await store.list_runs()
+    assert len(runs2) == 2  # one more, not dozens
+    assert len(calls) == 2
+
+
+async def test_schedule_skip_does_not_stop_tick(monkeypatch: Any) -> None:
+    """A schedule whose stored document no longer validates (or was
+    deleted) is skipped with a log line, not fatal to the tick — mirrors
+    `test_tick_survives_broken_run`'s resume-side contract."""
+    engine, store, registry, _, clock = _engine()
+    await store.sync_schedule(
+        "ghost_wf", cron="*/5 * * * *", timezone="UTC", now=clock.now()
+    )
+    clock.advance(301)
+    scheduler = WakeScheduler(store=store, engine=engine)
+    resumed = await scheduler.tick()  # no stored workflow "ghost_wf" -> skip
+    assert resumed == 0
+    assert await store.list_runs() == []
 
 
 async def test_tick_registers_resume_in_spawner_registry_while_running() -> None:
