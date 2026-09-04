@@ -625,6 +625,22 @@ this API.
 Execution topology: API pods never execute workflows; workers never serve
 HTTP. Both share only Postgres.
 
+**The Protocol seam (PR 3.5).** `api/*.py` reaches Postgres only through
+`core/workflow/store_protocol.py`'s three Protocols on `app.state.
+base_store`/`tenant_directory`: `WorkflowStore` (tenant-scoped run/doc
+CRUD, shared with `d3bs web`'s SQLite backend), `TenantDirectory`
+(unscoped tenant lookups — `verify_token`, the webhook-token-to-tenant
+resolve) and `ClaimableStore` (run-lease control plus the webhook-
+bindings projection). `hosted/store.py`'s `PostgresWorkflowStore`
+implements all three; no `api/` module imports `asyncpg` or calls a raw
+pool method — `tests/unit/test_workflow_import_clean.
+py::test_api_no_asyncpg_or_pool_tokens` enforces it by text scan. This
+is also the seam a durable-execution swap (§4's `WorkflowStore`
+constraint, `docs/adr/0004-hosted-executor.md`) would go under without
+touching a single `api/` call site. Hosted mode itself ships as a
+**private beta**: trusted tenants only, workspace-touching nodes gated
+behind `D3BS_SERVE_ALLOW_WORKSPACE` (§7, `docs/hosted.md`).
+
 ---
 
 ## 11. Export packs

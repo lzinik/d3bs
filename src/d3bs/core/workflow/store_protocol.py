@@ -613,3 +613,131 @@ class WorkflowStore(Protocol):
 
     # -- tenancy seam --------------------------------------------------
     def scoped(self, tenant_id: str) -> WorkflowStore: ...
+
+
+# ---------------------------------------------------------------------------
+# PR 3.5: TenantDirectory / ClaimableStore — the hosted-only surface `api/`
+# needs beyond `WorkflowStore`. Before this PR, `api/{auth,app,workflows,
+# webhooks_tenant}.py` reached past the store entirely — `await
+# request.app.state.base_store._pool()` — and ran raw SQL / handed the
+# asyncpg pool to `hosted.tenants.verify_token`. That made `api/` a second,
+# untyped consumer of Postgres internals alongside `hosted/store.py` itself,
+# defeating the whole point of a store Protocol: a backend swap (or a
+# reviewer asking "what does the API actually touch in Postgres?") had to
+# read raw SQL scattered across four files instead of one contract.
+#
+# These two Protocols name exactly that surface. `hosted/store.py`'s
+# `PostgresWorkflowStore` implements both (alongside `WorkflowStore`) so
+# `app.state.base_store` satisfies all three at once; `app.state.
+# tenant_directory` is set to the SAME object — a separate attribute only
+# because `TenantDirectory` is meaningfully unscoped-tenant (it looks
+# tenants UP, `ClaimableStore`/`WorkflowStore` operate WITHIN one). The
+# single-tenant SQLite backend (`d3bs web`) implements neither — `d3bs web`
+# never sets `app.state.tenant_directory` and every route that needs one is
+# `_serve_mode`-gated first (see `api/auth.py`, `api/webhooks_tenant.py`).
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VerifiedPrincipal:
+    """A verified tenant API key — ``hosted.tenants.VerifiedKey`` renamed
+    or by any other name; kept as its own type here (rather than importing
+    ``hosted.tenants``) so this module stays "zero I/O, zero driver
+    imports" per its own docstring."""
+
+    tenant_id: str
+    tenant_name: str
+    key_id: str
+
+
+@dataclass(frozen=True)
+class TenantLookup:
+    """Just enough to answer "does this webhook token belong to a live
+    tenant?" (``api/webhooks_tenant.py``'s first check) without handing
+    the caller a row or a pool."""
+
+    tenant_id: str
+    status: str
+
+
+@dataclass(frozen=True)
+class WebhookBinding:
+    """One ``webhook_bindings`` projection row: which workflow a
+    ``(tenant, provider)`` event fans out to, and the event-type filter
+    (``[]`` = unfiltered, every event of that provider matches)."""
+
+    workflow_name: str
+    events: list[str] = field(default_factory=list)
+
+
+@runtime_checkable
+class TenantDirectory(Protocol):
+    """Tenant lookups the API needs OUTSIDE any one tenant's scope —
+    authenticating a bearer token and resolving a webhook URL's token,
+    neither of which has a tenant to scope a ``WorkflowStore.scoped()``
+    view to yet (that is exactly what these calls resolve)."""
+
+    async def verify_token(self, token: str) -> VerifiedPrincipal | None:
+        """Full tenant-API-key verification: parse → lookup → constant-
+        time hash compare → tenant must be active, key not revoked.
+        ``None`` on ANY failure (unknown key, revoked, wrong secret,
+        suspended tenant) — the caller doesn't get to tell which."""
+        ...
+
+    async def get_tenant_by_webhook_token(self, token: str) -> TenantLookup | None:
+        """Resolve a webhook ingress URL's ``{tenant_token}`` segment.
+        ``None`` for an unknown token — the caller 404s, identically to a
+        suspended tenant (constant-shape; see ``api/webhooks_tenant.py``)."""
+        ...
+
+    async def webhook_token_for_tenant(self, tenant_id: str) -> str | None:
+        """The tenant's own webhook endpoint token (for building the
+        ``webhook_url`` field on ``GET /api/workflows/{name}``)."""
+        ...
+
+
+@runtime_checkable
+class ClaimableStore(Protocol):
+    """Hosted-only operations ``api/`` performs WITHIN one tenant's scope,
+    beyond plain ``WorkflowStore`` CRUD: run leasing/resume control and the
+    webhook-bindings projection. Named for the run-claiming machinery
+    (``request_resume``/``run_is_leased``) that anchors the surface, even
+    though the webhook-binding methods below aren't claim-related — they
+    are the other half of "what api/ used to reach `_pool()` for"."""
+
+    async def run_is_leased(self, run_id: str) -> bool:
+        """Whether a worker currently holds this run's lease — the API's
+        "live" indicator (``GET /api/runs``, distinct from the run's own
+        ``status``: a crashed worker leaves a run 'running' with no live
+        driver, and the UI must not offer a Resume button for one that
+        actually still is)."""
+        ...
+
+    async def request_resume(self, run_id: str, *, force: bool) -> bool:
+        """Nudge a parked/orphaned run back onto the claim-due path
+        (``POST /api/runs/{id}/resume``). ``force`` skips the "is it
+        actually stuck" checks. Returns whether the run was found."""
+        ...
+
+    async def sync_webhook_binding(
+        self, tenant_id: str, *, provider: str, workflow_name: str, events: list[str]
+    ) -> None:
+        """Upsert ``(tenant_id, provider, workflow_name) -> events`` AND
+        drop any stale binding for the same ``(tenant_id, workflow_name)``
+        under a DIFFERENT provider (a doc's trigger provider changed) — one
+        call, matching ``PUT /api/workflows/{name}``'s previous two raw
+        statements exactly."""
+        ...
+
+    async def delete_webhook_binding(self, tenant_id: str, workflow_name: str) -> None:
+        """Drop every binding for ``(tenant_id, workflow_name)`` —
+        called when a stored doc's trigger moves off ``webhook`` entirely,
+        or the document itself is deleted."""
+        ...
+
+    async def list_webhook_bindings(
+        self, tenant_id: str, provider: str
+    ) -> list[WebhookBinding]:
+        """Every binding a verified ``(tenant_id, provider)`` webhook
+        delivery must fan out to (``api/webhooks_tenant.py``'s step 5)."""
+        ...
