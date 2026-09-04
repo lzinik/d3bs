@@ -212,8 +212,15 @@ _TICKET_TO_MR: dict[str, Any] = {
          "with": {"branch": "$nodes.mr_author.outputs.branch_name"}},
         {"id": "commit", "type": "action", "action": "git.commit_all",
          "edge_mode": "first",
-         "with": {"message": "$nodes.mr_author.outputs.commit_message",
-                  "run_id": "$run.id"}},
+         # `run_id` is NOT passed here: `git_commit_all` derives it from
+         # `ctx.run_id` internally and explicitly rejects it as a caller
+         # argument (C1: an unquoted, args-controlled run_id was a host
+         # shell-injection vector via the export sidecar). This doc used
+         # to pass it before that fix landed; found live-broken (every
+         # `ticket_to_mr` run failed at the commit node with "run_id is
+         # not an action argument") by the Phase 3.1 engine parity soak
+         # test — see tests/soak/test_tier1_workflow_parity.py.
+         "with": {"message": "$nodes.mr_author.outputs.commit_message"}},
         {"id": "push", "type": "action", "action": "gitlab.push_branch",
          "edge_mode": "first",
          "with": {"repo_host": "$trigger.repo_host",

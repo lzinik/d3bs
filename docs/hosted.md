@@ -1,5 +1,31 @@
 # d3bs hosted mode (Phase 5) — multi-tenant on Postgres
 
+> **Status: private beta.** Hosted mode (decision #1, 2026-09-02 review)
+> ships to **trusted tenants an operator provisions directly** — there is
+> no self-service signup, and every tenant on a deployment is assumed to
+> be a party the operator trusts, not an arbitrary public signup (see
+> `docs/threat-model.md` §2's hosted trust paragraph). Concretely, until
+> task-per-run sandbox isolation replaces today's process-level isolation
+> (H14 — `docs/sandbox-decision.md`):
+>
+> - **Generic OpenAI-compatible driver only.** The Claude Code (SDK)
+>   harness is refused in serve mode (`tenant_runtime.py`) — see
+>   `docs/adr/0003-driver-convergence.md`.
+> - **Workspace-touching nodes are off by default.** A stored document
+>   with a `needs_workspace: true` node, or a `workspace.*`/`shell.run`
+>   action, is rejected at `PUT`/`trigger` with a 422 naming the node,
+>   until the operator sets `D3BS_SERVE_ALLOW_WORKSPACE=1`. A worker
+>   double-checks at drive time and escalates
+>   (`status_reason=hosted:workspace_disabled`) if a doc slips through
+>   this gate (flag flipped off after acceptance). See
+>   `docs/adr/0004-hosted-executor.md`.
+> - **No SLA.** The kill-9 property-test matrix and the 45-check exit
+>   harness (`scripts/phase5_exit.py`) are the evidence bar today, not a
+>   contractual uptime/latency commitment.
+>
+> `d3bs web` (self-hosted) is unaffected by any of this — the operator
+> IS the sandbox owner there.
+
 Hosted mode splits d3bs into stateless API instances and execution
 workers over one Postgres:
 
@@ -398,7 +424,12 @@ to that tenant's runs. The AI builder and canvas copilot
 (`/api/builder/{plan,generate,instructions,chat}`) resolve the
 tenant's own `llm.*` credential (audited, accessor `serve:builder`)
 with the platform-managed fallback when none is stored, and meter as
-`builder.llm_complete` events. Coverage:
+`builder.llm_complete` events. The driver built from that credential is
+always one of the generic loop's plain-HTTP adapters
+(`openai-compatible` or `anthropic-messages`, PR 3.4) — the Claude Code
+SDK harness (`claude-code`/`anthropic`) never runs in serve mode; see
+`tenant_runtime.py`'s guard and docs/adr/0003-driver-convergence.md.
+Coverage:
 `tests/integration/test_api_builder_pg.py` (grounding isolation,
 audit, generated-doc lifecycle) +
 `tests/integration/test_api_agents_pg.py` (CRUD isolation).
@@ -417,6 +448,17 @@ document — agent `inputs:`, `description`, an edge `if:`, the trigger
 map — is a load-time validation error, because those are the places a
 resolved value could reach an agent's system prompt, a condition
 evaluation, or a trigger input before the resolver ever runs.
+
+**PR 3.3 / decision #4 (sigil collapse):** the preferred spelling is now
+a document-level `secrets:` block —
+`secrets: {GITLAB_TOKEN: {secret: gitlab_token}, API_HOST: {env: API_HOST}}`
+— referenced as `$secrets.GITLAB_TOKEN` inside `with:`. It resolves
+through the exact same bind-time path and carries the identical
+placement restriction (`with:` only); `${secret:KEY}`/`${VAR}` keep
+working, with a load-time deprecation warning when the document has no
+`secrets:` block at all (`D3BS_CONDITIONS_STRICT=1` turns that, and the
+condition-grammar fallback, into a load-time error instead — see
+`docs/adr/0002-condition-language.md`).
 
 The document itself is **never substituted**: `doc_json` (the run's
 stored snapshot, returned by `GET /api/runs/{id}`) always keeps the
@@ -578,11 +620,18 @@ mode.
 
 ## Known limitations (v0)
 
-- **Anthropic BYO keys**: the claude SDK reads its key from the process
-  environment, which cannot carry per-tenant values — `llm.provider`
-  `anthropic` is refused at `cred-set`. The `openai-compatible` driver
-  takes its key per instance and is the hosted BYO path. Workaround for
-  anthropic tenants: a dedicated worker process per tenant.
+- **Claude Code (SDK) harness BYO keys**: the SDK harness reads its
+  key from the process environment, which cannot carry per-tenant
+  values — `llm.provider` `claude-code`/`anthropic` (its alias) is
+  refused at `cred-set` and again, belt-and-braces, at run-build time
+  (`tenant_runtime.py`, `CLAUDE_CODE_PROVIDER_ALIASES` — see
+  ARCHITECTURE.md Sec.6 and docs/adr/0003-driver-convergence.md). The
+  generic loop's two plain-HTTP drivers — `openai-compatible` and
+  `anthropic-messages` (PR 3.4) — take their key per instance and are
+  the hosted BYO path; `anthropic-messages` is a first-class BYO option
+  for a tenant on Anthropic's own API, not just a workaround. Workaround
+  for a tenant that specifically wants the SDK harness: a dedicated
+  worker process per tenant.
 - Serve-mode API scrubbing is pattern-only; per-tenant known-literal
   scrubbing happens where events originate (the worker, which resolves
   the credentials — PR5).

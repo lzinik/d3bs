@@ -47,10 +47,12 @@ Four pillars:
    execution, parks on timers instead of sleeping, enforces hard budgets,
    and resumes across restarts and crashes. A workflow can watch a PR for
    days through arbitrary process death.
-2. **Model-agnostic.** Agent nodes run through an injected `StageRunner`;
-   two drivers exist — the Claude SDK driver and an OpenAI-compatible
-   driver (OpenAI, Gemini, DeepSeek, Ollama, proxies). The engine and every
-   `api/` module import **no vendor AI SDK** (CI-enforced).
+2. **Model-agnostic.** Agent nodes run through an injected `StageRunner`.
+   A generic, provider-agnostic agent loop is the reference runtime, driven
+   through pluggable wire adapters — OpenAI-compatible (OpenAI, Gemini,
+   DeepSeek, Ollama, proxies) and Anthropic Messages; the Claude Agent SDK
+   harness stays available as an explicit opt-in provider (Sec.6). The
+   engine and every `api/` module import **no vendor AI SDK** (CI-enforced).
 3. **Runs anywhere.** Headless CLI, a single-user web control plane
    (`d3bs web`, SQLite), a hosted multi-tenant service (`d3bs serve` +
    `d3bs worker`, Postgres) — or **exported**: any workflow compiles to a
@@ -67,10 +69,10 @@ Four pillars:
 
 | Path | Responsibility |
 |---|---|
-| `src/d3bs/core/workflow/` | The platform core: `schema.py` (document models), `engine.py` (execution), `store.py` / `store_protocol.py` (SQLite backend + the store contract), `conditions.py` (edge-condition language), `refs.py` (`$trigger` / `$nodes` resolution), `trigger_map.py` (`$payload` webhook mapping), `actions.py` + `builtin_actions.py` (action registry), `scheduler.py` (wake scheduler), `work_queue.py` (queue seam). |
-| `src/d3bs/core/drivers/` | LLM drivers: `_sdk.py` (Claude SDK driver — the only place the SDK is imported), `openai_compat.py` (any OpenAI-style endpoint), `native_tools.py` (driver-side tool schemas). |
-| `src/d3bs/core/toolcore.py`, `core/tools/` | Recorder-tool tables shared by both drivers: shallow advertised schemas, deep Pydantic validation. Also `SessionTool` — caller-injected per-drive tools (the copilot's canvas-editing seam; never agent-selectable). |
-| `src/d3bs/core/pipeline.py` | `StageSpec` / `StageResult` / the `StageRunner` callable type — the seam between orchestration and LLM execution. Drivers additionally accept constructor-injected `extra_tools` (SessionTools) for the builder path. |
+| `src/d3bs/core/workflow/` | The platform core: `schema.py` (document models), `engine.py` (execution), `stage.py` (`StageSpec` / `StageResult` / the `StageRunner` callable type + `$`-ref resolution — moved out of `core/pipeline.py` in Phase 3 so the engine core never depends on the frozen legacy pipeline; also used by it, via re-export), `store.py` / `store_protocol.py` (SQLite backend + the store contract), `conditions.py` (edge-condition language), `refs.py` (`$trigger` / `$nodes` resolution), `trigger_map.py` (`$payload` webhook mapping), `actions.py` + `builtin_actions.py` (action registry), `scheduler.py` (wake scheduler), `work_queue.py` (queue seam). |
+| `src/d3bs/core/drivers/` | LLM drivers: `loop.py` (the generic, provider-agnostic agent loop — the reference runtime), `openai_wire.py`/`openai_compat.py` (OpenAI-style endpoints), `anthropic_messages.py` (Anthropic Messages API), `_sdk.py` (Claude SDK harness — the only place the SDK is imported), `native_tools.py` (driver-side tool schemas). |
+| `src/d3bs/core/toolcore.py`, `core/tools/` | Recorder-tool tables shared by every driver: shallow advertised schemas, deep Pydantic validation. Also `SessionTool` — caller-injected per-drive tools (the copilot's canvas-editing seam; never agent-selectable). |
+| `src/d3bs/core/pipeline.py` | The frozen legacy pipeline orchestrator (removed at v0.3) — re-exports `StageSpec`/`StageResult`/`StageRunner` from `core/workflow/stage.py` for its own callers. Drivers additionally accept constructor-injected `extra_tools` (SessionTools) for the builder path. |
 | `src/d3bs/agents/` | Built-in agent registry (`BUILTIN_AGENTS`) + Jinja2 prompt templates in `prompts/*.md`. Users edit agents in the web app: stored rows (per-tenant in hosted) shadow builtins by name; the resolver chain is stored → file overlay → builtin. |
 | `src/d3bs/core/builder.py` | AI builder v1: the flat LLM-facing IR + compiler, generate/repair loop (≤3 rounds, errors name valid alternatives), needs-setup derivation, prompt grounding. SDK-free; drives any provider through the recorder doctrine. |
 | `src/d3bs/core/builder_chat.py` | The canvas copilot: `GraphSession` + the 10-tool mutation vocabulary (SessionTools closing over the session), one-turn `chat_turn` with driver-divergence normalization (edits survive timeout/exhaustion) and an `on_mutation` observer — the streaming hook behind `/api/builder/chat/stream`. |
@@ -81,8 +83,8 @@ Four pillars:
 | `src/d3bs/hosted/` | Multi-tenant substrate on Postgres: `schema.py` (DDL), `store.py` (PostgresWorkflowStore), `tenants.py` (tenants + hashed API keys), `secrets.py` (Fernet credential store + access audit), `queue.py` (SKIP LOCKED work queue), `lease.py` (worker leases/heartbeats/reaper), `worker.py` (execution worker), `notify.py` (LISTEN/NOTIFY event relay), `dispatch.py`, `retrieval.py` (context store: lexical + optional pgvector semantic), `embeddings.py` (per-tenant embedding client), `fakes.py` (recording fakes). |
 | `src/d3bs/export/` | Export packs: `pack.py` (assembly), `inline_doc.py`, `mcp_config.py`, `agent_cards.py`, `runbook.py`, `readme.py`, `conditions_text.py`. |
 | `src/d3bs/core/providers/` | Jira / GitHub / GitLab clients + `RepoRef`; `core/sandbox/` Docker workspace. |
-| `src/d3bs/cli.py` | Typer CLI: platform commands (`web`, `serve`, `worker`, `workflow *`, `tenant *`) + the legacy pipeline commands (`solve`, `comments`, `run`, `daemon *`). |
-| `src/d3bs/orchestrator.py`, `core/pipeline.py`, `pipelines/`, `core/cache/`, `daemon.py` | The legacy 6-stage pipeline engine — see [`docs/legacy-pipeline.md`](docs/legacy-pipeline.md). |
+| `src/d3bs/cli/` | Typer CLI, split (PR 3.2) into `_common.py` (root `app` + shared helpers), `platform.py` (`web`, `serve`, `worker`, `workflow *`, `db *`, `token *`, `agents`, `auth *`, `cache *`, `config-check`, `init`), `tenant.py` (`tenant *`), and `legacy.py` (the frozen legacy pipeline under `d3bs legacy ...` — `solve`, `comments`, `run`, `agent run`, `pipelines`, `daemon *`; pre-Phase-3 top-level names still work as hidden, deprecation-printing aliases). `__init__.py` registers every sub-app/command onto `app`, in the order that fixes `--help` output. |
+| `src/d3bs/orchestrator.py`, `core/pipeline.py`, `pipelines/`, `core/cache/`, `daemon.py` | The legacy 6-stage pipeline engine, frozen and removed at v0.3 — see [`docs/legacy-pipeline.md`](docs/legacy-pipeline.md). |
 
 ---
 
@@ -150,6 +152,24 @@ edges:
   `escalated`. `if:` conditions compile at validation time; `max_fires`
   gives a durable per-run cap (an exhausted edge evaluates false) — the
   bounded-cycle primitive.
+- **Conditions** (decision #4, PR 3.3, `core/workflow/expr.py`): a small
+  in-house, dependency-free, restricted grammar is the PRIMARY
+  evaluator — a tokenizer + recursive-descent parser + a pure, total
+  evaluator with no arithmetic, no method calls, and a fixed filter set
+  (`default lower upper trim length int string startswith endswith
+  contains matches`). The `$` sigil is mandatory on a ref
+  (`$trigger.<path>` / `$nodes.<id>.status|outputs.<path>|error` /
+  `$run.<field>`); a missing ref reads as `null` rather than raising,
+  and an incompatible-type ordering comparison is `false` rather than a
+  `TypeError` — evaluation is bounded (AST depth/length caps) and needs
+  no wall-clock timeout. A bare (un-sugared) condition, or one using
+  arithmetic/method calls/anything else outside the grammar, falls back
+  — for one release, deprecated, `D3BS_CONDITIONS_STRICT=1` rejects it
+  instead — to the hardened Jinja sandbox this replaced (still immutable
+  + binop-guarded + a 2s wall-clock backstop in `engine._eval_condition`,
+  for exactly the reason a general template language needs one and this
+  grammar does not). See `docs/adr/0002-condition-language.md` for the
+  full rationale, the EBNF, and the deliberate Jinja-divergences.
 - **Data flow:** `$trigger.x` and `$nodes.<id>.outputs.<key>` references
   resolve through `refs.py` — as whole values (any type) or embedded
   inside longer strings (`d3bs/$trigger.ticket_id`; `$$` escapes a
@@ -157,11 +177,20 @@ edges:
   `$stages.x`) is a typo: rejected at validation and at resolution,
   never passed through as a literal. Dotless forms (`$HOME`, `$5`,
   `$(cmd)`, `${VAR}`) are not references. Agent `inputs` keys are the
-  Jinja2 variables of the agent's prompt template.
+  Jinja2 variables of the agent's prompt template. A webhook run's raw
+  delivery payload is also always reachable as `$trigger.payload` (not
+  just via values explicitly listed in `trigger.map`). Sigil collapse
+  (decision #4) folds bind-time credential references the same way: a
+  document-level `secrets:` block (`NAME -> {secret: KEY} | {env: VAR}`)
+  is referenced as `$secrets.NAME` inside a node's `with:` only —
+  resolved at action-bind time through the identical path
+  `${secret:KEY}`/`${VAR}` (still accepted, deprecated) use; see
+  "Environment references in stored documents" in `docs/hosted.md`.
 - **Triggers:** `manual` (caller supplies `inputs`; `"!required"` marks
   mandatory ones), `webhook` (provider + events + a `map` of
-  `$payload.<path>` extractions; every required input must be mapped —
-  statically checked), or `schedule` (PR 5.2: a standard 5-field
+  `$trigger.payload.<path>` extractions — `$payload.<path>` is the
+  deprecated spelling; every required input must be mapped — statically
+  checked), or `schedule` (PR 5.2: a standard 5-field
   `cron` expression + `timezone`, in-house-parsed —
   `core/workflow/cron.py`, no `croniter` dependency. A schedule has no
   delivery payload, so every input must carry a default — `"!required"`
@@ -408,24 +437,60 @@ written.
 
 Agent execution flows through one seam: `StageRunner =
 Callable[[StageSpec, AgentSpec | None, dict, Sandbox | None], StageResult]`
-(`core/pipeline.py`). `build_stage_runner(config)` selects a driver:
+(`core/pipeline.py`). `build_stage_runner(config)` selects a driver via
+`core/drivers/build_driver` (decision #11, PR 3.4 / docs/adr/0003):
 
-- **Claude SDK driver** (`core/drivers/_sdk.py`) — the only module that
-  imports `claude_agent_sdk`.
-- **OpenAI-compatible driver** (`core/drivers/openai_compat.py`) — plain
-  `httpx` against any OpenAI-style `/chat/completions` endpoint: OpenAI,
-  Gemini, DeepSeek, Azure, LiteLLM proxies, local Ollama.
+- **The generic agent loop** (`core/drivers/loop.py`, `AgentLoopDriver`)
+  is the REFERENCE runtime — one provider-agnostic messages/tool-call
+  state machine (recorder-tool validation bounce, native toolbox
+  dispatch, per-node HTTP request budget, usage accounting,
+  cancellation) driven through a `WireAdapter` Protocol. Two adapters
+  ship today:
+  - **OpenAI-compatible** (`core/drivers/openai_wire.py`,
+    `OpenAICompatDriver` in `core/drivers/openai_compat.py`) — plain
+    `httpx` against any OpenAI-style `/chat/completions` endpoint:
+    OpenAI, Gemini, DeepSeek, Azure, LiteLLM proxies, local Ollama.
+    `llm.provider: openai-compatible`.
+  - **Anthropic Messages** (`core/drivers/anthropic_messages.py`,
+    `AnthropicMessagesDriver`) — plain `httpx` against `POST
+    {base_url}/v1/messages` (no `anthropic` SDK dependency).
+    `llm.provider: anthropic-messages`.
+  Every adapter declares a `Capabilities` set (`strict_schemas`,
+  `parallel_tool_calls`, `max_tokens_required`, `system_as_param`); the
+  loop may USE a capability a caller opted into (e.g. the OpenAI
+  adapter's `strict_schemas` toggle changes the tool defs it builds) but
+  never DEPENDS on one being true — every adapter must work with every
+  flag false. A third HTTP provider is a new `WireAdapter`, not a new
+  loop.
+- **Claude Agent SDK harness** (`core/stage_runner.py`, `ClaudeSdkDriver`;
+  `core/drivers/_sdk.py` is the only module that imports
+  `claude_agent_sdk`) — an OAuth-backed AGENTIC harness with its own
+  native Read/Write/Edit/Glob/Grep/Bash tools, kept available as an
+  explicit OPT-IN provider, never the reference runtime.
+  `llm.provider: claude-code`; `anthropic` is kept as an ALIAS of
+  `claude-code` (one INFO line names the explicit alternative, never a
+  warning) so an existing deployment's `llm.provider: anthropic` —
+  riding Claude Code OAuth, no API key involved — does not change
+  meaning. Hosted `serve`/`worker` mode refuses this provider (both
+  names) unconditionally: `tenant_runtime.py`'s
+  `CLAUDE_CODE_PROVIDER_ALIASES` guard, because the SDK reads its key
+  from the PROCESS environment (no per-tenant key injection) and
+  because "private beta, trusted tenants" is generic-driver-only
+  (decision #1) until task-per-run isolation exists.
 
-Both drivers advertise the same **recorder tools** from shared tables
+Every driver advertises the same **recorder tools** from shared tables
 (`core/toolcore.py`): the advertised JSON schema is deliberately shallow,
 while the orchestrator validates arguments deeply with Pydantic and returns
 validation failures to the model *as tool results* to retry against. This
 "shallow schema, deep validation, bounce to repair" doctrine is what makes
 structured output portable across every provider — no vendor-specific
-strict-schema mode is load-bearing anywhere.
+strict-schema mode is load-bearing anywhere (a provider MAY offer one, as
+an opt-in capability — see `strict_schemas` above — but the doctrine
+itself never assumes one exists).
 
-Installing without the SDK extra leaves the OpenAI-compatible driver fully
-functional — CI runs the whole platform test suite in a no-SDK environment.
+Installing without the SDK extra leaves the generic loop (both adapters)
+fully functional — CI runs the whole platform test suite in a no-SDK
+environment.
 
 ---
 
@@ -624,6 +689,22 @@ this API.
 
 Execution topology: API pods never execute workflows; workers never serve
 HTTP. Both share only Postgres.
+
+**The Protocol seam (PR 3.5).** `api/*.py` reaches Postgres only through
+`core/workflow/store_protocol.py`'s three Protocols on `app.state.
+base_store`/`tenant_directory`: `WorkflowStore` (tenant-scoped run/doc
+CRUD, shared with `d3bs web`'s SQLite backend), `TenantDirectory`
+(unscoped tenant lookups — `verify_token`, the webhook-token-to-tenant
+resolve) and `ClaimableStore` (run-lease control plus the webhook-
+bindings projection). `hosted/store.py`'s `PostgresWorkflowStore`
+implements all three; no `api/` module imports `asyncpg` or calls a raw
+pool method — `tests/unit/test_workflow_import_clean.
+py::test_api_no_asyncpg_or_pool_tokens` enforces it by text scan. This
+is also the seam a durable-execution swap (§4's `WorkflowStore`
+constraint, `docs/adr/0004-hosted-executor.md`) would go under without
+touching a single `api/` call site. Hosted mode itself ships as a
+**private beta**: trusted tenants only, workspace-touching nodes gated
+behind `D3BS_SERVE_ALLOW_WORKSPACE` (§7, `docs/hosted.md`).
 
 ---
 

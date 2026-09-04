@@ -35,8 +35,10 @@ Semantics (see the Phase 1 plan and docs/platform-roadmap.md §3-4):
   writes terminal status ``cancelled``.
 
 Vendor cleanliness: agent nodes execute through the injected
-``StageRunner`` callable (``core.pipeline`` type). This module must not
-import ``claude_agent_sdk`` — see ``tests/unit/test_workflow_import_clean.py``.
+``StageRunner`` callable (``core.workflow.stage`` type — shared with the
+frozen legacy pipeline, but this module must not import ``core.pipeline``
+itself). This module must not import ``claude_agent_sdk`` — see
+``tests/unit/test_workflow_import_clean.py``.
 """
 
 from __future__ import annotations
@@ -58,7 +60,6 @@ from typing import Any
 from .. import telemetry
 from ..config import DevflowConfig
 from ..log import log_event
-from ..pipeline import StageResult, StageRunner, StageSpec
 from ..sandbox import Sandbox
 from .actions import (
     ActionContext,
@@ -76,6 +77,7 @@ from .schema import (
     WorkflowDoc,
     parse_duration,
 )
+from .stage import StageResult, StageRunner, StageSpec
 from .store_protocol import (
     ACQUIRE_FROM_FRESH,
     ACQUIRE_FROM_RESUME,
@@ -130,15 +132,19 @@ class SecretResolutionError(Exception):
 
 
 #: Bind-time reference token: matches whichever of ``SECRET_REF`` /
-#: ``config._ENV_PATTERN`` the leaf uses, in one pass so a leaf mixing
-#: literal text with (embedded) refs resolves like ``$trigger``
-#: embedding does (``refs._EMBED_RE``). Named groups so the resolver
-#: below can tell which kind matched without re-testing each pattern;
-#: kept in sync with ``SECRET_REF``/``_ENV_PATTERN`` by a test
+#: ``config._ENV_PATTERN`` / ``schema.SECRETS_BLOCK_REF`` the leaf uses,
+#: in one pass so a leaf mixing literal text with (embedded) refs
+#: resolves like ``$trigger`` embedding does (``refs._EMBED_RE``). Named
+#: groups so the resolver below can tell which kind matched without
+#: re-testing each pattern; kept in sync with
+#: ``SECRET_REF``/``_ENV_PATTERN``/``SECRETS_BLOCK_REF`` by a test
 #: (``test_workflow_engine.py``) asserting every string either regex
-#: matches is also matched here.
+#: matches is also matched here. ``sname`` (PR 3.3 / decision #4): a
+#: ``$secrets.NAME`` reference — resolved via the doc's ``secrets:``
+#: block (NAME -> kind/key) through this SAME resolver, never a new one.
 _BIND_REF_RE = re.compile(
     r"\$\{secret:(?P<skey>[A-Za-z0-9_.\-]+)\}"
+    r"|\$secrets\.(?P<sname>[A-Za-z_][A-Za-z0-9_]*)\b"
     r"|\$\{(?P<ename>[A-Za-z_][A-Za-z0-9_]*)(?::-(?P<edefault>[^}]*))?\}"
 )
 
@@ -206,36 +212,56 @@ AgentResolver = Callable[[str, dict[str, Any]], Any]
 SecretResolver = Callable[[str, str], Awaitable[str]]
 
 
-async def _resolve_bind_refs(value: Any, resolver: SecretResolver | None) -> Any:
-    """Recursively resolve ``${secret:KEY}``/``${VAR}`` leaves of a
-    node's ``with:`` structure against ``resolver`` — BEFORE
+async def _resolve_bind_refs(
+    value: Any,
+    resolver: SecretResolver | None,
+    secrets_decl: dict[str, Any] | None = None,
+) -> Any:
+    """Recursively resolve ``${secret:KEY}``/``${VAR}``/``$secrets.NAME``
+    leaves of a node's ``with:`` structure against ``resolver`` — BEFORE
     ``refs.resolve_structure`` runs (H5).
 
     Deliberately ordered before ``resolve_structure``, not after, for
     two reasons: (1) ``refs._resolve_ref`` treats ANY string starting
     with ``$`` as an attempted ``$trigger``/``$nodes``/``$run`` path
-    and raises on a near-miss — ``${...}`` would be rejected as a typo
-    before this module ever got a chance to resolve it; (2) resolving
-    only the document's OWN authored text (never the output of
-    ``resolve_structure``) means a value that flows in from
+    and raises on a near-miss — ``${...}``/``$secrets.NAME`` would be
+    rejected as a typo before this module ever got a chance to resolve
+    it; (2) resolving only the document's OWN authored text (never the
+    output of ``resolve_structure``) means a value that flows in from
     ``$trigger`` — i.e. attacker-controlled webhook payload data —
     can never be mistaken for a secret/env reference and trigger a
-    resolve; only literal ``${...}`` text the workflow's author wrote
-    can. Supports the same "whole-leaf or embedded" shape ``$trigger``
-    embedding does, matching what the old whole-document substitution
-    effectively allowed (a ref could sit next to literal text, e.g.
-    ``"Bearer ${secret:TOKEN}"``).
+    resolve; only literal ``${...}``/``$secrets.NAME`` text the
+    workflow's author wrote can. Supports the same "whole-leaf or
+    embedded" shape ``$trigger`` embedding does, matching what the old
+    whole-document substitution effectively allowed (a ref could sit
+    next to literal text, e.g. ``"Bearer ${secret:TOKEN}"``).
+
+    ``secrets_decl`` (PR 3.3 / decision #4): the doc's ``secrets:`` block
+    (``WorkflowDoc.secrets``, NAME -> a ``schema.SecretDecl``-shaped
+    object with ``.secret``/``.env``) — how a ``$secrets.NAME`` leaf maps
+    to the ``(kind, key)`` pair passed to ``resolver``. ``None``/missing
+    NAME both fail the node the same way an unresolvable ``${secret:}``
+    does; schema validation already rejects an undeclared NAME at load
+    time, so reaching this branch at all means either a hand-built doc
+    (bypassing schema) or (defensively) a doc snapshot older than its
+    own ``secrets:`` block.
     """
     if isinstance(value, str):
-        return await _resolve_bind_refs_leaf(value, resolver)
+        return await _resolve_bind_refs_leaf(value, resolver, secrets_decl)
     if isinstance(value, dict):
-        return {k: await _resolve_bind_refs(v, resolver) for k, v in value.items()}
+        return {
+            k: await _resolve_bind_refs(v, resolver, secrets_decl) for k, v in value.items()
+        }
     if isinstance(value, list):
-        return [await _resolve_bind_refs(v, resolver) for v in value]
+        return [await _resolve_bind_refs(v, resolver, secrets_decl) for v in value]
     return value
 
 
-async def _resolve_bind_refs_leaf(text: str, resolver: SecretResolver | None) -> str:
+async def _resolve_bind_refs_leaf(
+    text: str,
+    resolver: SecretResolver | None,
+    secrets_decl: dict[str, Any] | None = None,
+) -> str:
     matches = list(_BIND_REF_RE.finditer(text))
     if not matches:
         return text
@@ -250,6 +276,18 @@ async def _resolve_bind_refs_leaf(text: str, resolver: SecretResolver | None) ->
         parts.append(text[last : m.start()])
         if m.group("skey") is not None:
             value = await resolver("secret", m.group("skey"))
+        elif m.group("sname") is not None:
+            sname = m.group("sname")
+            decl = (secrets_decl or {}).get(sname)
+            if decl is None:
+                raise SecretResolutionError(
+                    f"$secrets.{sname} is not declared in this document's "
+                    "secrets: block"
+                )
+            if decl.secret is not None:
+                value = await resolver("secret", decl.secret)
+            else:
+                value = await resolver("env", decl.env)
         else:
             name = m.group("ename")
             default = m.group("edefault")
@@ -440,10 +478,10 @@ class WorkflowEngine:
         #: Phase 4 telemetry (plan §5/§3.9): the `mode` attribute on the
         #: `d3bs.run` span/`d3bs_runs_total` metric — "web" | "serve" |
         #: whatever the caller names its delivery mode. Purely a label;
-        #: never read by engine logic. Defaults to "unknown" so existing
-        #: callers (workflow_runtime.py, tenant_runtime.py) need no
-        #: changes to keep working — wiring the real value through is a
-        #: follow-up in whichever PR owns those call sites.
+        #: never read by engine logic. workflow_runtime.py passes "web"
+        #: (``d3bs web`` / CLI) and tenant_runtime.py passes "serve"
+        #: (``d3bs serve`` + ``d3bs worker``); "unknown" is only the
+        #: default for tests and ad-hoc constructions.
         self._mode = mode
         # H5: injectable (kind, key) -> value resolver for ${secret:KEY}/
         # ${VAR} references inside a node's `with:` — called per action
@@ -1485,7 +1523,7 @@ class WorkflowEngine:
         # triggered by attacker-controlled data that FLOWS THROUGH a
         # $trigger/$nodes ref rather than being literal document text.
         try:
-            with_ = await _resolve_bind_refs(node.with_, self._secret_resolver)
+            with_ = await _resolve_bind_refs(node.with_, self._secret_resolver, rs.doc.secrets)
         except SecretResolutionError as e:
             return "failed", {}, f"secret resolution failed: {e}", None
         try:

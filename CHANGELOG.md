@@ -6,7 +6,23 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-_Nothing yet._
+### Deprecated
+
+- **The legacy fixed ticket→MR pipeline is frozen and will be removed
+  in v0.3** (2026-09-04 review, decision #2; Phase 3.1). Every command
+  that drives it now lives under `d3bs legacy ...`: `d3bs legacy solve`,
+  `d3bs legacy comments`, `d3bs legacy run`, `d3bs legacy agent run`,
+  `d3bs legacy pipelines`, `d3bs legacy daemon start`/`status`. The
+  pre-Phase-3 top-level names (`d3bs solve`, `d3bs comments`, `d3bs
+  run`, `d3bs agent run`, `d3bs pipelines`, `d3bs daemon ...`) still
+  work this release as hidden aliases, but every invocation — either
+  spelling — prints a deprecation notice to stderr. `d3bs agents` is
+  unaffected (agent *definitions* are shared with graph-workflow agent
+  nodes, not legacy-only). `core/followup/` (the MR-babysitting
+  background worker, already unused) is deleted outright rather than
+  frozen. See [`docs/legacy-pipeline.md`](docs/legacy-pipeline.md) for
+  the migration path to graph workflows (the built-in `ticket_to_mr`
+  workflow is the direct replacement).
 
 ## [0.2.0] — UNRELEASED
 
@@ -131,6 +147,28 @@ here by area, with PR numbers linking to the review's finding IDs.
   editor (web #29).
 - Cookie-based session via a server-side auth proxy, strict CSP and
   `Permissions-Policy`, `/login?next=` allowlist (web #33).
+
+### Docs
+
+- **ADR log**: `docs/adr/README.md` (template, numbering rule, index)
+  and `docs/adr/0001-delivery-mode.md` — self-host `d3bs web` + export
+  packs ship first; hosted (`d3bs serve`+`d3bs worker`) is a private
+  beta (trusted tenants, generic-driver-only, `needs_workspace` gated)
+  until task-per-run isolation exists.
+- **Archived** `docs/cloud-saas-roadmap.md` and `docs/followup-agents.md`
+  to `docs/archive/` with banners explaining what superseded each;
+  fixed every inbound link.
+- **`docs/deployment.md` rewritten** for the current product: `d3bs web`
+  (state dir, tokens, backups, upgrade, `/metrics`) and `d3bs serve` +
+  `d3bs worker` on Postgres (topology, migrations, `D3BS_MASTER_KEYS`,
+  rate limits, tenant caps, an inline Docker Compose example for each),
+  with a pointer to the frozen legacy daemon guide.
+- **README**: a "Delivery modes" section (self-host web, export packs,
+  hosted private beta, headless CLI) replacing scattered mentions; a
+  hosted-private-beta badge.
+- **`docs/platform-roadmap.md`**: a "Status (2026-09-04)" table mapping
+  every roadmap section to shipped/partial and the PR numbers that
+  landed it.
 
 ### Added
 

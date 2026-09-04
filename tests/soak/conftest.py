@@ -184,6 +184,29 @@ class MockGitLab:
     ) -> None:
         self.pushes.append((str(workspace), branch))
 
+    async def find_mr_by_source_branch(
+        self, repo: RepoRef, source_branch: str
+    ) -> MR | None:
+        """Mirrors ``GitLabClient.find_mr_by_source_branch`` — the
+        idempotency lookup ``gitlab_create_mr`` (core/workflow/
+        builtin_actions.py) calls before every create, so this stand-in
+        needs it too or every engine-driven MR creation raises
+        ``AttributeError``. Returns the most recent still-``opened`` MR
+        recorded for ``source_branch``, or ``None``.
+        """
+        for rec in reversed(self.created_mrs):
+            if rec["source"] == source_branch and rec["state"] == "opened":
+                return MR(
+                    id=rec["id"],
+                    url=rec["url"],
+                    title=rec["title"],
+                    body=rec["body"],
+                    source_branch=rec["source"],
+                    target_branch=rec["target"],
+                    state=rec["state"],
+                )
+        return None
+
     async def create_mr(
         self,
         repo: RepoRef,
@@ -195,19 +218,24 @@ class MockGitLab:
         draft: bool = False,
         labels: list[str] | None = None,
     ) -> MR:
+        mr_id = str(len(self.created_mrs) + 1)
+        url = f"https://gitlab.example.com/team/foo/app/-/merge_requests/{mr_id}"
         self.created_mrs.append(
             {
+                "id": mr_id,
+                "url": url,
                 "source": source_branch,
                 "target": target_branch,
                 "title": title,
                 "body": body,
                 "draft": draft,
                 "labels": list(labels) if labels else [],
+                "state": "opened",
             }
         )
         return MR(
-            id="1",
-            url="https://gitlab.example.com/team/foo/app/-/merge_requests/1",
+            id=mr_id,
+            url=url,
             title=title,
             body=body,
             source_branch=source_branch,

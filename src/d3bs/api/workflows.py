@@ -36,6 +36,7 @@ from ..core.config import _ENV_PATTERN, WF_ENV_PREFIX, ConfigError, _is_allowed_
 from ..core.workflow.engine import WorkflowEngineError
 from ..core.workflow.schema import (
     SECRET_REF,
+    NodeSpec,
     WorkflowDoc,
     WorkflowValidationError,
     load_workflow,
@@ -214,6 +215,60 @@ def _serve_mode(request: Request) -> bool:
     return bool(request.app.state.mode == "serve")
 
 
+#: Private-beta gate (decision #1, PR 3.5 — see docs/hosted.md's Status
+#: box): hosted mode ships with task-per-run sandbox isolation still
+#: process-level, not per-run (`docs/sandbox-decision.md`) — an operator
+#: opts a trusted deployment into workspace-touching nodes explicitly.
+#: `d3bs web` is unaffected (self-hosted; the operator IS the sandbox
+#: owner). Also read by `hosted/worker.py`/`hosted/dispatch.py` at drive
+#: time — defense in depth against a doc accepted while the flag was set,
+#: then driven after an operator turned it back off.
+WORKSPACE_GATE_ENV = "D3BS_SERVE_ALLOW_WORKSPACE"
+
+
+def workspace_allowed() -> bool:
+    return os.environ.get(WORKSPACE_GATE_ENV, "") not in ("", "0", "false", "False")
+
+
+def first_workspace_node(doc: WorkflowDoc) -> NodeSpec | None:
+    """First node (doc order) that touches a workspace — mirrors
+    ``schema.py``'s own ``touches_workspace`` warning check (``needs_workspace:
+    true``, or an action starting ``workspace.``) plus ``shell.run``
+    explicitly, which needs a live workspace but does not itself set
+    ``needs_workspace`` in the schema. Duplicated rather than imported from
+    ``schema.py`` (3.3's file) — this is a serve-mode POLICY gate, not a
+    structural validation rule, and belongs entirely in ``api/``/the
+    worker (see this PR's brief)."""
+    for node in doc.nodes:
+        if node.needs_workspace:
+            return node
+        if node.type == "action" and (
+            (node.action or "").startswith("workspace.") or node.action == "shell.run"
+        ):
+            return node
+    return None
+
+
+def check_workspace_allowed(doc: WorkflowDoc) -> None:
+    """Raise a 422 iff ``doc`` touches a workspace and the operator flag
+    is unset — called at PUT (and restore) and at trigger, serve mode
+    only. The message text is part of the contract (brief's exact
+    suffix) — an operator grepping logs finds the flag name in the error
+    itself."""
+    if workspace_allowed():
+        return
+    node = first_workspace_node(doc)
+    if node is None:
+        return
+    raise HTTPException(
+        status_code=422,
+        detail=(
+            f"node {node.id!r}: private beta: workspace nodes are disabled "
+            f"in hosted mode (operator flag {WORKSPACE_GATE_ENV})"
+        ),
+    )
+
+
 async def _resolve_doc(request: Request, name: str) -> WorkflowDoc:
     """Trigger/export resolution: stored (strict) → builtin → 404.
 
@@ -278,10 +333,8 @@ async def get_workflow(request: Request, name: str) -> dict[str, Any]:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         webhook_url: str | None = None
         if _serve_mode(request) and doc.trigger.type == "webhook":
-            pool = await request.app.state.base_store._pool()
-            token = await pool.fetchval(
-                "SELECT webhook_token FROM tenants WHERE tenant_id = $1",
-                request.state.principal.tenant_id,
+            token = await request.app.state.tenant_directory.webhook_token_for_tenant(
+                request.state.principal.tenant_id
             )
             if token:
                 webhook_url = f"/webhooks/{doc.trigger.provider}/{token}"
@@ -338,6 +391,8 @@ async def _validate_for_store(
                 ]
             },
         )
+    if _serve_mode(request):
+        check_workspace_allowed(doc)
     if _serve_mode(request) and doc.trigger.type == "webhook":
         # Registration-time fail-secure: a webhook-bound workflow needs a
         # non-empty provider secret BEFORE it can be saved — the per-
@@ -420,35 +475,17 @@ async def _sync_schedule(request: Request, name: str, doc: WorkflowDoc) -> None:
 
 async def _sync_webhook_binding(request: Request, name: str, doc: WorkflowDoc) -> None:
     """Keep the webhook_bindings projection consistent with the stored doc."""
-    import json as _json
-
     principal = request.state.principal
-    pool = await request.app.state.base_store._pool()
+    store = request.app.state.base_store
     if doc.trigger.type == "webhook":
-        await pool.execute(
-            "INSERT INTO webhook_bindings (tenant_id, provider, workflow_name,"
-            " events_json) VALUES ($1, $2, $3, $4)"
-            " ON CONFLICT (tenant_id, provider, workflow_name)"
-            " DO UPDATE SET events_json = excluded.events_json",
+        await store.sync_webhook_binding(
             principal.tenant_id,
-            doc.trigger.provider,
-            name,
-            _json.dumps(doc.trigger.events),
-        )
-        # a provider change must not leave a stale binding behind
-        await pool.execute(
-            "DELETE FROM webhook_bindings WHERE tenant_id = $1"
-            " AND workflow_name = $2 AND provider != $3",
-            principal.tenant_id,
-            name,
-            doc.trigger.provider,
+            provider=doc.trigger.provider,
+            workflow_name=name,
+            events=doc.trigger.events,
         )
     else:
-        await pool.execute(
-            "DELETE FROM webhook_bindings WHERE tenant_id = $1 AND workflow_name = $2",
-            principal.tenant_id,
-            name,
-        )
+        await store.delete_webhook_binding(principal.tenant_id, name)
 
 
 @router.delete("/workflows/{name}", status_code=204)
@@ -458,11 +495,8 @@ async def delete_workflow(request: Request, name: str) -> Response:
     if not await _store(request).delete_workflow(name):
         raise HTTPException(status_code=404, detail=f"unknown workflow {name!r}")
     if _serve_mode(request):
-        pool = await request.app.state.base_store._pool()
-        await pool.execute(
-            "DELETE FROM webhook_bindings WHERE tenant_id = $1 AND workflow_name = $2",
-            request.state.principal.tenant_id,
-            name,
+        await request.app.state.base_store.delete_webhook_binding(
+            request.state.principal.tenant_id, name
         )
     return Response(status_code=204)
 
@@ -518,6 +552,12 @@ async def trigger_workflow(
     doc = await _resolve_doc(request, name)
     inputs = body.inputs if body is not None else {}
     if _serve_mode(request):
+        # A stored doc is already gated at PUT (`_validate_for_store`);
+        # this also covers a BUILTIN workflow (never PUT, so never gated
+        # there — e.g. `ticket_to_mr`, which needs a workspace) and, per
+        # this PR's design, is the belt to `_validate_for_store`'s
+        # braces if a doc was ever written before this gate existed.
+        check_workspace_allowed(doc)
         from ..hosted.dispatch import create_leased_run
 
         # Admission control: a run that would drive on the PLATFORM
