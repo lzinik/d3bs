@@ -444,6 +444,17 @@ map — is a load-time validation error, because those are the places a
 resolved value could reach an agent's system prompt, a condition
 evaluation, or a trigger input before the resolver ever runs.
 
+**PR 3.3 / decision #4 (sigil collapse):** the preferred spelling is now
+a document-level `secrets:` block —
+`secrets: {GITLAB_TOKEN: {secret: gitlab_token}, API_HOST: {env: API_HOST}}`
+— referenced as `$secrets.GITLAB_TOKEN` inside `with:`. It resolves
+through the exact same bind-time path and carries the identical
+placement restriction (`with:` only); `${secret:KEY}`/`${VAR}` keep
+working, with a load-time deprecation warning when the document has no
+`secrets:` block at all (`D3BS_CONDITIONS_STRICT=1` turns that, and the
+condition-grammar fallback, into a load-time error instead — see
+`docs/adr/0002-condition-language.md`).
+
 The document itself is **never substituted**: `doc_json` (the run's
 stored snapshot, returned by `GET /api/runs/{id}`) always keeps the
 literal `${secret:KEY}` text, for the run's entire lifetime. The
