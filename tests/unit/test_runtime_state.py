@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -316,3 +317,98 @@ async def test_graph_legacy_mode_checkpoint_next_has_no_eligible(
     view = await state.frontier()
     assert view["eligible"] == []
     assert view["budget"] == {"used": 0, "max": None}
+
+
+# ---------------------------------------------------------------------------
+#  Graph mode + human nodes (PR 5.1, `type: human`, merged into main):
+#  outputs.decision validation before a human node's record is accepted.
+# ---------------------------------------------------------------------------
+
+
+def _human_doc(*, timeout: str | None) -> dict[str, Any]:
+    node: dict[str, Any] = {
+        "id": "gate", "type": "human",
+        "prompt": "Ship it?",
+        "choices": ["approve", "reject"],
+        "edge_mode": "first",  # the catch-all (gate->failed) must not
+        # co-fire alongside gate->ship — same pattern as ci_babysitter's
+        # `check` node.
+    }
+    if timeout is not None:
+        node["timeout"] = timeout
+    return {
+        "workflow": "approval_demo",
+        "start": "gate",
+        "nodes": [
+            node,
+            {"id": "ship", "type": "action", "action": "demo.ship", "with": {}},
+        ],
+        "edges": [
+            {"from": "gate", "to": "ship",
+             "if": "$nodes.gate.outputs.decision == 'approve'"},
+            {"from": "gate", "to": "failed"},
+            {"from": "ship", "to": "done"},
+        ],
+        "limits": {"max_node_executions": 10, "max_duration": "1h", "max_llm_calls": 0},
+    }
+
+
+def _human_state(tmp_path: Path, *, timeout: str | None = "2h") -> RunStateFile:
+    guide = GraphGuide(load_workflow_doc(_human_doc(timeout=timeout)))
+    return RunStateFile(tmp_path / ".d3bs-run.json", guide=guide)
+
+
+async def test_graph_human_node_missing_decision_rejected(tmp_path: Path) -> None:
+    state = _human_state(tmp_path)
+    await state.init("approval_demo")
+    with pytest.raises(
+        StateError,
+        match=r"human node 'gate' requires outputs\.decision to be one of "
+              r"\['approve', 'reject', 'timeout'\]; got None",
+    ):
+        await state.record_node("gate", "ok")
+
+
+async def test_graph_human_node_invalid_decision_rejected(tmp_path: Path) -> None:
+    state = _human_state(tmp_path)
+    await state.init("approval_demo")
+    with pytest.raises(StateError, match="do not guess or invent one"):
+        await state.record_node("gate", "ok", outputs={"decision": "maybe"})
+
+
+async def test_graph_human_node_valid_decision_accepted(tmp_path: Path) -> None:
+    state = _human_state(tmp_path)
+    await state.init("approval_demo")
+    out = await state.record_node("gate", "ok", outputs={"decision": "approve"})
+    assert out["next"] == ["ship"]
+
+
+async def test_graph_human_node_timeout_decision_accepted_when_declared(
+    tmp_path: Path,
+) -> None:
+    state = _human_state(tmp_path, timeout="2h")
+    await state.init("approval_demo")
+    out = await state.record_node("gate", "ok", outputs={"decision": "timeout"})
+    assert out["next"] == ["failed"]  # the catch-all — "timeout" != "approve"
+    assert out["run_status"] == "failed"
+
+
+async def test_graph_human_node_timeout_rejected_when_not_declared(
+    tmp_path: Path,
+) -> None:
+    state = _human_state(tmp_path, timeout=None)
+    await state.init("approval_demo")
+    with pytest.raises(StateError, match=r"one of \['approve', 'reject'\]; got 'timeout'"):
+        await state.record_node("gate", "ok", outputs={"decision": "timeout"})
+
+
+async def test_graph_human_node_budget_escalation_bypasses_decision_check(
+    tmp_path: Path,
+) -> None:
+    """Same bypass as the eligibility gate: a budget-forced escalation
+    must always be reachable, even mid-human-node with no real decision."""
+    guide = GraphGuide(load_workflow_doc(_human_doc(timeout="2h")))
+    state = RunStateFile(tmp_path / ".d3bs-run.json", guide=guide)
+    await state.init("approval_demo", limits={"max_node_executions": 0})
+    out = await state.record_node("gate", "escalated", run_status="escalated")
+    assert out["run_status"] == "escalated"
