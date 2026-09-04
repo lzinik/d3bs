@@ -4,7 +4,12 @@
 ``claude_agent_sdk`` — directly or through the two modules that do
 (``core.stage_runner``, ``core.tool_server``). Agent execution enters
 through the injected ``StageRunner`` callable; the Claude driver is
-wired only in ``d3bs.workflow_runtime``.
+wired only in ``d3bs.workflow_runtime``. It also must not import
+``d3bs.core.pipeline`` — the frozen legacy pipeline (Phase 3, decision
+#2): the types the engine needs (``StageSpec``/``StageResult``/
+``StageRunner``/``PipelineError``/``resolve_ref``) live in
+``core/workflow/stage.py`` instead, and ``core.pipeline`` re-exports
+them for its own (legacy) callers.
 
 ``api/`` has a related but weaker invariant: it must not import
 ``d3bs.hosted`` *at module level* (the no-postgres unit leg would fail
@@ -36,6 +41,11 @@ FORBIDDEN = (
     "claude_agent_sdk",
     "d3bs.core.stage_runner",
     "d3bs.core.tool_server",
+    # Phase 3 legacy freeze (decision #2): the legacy pipeline is frozen
+    # and removed at v0.3. StageSpec/StageResult/StageRunner/PipelineError/
+    # resolve_ref moved to core/workflow/stage.py precisely so the engine
+    # core never needs core.pipeline again.
+    "d3bs.core.pipeline",
 )
 
 #: api/-only, module-level-only (see module docstring): lazy, function-local

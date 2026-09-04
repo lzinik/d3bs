@@ -1,5 +1,9 @@
 """d3bs CLI — graph workflows (`d3bs web`, `d3bs workflow run ...`) plus
-the legacy one-shot pipeline (`d3bs solve PROJ-123 --repo team/foo/app`).
+the frozen legacy one-shot pipeline, now under `d3bs legacy ...`
+(`d3bs legacy solve PROJ-123 --repo team/foo/app`; removed in v0.3 — see
+docs/legacy-pipeline.md). The pre-Phase-3 top-level names (`d3bs solve`,
+`d3bs run`, `d3bs comments`, `d3bs pipelines`, `d3bs agent run`,
+`d3bs daemon ...`) still work as hidden aliases this release.
 
 Zero-YAML bootstrap: env vars are the minimum required input. A local
 `./config/` directory (or any path via `--overrides`) can overlay any
@@ -51,6 +55,53 @@ def _main(
 
 def _setup_logging(verbose: bool, log_format: str = "text") -> None:
     setup_logging(verbose=verbose, json_format=(log_format == "json"))
+
+
+# ---------------------------------------------------------------------------
+#  `d3bs legacy` — the frozen fixed ticket→MR pipeline (removed in v0.3)
+# ---------------------------------------------------------------------------
+#
+# Decision #2 (2026-09-02 review, plan §5 Phase 3.1): the legacy pipeline
+# is FROZEN now and DELETED at v0.3. Every command that only drives the
+# fixed orchestrator/daemon lives under `d3bs legacy ...`; the old
+# top-level names keep working as hidden aliases (so existing scripts
+# don't break this release) but every invocation — alias or canonical —
+# prints a deprecation notice to stderr exactly once. New work goes
+# through graph workflows (`d3bs workflow ...` / `d3bs web`) instead —
+# see docs/legacy-pipeline.md.
+#
+# Implementation note: each moved command is defined as a plain function
+# (no `@app.command()`/`@legacy_app.command()` decorator) and then
+# registered on BOTH the new `legacy_app` (or a nested legacy sub-app)
+# and the original top-level (or `agent`/`daemon` sub-app, now hidden)
+# location — same function object, two entry points. The deprecation
+# notice is printed from inside the function body, not the registration,
+# so it fires regardless of which entry point was used.
+
+_LEGACY_DEPRECATION_MSG = (
+    "deprecated: the fixed ticket→MR pipeline is frozen and will be "
+    "removed in v0.3; use graph workflows (d3bs workflow ...) — see "
+    "docs/legacy-pipeline.md"
+)
+
+
+def _legacy_notice() -> None:
+    """Print the standard legacy-pipeline deprecation line to stderr."""
+    typer.secho(_LEGACY_DEPRECATION_MSG, fg=typer.colors.YELLOW, err=True)
+
+
+legacy_app = typer.Typer(
+    help="The frozen fixed ticket→MR pipeline (deprecated, removed in "
+    "v0.3) — see docs/legacy-pipeline.md.",
+)
+legacy_agent_app = typer.Typer(
+    help="Run individual legacy agents outside the full pipeline."
+)
+legacy_app.add_typer(legacy_agent_app, name="agent")
+legacy_daemon_app = typer.Typer(
+    help="Run the legacy pipeline as a background webhook server."
+)
+legacy_app.add_typer(legacy_daemon_app, name="daemon")
 
 
 def _parse_repo(repo_str: str, default_host: str | None = None) -> RepoRef:
@@ -222,7 +273,6 @@ def _resolve_repo(
 # ----------------------------------------------------------------------------
 
 
-@app.command()
 def solve(
     ticket_id: str = typer.Argument(..., help="Provider ticket id, e.g. PROJ-123"),
     repo: str | None = typer.Option(
@@ -281,7 +331,12 @@ def solve(
     verbose: bool = typer.Option(False, "-v", "--verbose"),
     log_format: str = typer.Option("text", "--log-format", help="Log output format: text (default) or json.", envvar="D3BS_LOG_FORMAT"),
 ) -> None:
-    """Read a ticket, implement the fix in a sandbox, and open an MR."""
+    """Read a ticket, implement the fix in a sandbox, and open an MR.
+
+    Deprecated — this drives the frozen legacy pipeline (removed in
+    v0.3). Use ``d3bs workflow run ticket_to_mr`` instead.
+    """
+    _legacy_notice()
     _setup_logging(verbose, log_format)
 
     try:
@@ -317,7 +372,10 @@ def solve(
     sys.exit(asyncio.run(run()))
 
 
-@app.command()
+legacy_app.command(name="solve")(solve)
+app.command(name="solve", hidden=True)(solve)
+
+
 def comments(
     mr_id: str = typer.Argument(..., help="GitLab MR IID (e.g. 42)."),
     repo: str | None = typer.Option(
@@ -344,7 +402,12 @@ def comments(
     For each comment, d3bs classifies (code_change / question /
     disagreement_stylistic / disagreement_safety), applies the change
     or posts a reply, and pushes any edits back to the MR's source branch.
+
+    Deprecated — this drives the frozen legacy pipeline (removed in
+    v0.3). Graph workflows handle review comments via workflow actions
+    instead; see docs/legacy-pipeline.md.
     """
+    _legacy_notice()
     _setup_logging(verbose, log_format)
 
     try:
@@ -393,24 +456,36 @@ def comments(
     sys.exit(asyncio.run(run()))
 
 
+legacy_app.command(name="comments")(comments)
+app.command(name="comments", hidden=True)(comments)
+
+
 @app.command(name="agents")
 def list_agents() -> None:
-    """List built-in agents."""
+    """List built-in agents (referenced by graph workflow agent nodes)."""
     from .agents import BUILTIN_AGENTS
 
     for name, defaults in sorted(BUILTIN_AGENTS.items()):
         typer.echo(f"  {name:20} — {defaults['description']}")
 
 
-@app.command(name="pipelines")
 def list_pipelines() -> None:
-    """List built-in pipelines."""
+    """List built-in pipelines.
+
+    Deprecated — built-in pipelines drive the frozen legacy pipeline
+    (removed in v0.3). See docs/legacy-pipeline.md.
+    """
+    _legacy_notice()
     from .pipelines import BUILTIN_PIPELINES
 
     for name, spec in sorted(BUILTIN_PIPELINES.items()):
         typer.echo(f"  {name:20} — {spec.get('description', '')}")
         for stage in spec["stages"]:
             typer.echo(f"      · {stage['id']} ({stage.get('agent') or stage.get('runner') or '?'})")
+
+
+legacy_app.command(name="pipelines")(list_pipelines)
+app.command(name="pipelines", hidden=True)(list_pipelines)
 
 
 # ---------------------------------------------------------------------------
@@ -647,10 +722,9 @@ def config_check(
 # ---------------------------------------------------------------------------
 
 agent_app = typer.Typer(help="Run individual agents outside the full pipeline.")
-app.add_typer(agent_app, name="agent")
+app.add_typer(agent_app, name="agent", hidden=True)
 
 
-@agent_app.command(name="run")
 def agent_run(
     agent_name: str = typer.Argument(..., help="Built-in agent name (e.g. ticket_reader)."),
     ticket: str | None = typer.Option(None, "--ticket", "-t", help="Jira ticket id."),
@@ -683,7 +757,11 @@ def agent_run(
       d3bs agent run mr_author --mr 42 --repo team/app
 
       d3bs agent run ticket_reader --json '{"ticket": {"id": "X", "title": "t", "body": "..."}}'
+
+    Deprecated — this drives the frozen legacy pipeline's agent-resolution
+    chains (removed in v0.3). See docs/legacy-pipeline.md.
     """
+    _legacy_notice()
     import json
 
     from .agent_runner import run_agent
@@ -741,8 +819,12 @@ def agent_run(
     sys.exit(asyncio.run(_run()))
 
 
+legacy_agent_app.command(name="run")(agent_run)
+agent_app.command(name="run")(agent_run)
+
+
 # ---------------------------------------------------------------------------
-#  `d3bs run` — named mini-pipeline presets
+#  `d3bs run` — named mini-pipeline presets (legacy — see `d3bs legacy run`)
 # ---------------------------------------------------------------------------
 
 
@@ -873,7 +955,6 @@ def _print_context_report(outputs: dict) -> None:
     w("═" * 68, fg=typer.colors.CYAN)
 
 
-@app.command(name="run")
 def run_preset(
     preset: str = typer.Argument(
         ...,
@@ -926,7 +1007,11 @@ def run_preset(
       d3bs run explore PROJ-123 --repo team/app
 
       d3bs run enrich-mr 42 --repo team/app
+
+    Deprecated — this drives the frozen legacy pipeline's agent-resolution
+    chains (removed in v0.3). See docs/legacy-pipeline.md.
     """
+    _legacy_notice()
     import json
 
     from .agent_runner import run_agent
@@ -998,6 +1083,10 @@ def run_preset(
             return 1
 
     sys.exit(asyncio.run(_run()))
+
+
+legacy_app.command(name="run")(run_preset)
+app.command(name="run", hidden=True)(run_preset)
 
 
 # ---------------------------------------------------------------------------
@@ -1813,10 +1902,9 @@ def token_revoke(
 # ---------------------------------------------------------------------------
 
 daemon_app = typer.Typer(help="Run d3bs as a background webhook server.")
-app.add_typer(daemon_app, name="daemon")
+app.add_typer(daemon_app, name="daemon", hidden=True)
 
 
-@daemon_app.command()
 def start(
     host: str = typer.Option(
         "127.0.0.1",
@@ -1834,7 +1922,12 @@ def start(
     verbose: bool = typer.Option(False, "-v", "--verbose"),
     log_format: str = typer.Option("text", "--log-format", help="Log output format: text (default) or json.", envvar="D3BS_LOG_FORMAT"),
 ) -> None:
-    """Start the d3bs daemon (webhook server + worker pool)."""
+    """Start the d3bs daemon (webhook server + worker pool).
+
+    Deprecated — the daemon drives the frozen legacy pipeline (removed
+    in v0.3). Use ``d3bs web`` (graph workflows) instead.
+    """
+    _legacy_notice()
     _setup_logging(verbose, log_format)
 
     try:
@@ -1851,11 +1944,19 @@ def start(
     asyncio.run(run_daemon(config, host=host, port=port, workers=workers))
 
 
-@daemon_app.command("status")
+legacy_daemon_app.command(name="start")(start)
+daemon_app.command(name="start")(start)
+
+
 def daemon_status(
     port: int = typer.Option(8080, "--port", envvar="D3BS_DAEMON_PORT"),
 ) -> None:
-    """Query the running daemon's status."""
+    """Query the running daemon's status.
+
+    Deprecated — the daemon drives the frozen legacy pipeline (removed
+    in v0.3).
+    """
+    _legacy_notice()
     import json
 
     import httpx
@@ -1875,6 +1976,10 @@ def daemon_status(
     except Exception as e:
         typer.secho(f"Error: {e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from e
+
+
+legacy_daemon_app.command(name="status")(daemon_status)
+daemon_app.command(name="status")(daemon_status)
 
 # ---------------------------------------------------------------------------
 #  `d3bs cache` — inspect and reclaim disk used by the on-disk caches
@@ -2258,8 +2363,12 @@ def init(
     )
     typer.echo("")
     typer.echo("  Try:")
-    typer.echo("    d3bs solve PROJ-123 --repo team/app")
-    typer.echo("    d3bs daemon start  (for webhook mode)")
+    typer.echo("    d3bs web  (graph workflows — the supported path)")
+    typer.echo(
+        "    d3bs workflow run ticket_to_mr --input ticket_id=PROJ-123 "
+        "--input repo_host=gitlab.example.com --input repo_path=team/app"
+    )
+    typer.echo("    d3bs legacy solve PROJ-123 --repo team/app  (deprecated, removed in v0.3)")
     typer.echo("")
     typer.echo("  For deployment: see docs/deployment.md")
     typer.echo("")
@@ -2975,3 +3084,13 @@ def workflow_export(
     typer.echo(f"exported {doc.workflow} → {out}")
     for path in written:
         typer.echo(f"  {path.relative_to(out)}")
+
+
+# ---------------------------------------------------------------------------
+#  `d3bs legacy` registration — MUST be the last `app.add_typer(...)` call
+#  in this module: Typer/Click lists top-level groups in registration
+#  order, and `d3bs --help` is required to list `legacy` last (PR 3.1
+#  acceptance criterion 2).
+# ---------------------------------------------------------------------------
+
+app.add_typer(legacy_app, name="legacy")

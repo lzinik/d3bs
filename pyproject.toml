@@ -119,6 +119,7 @@ markers = [
     "requires_claude_cli: needs the claude CLI + CLAUDE_LIVE=1 (spends the user's subscription tokens)",
     "requires_postgres: needs a Postgres at $D3BS_TEST_POSTGRES_DSN (admin DSN; tests create scratch databases)",
     "requires_docker: needs a running Docker daemon",
+    "legacy: exercises the frozen legacy pipeline (core.pipeline / orchestrator), removed at v0.3",
 ]
 
 # ---------------------------------------------------------------------------

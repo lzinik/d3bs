@@ -841,13 +841,15 @@ class GitLabClient(RepoProvider):
             return None
 
     # ------------------------------------------------------------------
-    # MR followup endpoints (consumed by d3bs.core.followup tasks)
+    # MR babysitting endpoints (consumed by the `repo.check_mr` workflow
+    # action in core/workflow/builtin_actions.py)
     # ------------------------------------------------------------------
     #
-    # The followup subsystem (CIWatcher / RebaseWatcher / MergeReadiness)
-    # polls these methods on intervals to babysit open MRs through to
-    # merge / close. The methods are deliberately tight in scope — each
-    # returns only the fields the corresponding watcher needs.
+    # Watcher workflows poll these methods, via `repo.check_mr`, to babysit
+    # open MRs through to merge / close. The methods are deliberately
+    # tight in scope — each returns only the fields the action needs.
+    # (The legacy, now-deleted `core.followup` subsystem used to consume
+    # these too — see docs/legacy-pipeline.md for the migration path.)
 
     async def latest_pipeline_status(
         self,
@@ -947,7 +949,7 @@ class GitLabClient(RepoProvider):
             "checking" | "unchecked"
           - ``approved``: bool (only meaningful on GitLab Premium+)
 
-        The followup MergeReadiness task uses this to decide between
+        Used by the merge-readiness workflow action to decide between
         terminate / noop / auto-merge.
         """
         self._check_host(repo)

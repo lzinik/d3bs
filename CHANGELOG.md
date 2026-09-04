@@ -6,7 +6,23 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-_Nothing yet._
+### Deprecated
+
+- **The legacy fixed ticket→MR pipeline is frozen and will be removed
+  in v0.3** (2026-09-04 review, decision #2; Phase 3.1). Every command
+  that drives it now lives under `d3bs legacy ...`: `d3bs legacy solve`,
+  `d3bs legacy comments`, `d3bs legacy run`, `d3bs legacy agent run`,
+  `d3bs legacy pipelines`, `d3bs legacy daemon start`/`status`. The
+  pre-Phase-3 top-level names (`d3bs solve`, `d3bs comments`, `d3bs
+  run`, `d3bs agent run`, `d3bs pipelines`, `d3bs daemon ...`) still
+  work this release as hidden aliases, but every invocation — either
+  spelling — prints a deprecation notice to stderr. `d3bs agents` is
+  unaffected (agent *definitions* are shared with graph-workflow agent
+  nodes, not legacy-only). `core/followup/` (the MR-babysitting
+  background worker, already unused) is deleted outright rather than
+  frozen. See [`docs/legacy-pipeline.md`](docs/legacy-pipeline.md) for
+  the migration path to graph workflows (the built-in `ticket_to_mr`
+  workflow is the direct replacement).
 
 ## [0.2.0] — UNRELEASED
 
