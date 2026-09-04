@@ -337,6 +337,41 @@ def test_retry_on_retry_safe_action_is_allowed() -> None:
     )
 
 
+def test_retry_on_http_request_never_rerun_is_rejected() -> None:
+    """PR 5.3: `http.request` (any method, NEVER_RERUN — no dedup key for
+    an arbitrary POST/PUT/PATCH/DELETE) is picked up by
+    `_builtin_action_classes` the same as any other builtin."""
+    with pytest.raises(WorkflowValidationError, match="never_rerun"):
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {
+                        "id": "a", "type": "action", "action": "http.request",
+                        "retry": {"max": 1},
+                        "with": {"url": "https://example.com", "method": "POST"},
+                    },
+                    {"id": "b", "type": "action", "action": "x.z"},
+                ],
+            )
+        )
+
+
+def test_retry_on_http_fetch_retry_safe_is_allowed() -> None:
+    """`http.fetch` (GET/HEAD only) is RETRY_SAFE — keeps its retry.max."""
+    load_workflow_doc(
+        _doc(
+            nodes=[
+                {
+                    "id": "a", "type": "action", "action": "http.fetch",
+                    "retry": {"max": 2},
+                    "with": {"url": "https://example.com"},
+                },
+                {"id": "b", "type": "action", "action": "x.z"},
+            ],
+        )
+    )
+
+
 def test_retry_on_unregistered_action_is_not_this_checks_job() -> None:
     """An unknown action name is a separate, pre-existing validation
     concern (the builder's own action-name check); this rule only fires

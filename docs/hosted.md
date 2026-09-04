@@ -176,6 +176,20 @@ process-level, a tenant cannot set them through any API) allows:
   actual "run against my own local Ollama from a hosted worker" knob,
   e.g. ``D3BS_EGRESS_ALLOW_HOSTS=127.0.0.1,localhost``.
 
+The workflow engine's generic ``http.fetch``/``http.request`` actions
+(Phase 5, PR 5.3 — ``core/workflow/builtin_actions.py``) apply this same
+policy to every request they make, not just base URLs: the initial
+``url`` argument AND every redirect ``Location`` the target sends back
+are each validated through ``validate_outbound_url`` before that hop's
+request goes out, untrusted (never ``trusted_operator_config=True`` — a
+workflow document's ``url`` is tenant-controlled). ``Authorization`` is
+dropped across a cross-host redirect, and ``assert_resolved_ip_allowed``
+runs a second time immediately before each hop's request — see
+``docs/threat-model.md`` §3.7 for the full breakdown, including
+``shell.run`` (sandbox-only, never the host) and ``mcp.call`` (only ever
+reaches an operator-configured ``DevflowConfig.mcp_servers`` entry, never
+one a workflow document can define itself).
+
 **Not built here — Phase 2 scope:** this validates the hostname's
 *current* DNS answer at write time and again at construction time,
 which narrows but does not close a DNS-rebinding window (the resolved

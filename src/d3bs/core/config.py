@@ -22,7 +22,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 # ----------------------------------------------------------------------------
 #  Errors
@@ -519,6 +526,124 @@ class LLMConfig(BaseModel):
     _trusted_operator: bool = PrivateAttr(default=False)
 
 
+#: Phase 5 / PR 5.3: caps on the `mcp.call` action — see `MCPServerConfig`
+#: below. A per-call `timeout_seconds` argument is clamped to at most the
+#: server's own `timeout_seconds`, which is itself clamped here to this
+#: ceiling at config load time.
+MCP_SERVER_TIMEOUT_SECONDS_CAP = 300.0
+
+
+class MCPServerConfig(BaseModel):
+    """One entry in ``DevflowConfig.mcp_servers`` — an operator-configured
+    MCP server the `mcp.call` builtin action (``core/workflow/builtin_actions.py``)
+    may connect to.
+
+    This config is **operator-only**: it lives in ``config.yaml`` (or the
+    process env, via the same ``${VAR}``/``${VAR:-default}`` expansion every
+    other config field gets — see ``_walk_and_expand`` at the top of this
+    module) next to ``providers``. A workflow document can *reference* a
+    server by name (the `mcp.call` action's `server` argument) but can
+    never define one — the set of servers a run may reach is fixed by
+    whoever deployed d3bs, the same trust split ``ProviderConfig`` draws
+    for Jira/GitLab credentials.
+
+    Fields
+    ------
+    transport:
+        ``"stdio"`` — spawn ``command`` as a child process and speak MCP
+        over its stdin/stdout (``mcp.client.stdio.stdio_client``). The
+        child's environment is exactly ``env`` below — it does **not**
+        inherit this process's environment (no ambient credentials/PATH
+        leak into a server an operator configured for a narrower purpose).
+        ``"streamable-http"`` — connect to ``url`` over HTTP
+        (``mcp.client.streamable_http.streamable_http_client``); ``url``
+        is validated through ``core/urlpolicy.py`` the same way every
+        other operator-controlled base URL is (``trusted_operator_config
+        =True`` — see that module's docstring — the structural checks
+        (absolute URL, http/https scheme, no userinfo, no query/fragment)
+        still always apply).
+    command, args:
+        The child process to spawn for ``"stdio"``. Required (``command``)
+        for that transport; ignored for ``"streamable-http"``.
+    url:
+        The server endpoint for ``"streamable-http"``. Required for that
+        transport; ignored for ``"stdio"``.
+    headers:
+        Extra HTTP headers sent with every ``"streamable-http"`` request
+        (e.g. ``{"Authorization": "Bearer ${secret:MCP_TOKEN}"}``). Expanded
+        by the same operator-config ``${VAR}``/``${secret:...}``-shaped
+        mechanism as ``AuthConfig.token`` — see the module docstring; this
+        is plain env expansion (``_walk_and_expand``, at config-load time),
+        distinct from the workflow engine's per-run ``${secret:KEY}`` bind
+        (``core/workflow/engine.py``), since this config is never part of
+        a stored workflow document.
+    env:
+        Environment variables added for the ``"stdio"`` child, on top of
+        (and overriding, on name collision) the small fixed safe-inherit
+        set the ``mcp`` SDK's own ``stdio_client`` always unions in —
+        ``HOME``, ``LOGNAME``, ``PATH``, ``SHELL``, ``TERM``, ``USER``
+        (``mcp.client.stdio.DEFAULT_INHERITED_ENV_VARS``; a handful of
+        platform frameworks, e.g. macOS's ``__CF_USER_TEXT_ENCODING``,
+        may add a couple more outside the SDK's control). This is a
+        real, if narrower-than-ideal, isolation boundary: the *rest* of
+        this process's environment — every ``D3BS_*``/provider-token
+        env var included — never reaches the child regardless of what
+        ``env`` contains, since the SDK builds the child's environment
+        from that fixed safe list plus ``env`` only, never from
+        ``os.environ`` wholesale. There is currently no SDK option to
+        suppress the safe-inherit set entirely; an empty dict (the
+        default) means the child gets exactly that fixed set and
+        nothing else.
+    timeout_seconds:
+        Ceiling for one `mcp.call` invocation against this server
+        (connect + initialize + list_tools + call_tool, wrapped in a
+        single deadline). Default 60s, clamped to at most
+        ``MCP_SERVER_TIMEOUT_SECONDS_CAP`` (300s) at load time. A
+        per-call `timeout_seconds` action argument may only lower this,
+        never raise it.
+    max_output_bytes:
+        Cap, in encoded-UTF-8 bytes, on the `mcp.call` action's `content`
+        output — mirrors the sandbox's own `max_output_bytes` cap for the
+        same reason (bound host memory / journal-row size against a
+        misbehaving or hostile tool result). Default 256 KiB. Not
+        overridable per call — only the operator who configured the
+        server sets it.
+    """
+
+    transport: Literal["stdio", "streamable-http"]
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    url: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    env: dict[str, str] = Field(default_factory=dict)
+    timeout_seconds: float = 60.0
+    max_output_bytes: int = 262_144  # 256 KiB
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def _validate_timeout_seconds(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError(f"timeout_seconds must be positive, got {v!r}")
+        return min(v, MCP_SERVER_TIMEOUT_SECONDS_CAP)
+
+    @field_validator("max_output_bytes")
+    @classmethod
+    def _validate_mcp_max_output_bytes(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError(f"max_output_bytes must be positive, got {v!r}")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_transport_fields(self) -> MCPServerConfig:
+        if self.transport == "stdio" and not self.command:
+            raise ValueError("MCPServerConfig: transport 'stdio' requires 'command'")
+        if self.transport == "streamable-http" and not self.url:
+            raise ValueError(
+                "MCPServerConfig: transport 'streamable-http' requires 'url'"
+            )
+        return self
+
+
 class DevflowConfig(BaseModel):
     """Root configuration object for a d3bs run.
 
@@ -546,6 +671,12 @@ class DevflowConfig(BaseModel):
     providers:
         Dict of provider name → ``ProviderConfig``. Must include both
         ``"jira"`` and ``"gitlab"`` for ``d3bs solve`` to run.
+    mcp_servers:
+        Dict of server name → ``MCPServerConfig`` — operator-configured
+        MCP servers the `mcp.call` builtin action may connect to. See
+        ``MCPServerConfig`` for the field-level detail. Empty by default:
+        `mcp.call` against an unconfigured server name fails with
+        ``ActionError`` naming the servers that *are* configured.
     agents_dir, pipelines_dir, prompts_dir:
         Paths (resolved relative to the config file's directory) for
         user overlay YAMLs.
@@ -560,6 +691,7 @@ class DevflowConfig(BaseModel):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
+    mcp_servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
     # Paths are resolved relative to the config file's directory unless absolute.
     agents_dir: str = "config/agents"
     pipelines_dir: str = "config/pipelines"

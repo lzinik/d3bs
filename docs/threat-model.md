@@ -347,6 +347,113 @@ base, SHA-pinned Actions, a real release workflow. Until then, treat
 `main` as running on a floating, unaudited-at-the-full-closure
 dependency tree.
 
+### 3.7 (g) Generic actions: workflow-author-chosen HTTP calls, shell
+commands, and MCP tool calls (Phase 5, PR 5.3)
+
+**Entry points**: a workflow document's `with:` args on an `http.fetch`,
+`http.request`, `shell.run`, or `mcp.call` node — the same trust tier as
+3.1's malicious-workflow-author, but these four actions are qualitatively
+different from the curated ones: their whole purpose is to let a
+workflow author reach an arbitrary URL, run an arbitrary command, or call
+an arbitrary tool the *operator* (not the workflow author) configured.
+`core/workflow/builtin_actions.py`.
+
+**Enforced today**:
+- **Per-hop egress policy on `http.fetch`/`http.request`** (`_validate_hop_url`,
+  `builtin_actions.py:448`): the initial `url` AND every redirect
+  `Location` go through `core/urlpolicy.py::validate_outbound_url` —
+  untrusted (`trusted_operator_config` is never set for these — a
+  workflow's `url` argument is tenant-controlled), so loopback/link-local/
+  RFC1918/metadata-host destinations are refused the same as any other
+  tenant-supplied base URL (H4). A redirect to a denied host is refused
+  *before* any request reaches it — the hop is validated first, the
+  connection is opened second. `assert_resolved_ip_allowed` is run a
+  second time, right before each hop's request, narrowing (not closing —
+  see `core/urlpolicy.py`'s own docstring) the DNS-rebinding TOCTOU
+  window the same way `core/drivers/__init__.py::build_driver` already
+  does for LLM base URLs. `Authorization` is dropped on a cross-host
+  redirect; `Set-Cookie`/`Authorization`/`Proxy-Authorization` are always
+  stripped from the response before it reaches node outputs (never
+  journaled, never returned by `GET /api/runs/{id}`).
+  `tests/unit/test_workflow_generic_actions.py`.
+- **Response/output caps**: `max_bytes` (≤ 4 MiB, `http.fetch`/
+  `http.request`), `max_output_bytes` (≤ the sandbox's own cap,
+  `shell.run`), `MCPServerConfig.max_output_bytes` (operator-set, not
+  overridable per call, `mcp.call`) all bound how much attacker- or
+  target-controlled content can land in a journaled node output —
+  the same "bound host memory / journal-row size" reasoning as the
+  sandbox's own `exec()` cap (§3.4/invariant 6 below).
+- **`shell.run` never touches the host**: `argv` (never a shell string,
+  never `shell: true`) is `shlex.join`-quoted into the single command
+  string `Sandbox.exec()` takes and runs *inside* the same per-run
+  Docker sandbox `git.*`/`workspace.setup` already use — `network_mode=
+  none` by default, `--cap-drop ALL`, no host PATH/HOME/`D3BS_*`/`LD_*`/
+  `DYLD_*` env override (`_validate_shell_env`, `builtin_actions.py:718`).
+  `cwd` is normalized and rejected if it would resolve outside the
+  workspace (`_validate_shell_cwd`, `builtin_actions.py:702`).
+- **MCP servers are operator-only, never workflow-authorable**:
+  `DevflowConfig.mcp_servers` (`core/config.py::MCPServerConfig`) lives
+  in the operator's own `config.yaml`/env, the same trust tier as
+  `providers`/`ProviderConfig`. A workflow's `mcp.call` node names a
+  server by string key; there is no way for a stored workflow document
+  to define a new one, so the set of MCP servers a run can reach is
+  fixed at deploy time, not at document-author time. A `"stdio"`
+  server's child process gets the SDK's own small safe-inherit
+  environment (`HOME`/`LOGNAME`/`PATH`/`SHELL`/`TERM`/`USER` —
+  `mcp.client.stdio.DEFAULT_INHERITED_ENV_VARS`) union the operator's
+  `env` allowlist — **not** this process's full environment; no
+  `D3BS_*`/provider-token env var reaches the child regardless of `env`
+  (see `MCPServerConfig.env`'s docstring for the one place this is
+  narrower than "explicit allowlist, full stop": the SDK offers no way
+  to suppress its own safe-inherit set). A `"streamable-http"` server's
+  `url` goes through the same `validate_outbound_url` as any other
+  operator base URL (`trusted_operator_config=True` — the structural
+  checks: absolute URL, http/https, no userinfo, no query/fragment —
+  still always apply, regardless of trust tier).
+- **Idempotency classes match the actual repeat-risk**: `http.fetch`
+  (GET/HEAD only) is `RETRY_SAFE`; `http.request` (any method) and
+  `mcp.call` are `NEVER_RERUN` — neither has a generic dedup key, so a
+  crash-resumed run escalates instead of silently repeating an arbitrary
+  third-party side effect; `shell.run` is `REPLAY_SAFE` on the same
+  argument as `git.create_branch` (the workspace never survives a
+  crash). `schema.py::_builtin_action_classes` picks all four up
+  automatically — a workflow document setting `retry.max>0` on
+  `http.request`/`mcp.call` is rejected at load time, not discovered at
+  runtime. `tests/unit/test_workflow_schema.py`.
+
+**Explicitly out of scope today**:
+- No allowlist of destination hosts *within* the public-address space —
+  `http.fetch`/`http.request` can reach any public URL the egress policy
+  doesn't deny, same posture as the LLM/embeddings/provider base URLs
+  already accept (this is intentional per-tenant flexibility, not an
+  oversight, but it means a malicious workflow author has a general
+  SSRF-adjacent egress primitive against the public internet, same as
+  today's provider clients already grant against their configured host).
+- Connect-time IP pinning is not implemented (tracked as Phase 2 scope
+  in `core/urlpolicy.py`, unchanged by this PR) — the second,
+  closer-to-send-time `assert_resolved_ip_allowed` call narrows but does
+  not close the DNS-rebinding window.
+- `shell.run`'s command itself is opaque: the sandbox bounds *where* it
+  runs and *what it can reach over the network* (nothing, by default),
+  not *what it does inside the workspace* — a destructive `rm -rf .` is
+  a workflow-author decision this action layer has no opinion on, same
+  as `git.commit_all`'s `git add -A` today.
+- `mcp.call`'s tool call itself is opaque by design (that's the point of
+  `NEVER_RERUN`): d3bs cannot reason about what an operator-configured
+  MCP server's tool actually does, only about the transport-level
+  boundary (egress policy, env allowlist, output cap) around calling it.
+
+**Residual risk / plan**: these four actions widen the builder's action
+surface from a curated, provider-specific set to "any HTTP endpoint, any
+command in the sandbox, any operator-configured tool" — by design (the
+plan calls this out as "the builder's real ceiling today", review §3.7).
+The mitigations above bound *where* that reach can land (egress policy,
+sandbox network isolation, operator-only MCP config) and *how much*
+comes back (byte caps, header scrubbing), not *what* a workflow author
+chooses to do with that reach — that's the same trust boundary 3.1
+already draws for a malicious workflow author on a shared tenant, not a
+new one.
+
 ---
 
 ## 4. Documented invariants (ARCHITECTURE.md §7)
@@ -359,6 +466,7 @@ dependency tree.
 | 4 | Tenant isolation (hosted) | Hashed API keys + fail-closed verification (`hosted/tenants.py`); Fernet-encrypted credentials + audit (`hosted/secrets.py`); `scoped(tenant_id)` store views (`hosted/store.py`); fail-secure webhook ingress (`api/webhooks_tenant.py`) | `tests/unit/test_serve_security_matrix.py`, `tests/integration/test_tenancy_pg.py`, `tests/integration/test_api_serve_pg.py` | **Partial** — M16: several run-keyed store methods don't filter by tenant directly; unreachable today only because every handler pre-checks ownership and ids are `uuid4`. |
 | 5 | Managed inference cannot mix with tenant keys | `tenant_runtime.py:resolve_tenant_config` (explicit BYO-vs-managed boolean, audited); `hosted/billing.py` admission control | `tests/integration/test_billing_pg.py`, `tests/unit/test_serve_security_matrix.py` (`test_trigger_402_when_managed_quota_exhausted`, `test_builder_402_when_managed_quota_exhausted`) | **Partial** — trigger and builder both admission-check; `POST /runs/{id}/resume` does not yet (PR 1.7; `tests/unit/test_serve_security_matrix.py::test_resume_402_when_managed_quota_exhausted` is `xfail(strict=True)` on this branch for exactly this reason). |
 | 6 | Sandboxed repo work | `core/sandbox/docker.py`: `network_mode=none` default, `--cap-drop ALL`, `noexec,nosuid` tmpfs, bounded exec output, timeout-kill, orphan GC | `tests/unit/test_sandbox_docker.py`, `tests/unit/test_security_hardening.py` | **Full** for what's implemented — still process-level isolation (shared Docker socket per worker host in hosted mode), not per-run task isolation. Task-per-run (Fargate) is a named, undecided-to-build Phase 5 item (`docs/sandbox-decision.md`). |
+| 8 | Generic actions stay inside the existing boundaries | Per-hop `validate_outbound_url`/`assert_resolved_ip_allowed` (`core/workflow/builtin_actions.py::_validate_hop_url`); `shell.run` runs only inside the existing Docker sandbox with an env-name denylist; `mcp.call` reaches only operator-configured `DevflowConfig.mcp_servers`, never a workflow-document-defined one | `tests/unit/test_workflow_generic_actions.py`, `tests/unit/test_workflow_schema.py` | **Partial** — no allowlist of destination hosts within the public address space for `http.fetch`/`http.request` (by design, same posture as existing provider/LLM base URLs); connect-time IP pinning remains Phase 2 scope (unchanged by this PR); `shell.run`'s command content and `mcp.call`'s tool behavior are both opaque by design, bounded only at the transport/sandbox layer. |
 
 ---
 

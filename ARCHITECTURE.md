@@ -127,6 +127,20 @@ edges:
   (registry call with `with:` args), `timer` (`duration: ^\d+(s|m|h|d)$`).
   Shared knobs: `retry {max, backoff_seconds}`, `timeout_seconds`,
   `needs_workspace`, `edge_mode: all|first`, declared `outputs`.
+- **The action registry** (`core/workflow/builtin_actions.py`) mixes
+  curated, provider-specific verbs (`git.*`, `jira.*`, `gitlab.*`,
+  `repo.*`, `escalate.*`, `context.*`) with four **generic** actions —
+  `http.fetch`/`http.request` (any HTTP endpoint, per-hop egress policy),
+  `shell.run` (any command, sandbox-only — never the host), and
+  `mcp.call` (any tool on an operator-configured MCP server,
+  `DevflowConfig.mcp_servers` — a workflow document names a server but
+  can never define one). Every action declares an `Idempotency` class
+  (`RETRY_SAFE`/`REPLAY_SAFE`/`NEVER_RERUN` — see `core/workflow/
+  actions.py`) the engine's retry/crash-resume logic and `schema.py`'s
+  load-time `retry.max` check both consume identically regardless of
+  which of the two groups an action belongs to. See §7 invariant 8 and
+  `docs/threat-model.md` §3.7 for the trust boundaries the generic four
+  add.
 - **Edges** may target the terminal sentinels `done` / `failed` /
   `escalated`. `if:` conditions compile at validation time; `max_fires`
   gives a durable per-run cap (an exhausted edge evaluates false) — the
@@ -443,6 +457,22 @@ The invariants, in one place (the legacy doc details their origin):
    `d3bs-run=<id>`) are swept by a best-effort GC (`gc_orphans`, default
    6 h age floor) run once per process at sandbox-factory construction.
    Supply-chain pinning is available via `D3BS_SANDBOX_IMAGE_DIGEST`.
+8. **Generic actions stay inside the existing boundaries, not around
+   them.** `http.fetch`/`http.request` validate every hop — the initial
+   `url` and every redirect `Location` — through the same untrusted-tier
+   `core/urlpolicy.py::validate_outbound_url` check as any other
+   tenant-supplied URL (invariant-adjacent to #4's tenant isolation:
+   this is the SSRF defence, not the tenancy one), and drop
+   `Authorization` across a cross-host redirect. `shell.run` never runs
+   on the host — `argv` (never a shell string) executes inside the same
+   per-run sandbox invariant 7 describes, with an explicit env-name
+   denylist (`D3BS_*`/`LD_*`/`DYLD_*`/`PATH`/`HOME`) so a workflow
+   author cannot use it to widen what invariant 7 already isolates.
+   `mcp.call` only ever reaches an MCP server the *operator* configured
+   (`DevflowConfig.mcp_servers`) — a stored workflow document can name
+   one by key but never define one, the same operator/tenant trust
+   split invariant 4 draws for provider credentials. See
+   `docs/threat-model.md` §3.7 for the full breakdown.
 
 ---
 
