@@ -440,10 +440,10 @@ class WorkflowEngine:
         #: Phase 4 telemetry (plan §5/§3.9): the `mode` attribute on the
         #: `d3bs.run` span/`d3bs_runs_total` metric — "web" | "serve" |
         #: whatever the caller names its delivery mode. Purely a label;
-        #: never read by engine logic. Defaults to "unknown" so existing
-        #: callers (workflow_runtime.py, tenant_runtime.py) need no
-        #: changes to keep working — wiring the real value through is a
-        #: follow-up in whichever PR owns those call sites.
+        #: never read by engine logic. workflow_runtime.py passes "web"
+        #: (``d3bs web`` / CLI) and tenant_runtime.py passes "serve"
+        #: (``d3bs serve`` + ``d3bs worker``); "unknown" is only the
+        #: default for tests and ad-hoc constructions.
         self._mode = mode
         # H5: injectable (kind, key) -> value resolver for ${secret:KEY}/
         # ${VAR} references inside a node's `with:` — called per action
