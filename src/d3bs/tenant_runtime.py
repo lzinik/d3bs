@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .core.config import (
+    CLAUDE_CODE_PROVIDER_ALIASES,
     AuthConfig,
     DevflowConfig,
     LLMConfig,
@@ -126,14 +127,19 @@ async def resolve_tenant_config(
         )
 
     llm_provider = (await get("llm.provider")) or "openai-compatible"
-    if llm_provider == "anthropic":
-        # The claude SDK reads its key from the PROCESS environment —
-        # per-tenant anthropic keys cannot coexist in one worker. The
-        # CLI refuses to store llm.provider=anthropic; this guard is
+    if llm_provider in CLAUDE_CODE_PROVIDER_ALIASES:
+        # PR 3.4 / decision #1: the Claude Agent SDK harness (whichever
+        # of its two provider names — see CLAUDE_CODE_PROVIDER_ALIASES)
+        # stays refused in hosted mode. It reads its key from the
+        # PROCESS environment — per-tenant credentials cannot coexist in
+        # one worker — and hosted "private beta, trusted tenants" is
+        # generic-driver-only until task-per-run isolation exists. The
+        # CLI refuses to store llm.provider in this set; this guard is
         # belt-and-braces for rows written out-of-band.
         raise RuntimeError(
-            "tenant llm.provider=anthropic is not supported in hosted "
-            "mode (process-global key injection); see docs/hosted.md"
+            f"tenant llm.provider={llm_provider!r} is not supported in "
+            "hosted mode (process-global key injection / opt-in-only "
+            "harness); see docs/hosted.md"
         )
     tenant_key = await get("llm.api_key")
     tenant_base_url = await get("llm.base_url")
@@ -144,12 +150,22 @@ async def resolve_tenant_config(
         # like Ollama are legitimate). The platform credential is NEVER
         # combined with a tenant-controlled base_url — mixing would ship
         # the platform key to an arbitrary server (exfiltration guard).
-        llm = LLMConfig(
-            provider="openai-compatible",
-            model=tenant_model or "gpt-4o-mini",
-            api_key=tenant_key,
-            base_url=tenant_base_url,
-        )
+        # anthropic-messages is accepted here too (PR 3.4 item 4): it is
+        # generic HTTP like openai-compatible, no process-global key.
+        if llm_provider == "anthropic-messages":
+            llm = LLMConfig(
+                provider="anthropic-messages",
+                model=tenant_model or "gpt-4o-mini",
+                api_key=tenant_key,
+                base_url=tenant_base_url,
+            )
+        else:
+            llm = LLMConfig(
+                provider="openai-compatible",
+                model=tenant_model or "gpt-4o-mini",
+                api_key=tenant_key,
+                base_url=tenant_base_url,
+            )
     elif os.environ.get("D3BS_PLATFORM_LLM_BASE_URL"):
         # Managed fallback: the platform's endpoint + (optional) key.
         # Triggered by the base_url, not the key, so a keyless platform
