@@ -93,7 +93,13 @@ def test_plaintext_never_stored_and_file_mode_0600(tmp_path: Path) -> None:
     store = TokenStore(path)
     try:
         _, plaintext = store.create("ci")
-        secret = plaintext.rsplit("_", 1)[1]
+        # parse_token splits on the FIRST underscore after the hex id;
+        # rsplit on the last one broke whenever the url-safe secret
+        # itself contained "_" (flaked on CI: a 1-byte "secret" is
+        # trivially present in any SQLite file).
+        parsed = parse_token(plaintext)
+        assert parsed is not None
+        secret = parsed[1]
     finally:
         store.close()
     mode = stat.S_IMODE(path.stat().st_mode)
