@@ -190,11 +190,20 @@ jobs:
   builder-eval-qwen:
     name: builder eval (qwen2.5:3b via Ollama)
     runs-on: ubuntu-latest
-    # PR 5.4 / plan §3 item 8: the 20-prompt builder eval harness
+    # PR 5.4 / plan §3 item 8: the builder eval harness
     # (scripts/builder_eval.py, tests/eval/) against a real local model.
-    # Generous outer bound: pulling qwen2.5:3b plus 20 prompts each up to
-    # 3 repair rounds against a CPU-only runner.
-    timeout-minutes: 30
+    # This runner is CPU-only and ~5-6x slower than a dev workstation: on
+    # 2026-09-04 the full 20-prompt set took 27m46s and 15 prompts hit the
+    # 180 s per-prompt cap, i.e. the job measured the runner, not the model.
+    # With BuilderService now spending its whole 3-round repair budget
+    # (d3bs #95) a full run would exceed an hour, so this leg runs a
+    # 4-prompt subset (`--only`, ids from the canonical prompts file) at
+    # concurrency 1 with a 600 s per-prompt cap: worst case 40 min of
+    # eval plus ~1.5 min of setup. It is a wiring smoke test (driver,
+    # recorder tools, Ollama) gated on the committed floor; the model's
+    # real score is measured locally over all 20 prompts (`make
+    # eval-builder`), see docs/soak-methodology.md.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -246,6 +255,8 @@ jobs:
         run: |
           uv run python scripts/builder_eval.py \
             --base-url http://127.0.0.1:11434/v1 --api-key ollama --model qwen2.5:3b \
+            --only fanout_notify_and_link,context_rag_search,nonexistent_service,underspecified_notify_me \
+            --max-concurrency 1 --timeout-seconds 600 \
             --baseline tests/eval/baselines/qwen2.5-3b.json --fail-under-baseline \
             --out builder-eval-qwen.json
 

@@ -20,10 +20,12 @@ from scripts.builder_eval import (
     compute_score,
     evaluate_properties,
     load_prompts,
+    main,
     prop_has_cycle,
     prop_no_env_or_secret_refs,
     prop_terminal_reachable,
     run_eval,
+    select_prompts,
 )
 
 # ---------------------------------------------------------------------------
@@ -75,6 +77,33 @@ def test_load_prompts_rejects_missing_prompt_text(tmp_path: Path) -> None:
     bad.write_text("prompts:\n  - id: x\n")
     with pytest.raises(PromptsFileError, match="missing string 'prompt'"):
         load_prompts(bad)
+
+
+def test_select_prompts_none_or_blank_returns_all() -> None:
+    prompts = load_prompts(DEFAULT_PROMPTS)
+    for only in (None, "", " , "):
+        assert select_prompts(prompts, only) == prompts
+
+
+def test_select_prompts_filters_and_keeps_file_order() -> None:
+    prompts = load_prompts(DEFAULT_PROMPTS)
+    selected = select_prompts(prompts, "context_rag_search, mr_babysit_poll")
+    assert [p.id for p in selected] == ["mr_babysit_poll", "context_rag_search"]
+
+
+def test_select_prompts_unknown_id_raises() -> None:
+    prompts = load_prompts(DEFAULT_PROMPTS)
+    with pytest.raises(PromptsFileError, match="unknown prompt id") as exc_info:
+        select_prompts(prompts, "mr_babysit_poll,nope")
+    assert "'nope'" in str(exc_info.value)
+
+
+def test_main_only_unknown_id_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out = tmp_path / "r.json"
+    rc = main(["--model", "x", "--only", "nope", "--out", str(out)])
+    assert rc == 2
+    assert not out.exists()
+    assert "unknown prompt id" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------

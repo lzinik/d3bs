@@ -27,6 +27,10 @@ Usage:
         --baseline tests/eval/baselines/qwen2.5-3b.json \\
         --fail-under-baseline --out report.json
 
+    # Run only a subset of tests/eval/builder_prompts.yaml:
+    uv run python scripts/builder_eval.py --model qwen2.5:3b \\
+        --only fanout_notify_and_link,context_rag_search
+
 Exit codes: 0 = ran fine (and, with --fail-under-baseline, score >= floor);
 1 = ran fine but score < baseline floor (--fail-under-baseline only);
 2 = the harness itself failed (bad prompts file, model unreachable, ...).
@@ -119,6 +123,26 @@ def load_prompts(path: Path) -> list[EvalPrompt]:
     if not out:
         raise PromptsFileError(f"{path}: no prompts found")
     return out
+
+
+def select_prompts(prompts: list[EvalPrompt], only: str | None) -> list[EvalPrompt]:
+    """Filter `prompts` down to the ids named in `only`, preserving the
+    prompts-file order. `only` may be None or a comma-separated list of
+    prompt ids; blank/whitespace-only ids are dropped. An `only` that is
+    None, empty, or reduces to no ids after filtering is treated as "no
+    filter" (all prompts run, unchanged order)."""
+    if not only:
+        return prompts
+    requested = {piece.strip() for piece in only.split(",") if piece.strip()}
+    if not requested:
+        return prompts
+    known_ids = {p.id for p in prompts}
+    unknown = requested - known_ids
+    if unknown:
+        raise PromptsFileError(
+            f"--only names unknown prompt id(s) {sorted(unknown)}; known ids: {sorted(known_ids)}"
+        )
+    return [p for p in prompts if p.id in requested]
 
 
 # ---------------------------------------------------------------------------
@@ -572,6 +596,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--api-key", default="ollama")
     parser.add_argument("--model", required=True)
     parser.add_argument("--prompts", type=Path, default=DEFAULT_PROMPTS)
+    parser.add_argument(
+        "--only",
+        default=None,
+        help="comma-separated prompt ids to run (default: all prompts in --prompts)",
+    )
     parser.add_argument("--out", type=Path, default=Path("report.json"))
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--baseline", type=Path, default=None)
@@ -586,6 +615,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         prompts = load_prompts(args.prompts)
+        prompts = select_prompts(prompts, args.only)
     except (PromptsFileError, OSError) as exc:
         print(f"builder_eval: failed to load prompts: {exc}", file=sys.stderr)
         return 2
