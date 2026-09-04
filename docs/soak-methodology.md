@@ -447,7 +447,13 @@ improvement) signal this tier exists to catch.
 `.github/workflows/nightly.yml` runs two additive jobs (never gates PR
 CI): `builder-eval-qwen` starts a digest-pinned `ollama/ollama` container,
 pulls `qwen2.5:3b`, and runs the harness against
-`tests/eval/baselines/qwen2.5-3b.json`; `builder-eval-hosted` runs the
+`tests/eval/baselines/qwen2.5-3b.json` — on a **4-prompt subset**
+(`--only ...`, concurrency 1, 600 s per prompt) because the CPU-only
+runner is ~5-6x slower than a workstation and the full set no longer
+fits the job (on 2026-09-04, pre-#95, 15/20 prompts hit the 180 s cap
+and the step took 28 min). Treat that job as a wiring smoke test; the
+model's score is measured locally over all 20 prompts with
+`make eval-builder`. `builder-eval-hosted` runs the
 same harness against a hosted OpenAI-compatible endpoint IF the
 `D3BS_EVAL_BASE_URL`/`D3BS_EVAL_MODEL` repository variables and the
 `D3BS_EVAL_API_KEY` secret are configured, and otherwise skips itself
