@@ -32,9 +32,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import yaml as pyyaml
+from pydantic import ValidationError
 
 from .agent_loader import AgentSpec
 from .pipeline import StageResult, StageRunner, StageSpec
+from .toolcore import TOOL_SCHEMAS, short_tool_name
 from .tools import (
     BUILDER_GRAPH_TOOL_NAME,
     BUILDER_INSTRUCTIONS_TOOL_NAME,
@@ -483,8 +485,55 @@ def _examples_text(ctx: BuilderContext) -> str:
     return "\n\n".join(parts)
 
 
-def plan_prompt(description: str, ctx: BuilderContext) -> str:
-    return f"""You are the d3bs workflow builder. A user described an automation;
+# One shallow-schema field summary per recorder tool ("field (type), ...").
+def recorder_parameter_summary(tool_name: str) -> str:
+    """Render ``TOOL_SCHEMAS[tool_name]`` as a comma-separated
+    ``field (type)`` list, in schema field order."""
+    return ", ".join(f"{field} ({t.__name__})" for field, t in TOOL_SCHEMAS[tool_name].items())
+
+
+#: Minimal valid example call per recorder tool, shown to the model when a
+#: round produced no valid recorder call.
+_RECORDER_EXAMPLES: dict[str, str] = {
+    BUILDER_GRAPH_TOOL_NAME: (
+        '{"name": "my_workflow", "nodes": [{"id": "check", "kind": "action", '
+        '"action": "<action name from the catalog>"}], '
+        '"edges": [{"from": "check", "to": "done"}]}'
+    ),
+    BUILDER_PLAN_TOOL_NAME: (
+        '{"summary": "...", "trigger_type": "manual", '
+        '"steps": [{"description": "...", "kind": "action", '
+        '"action": "<action name from the catalog>"}]}'
+    ),
+}
+
+
+def recorder_feedback(
+    tool_short_name: str, tool_name: str, validation_errors: list[str] | None
+) -> str:
+    """The prompt section for a round that did NOT produce a valid recorder
+    call — no tool call at all, a call to a different tool, or arguments
+    that failed the recorder's deep (Pydantic) validation."""
+    parts = [
+        f"Your previous answer did not call {tool_short_name} with the required "
+        "shape (no tool call, a different tool, or arguments that failed "
+        "validation).",
+        f"Call {tool_short_name} exactly once with these parameters: "
+        f"{recorder_parameter_summary(tool_name)}",
+    ]
+    example = _RECORDER_EXAMPLES.get(tool_name)
+    if example:
+        parts.append(f"Minimal example call: {example}")
+    if validation_errors:
+        numbered = "\n".join(f"{i + 1}. {e}" for i, e in enumerate(validation_errors[:8]))
+        parts.append(f"The arguments you passed failed validation:\n{numbered}")
+    return "\n\n".join(parts)
+
+
+def plan_prompt(
+    description: str, ctx: BuilderContext, *, recorder_feedback: str | None = None
+) -> str:
+    prompt = f"""You are the d3bs workflow builder. A user described an automation;
 produce a short reviewable PLAN (not the graph yet) and record it with
 the record_workflow_plan tool. Call the tool exactly once and stop.
 
@@ -506,6 +555,9 @@ Rules:
 
 User's description:
 {description}"""
+    if recorder_feedback:
+        prompt = f"{prompt}\n\n{recorder_feedback}"
+    return prompt
 
 
 def graph_prompt(
@@ -515,6 +567,7 @@ def graph_prompt(
     *,
     previous_ir: str | None = None,
     errors: list[str] | None = None,
+    recorder_feedback: str | None = None,
 ) -> str:
     parts = [
         """You are the d3bs workflow builder. Produce the COMPLETE workflow
@@ -551,6 +604,8 @@ re-record the FULL corrected graph:
 Previous graph:
 {previous_ir}"""
         )
+    if recorder_feedback:
+        parts.append(recorder_feedback)
     return "\n\n".join(parts)
 
 
@@ -627,28 +682,52 @@ class BuilderService:
             timeout_seconds=180,
         )
         result: StageResult = await self._stage_runner(stage, spec, {}, None)
-        if result.status != "ok" or not result.outputs:
+        if result.status != "ok":
             raise BuilderError(result.error or "builder model produced no structured output")
-        return result.outputs, result.token_usage
+        return result.outputs or {}, result.token_usage
 
     async def plan(self, description: str) -> dict[str, Any]:
         ctx = await self._context()
-        outputs, usage = await self._call(
-            "builder_plan",
-            BUILDER_PLAN_TOOL_NAME,
-            plan_prompt(description, ctx),
-            list(WorkflowPlanArgs.model_fields),
+        short_name = short_tool_name(BUILDER_PLAN_TOOL_NAME)
+        usage_total: dict[str, Any] = {}
+        fb: str | None = None
+
+        for round_no in range(1, MAX_REPAIR_ROUNDS + 1):
+            outputs, usage = await self._call(
+                "builder_plan",
+                BUILDER_PLAN_TOOL_NAME,
+                plan_prompt(description, ctx, recorder_feedback=fb),
+                list(WorkflowPlanArgs.model_fields),
+            )
+            _merge_usage(usage_total, usage)
+            if not outputs:
+                _log.info("builder round %d: no valid recorder call", round_no)
+                fb = recorder_feedback(short_name, BUILDER_PLAN_TOOL_NAME, None)
+                continue
+            try:
+                plan_ir = WorkflowPlanArgs.model_validate(outputs)
+            except ValidationError as exc:
+                _log.info("builder round %d: no valid recorder call", round_no)
+                validation_errors = [
+                    f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
+                ]
+                fb = recorder_feedback(short_name, BUILDER_PLAN_TOOL_NAME, validation_errors)
+                continue
+            return {"plan": plan_ir.model_dump(), "token_usage": usage_total}
+
+        raise BuilderError(
+            f"builder model produced no valid {short_name} call in {MAX_REPAIR_ROUNDS} rounds"
         )
-        plan = WorkflowPlanArgs.model_validate(outputs)
-        return {"plan": plan.model_dump(), "token_usage": usage}
 
     async def generate(
         self, description: str, plan: dict[str, Any] | None
     ) -> dict[str, Any]:
         ctx = await self._context()
+        short_name = short_tool_name(BUILDER_GRAPH_TOOL_NAME)
         usage_total: dict[str, Any] = {}
         previous_ir: str | None = None
         feedback: list[str] | None = None
+        fb: str | None = None
         best: tuple[dict[str, Any], list[str], list[str], list[dict[str, Any]]] | None = None
 
         for round_no in range(1, MAX_REPAIR_ROUNDS + 1):
@@ -656,12 +735,30 @@ class BuilderService:
                 "builder_graph",
                 BUILDER_GRAPH_TOOL_NAME,
                 graph_prompt(
-                    description, plan, ctx, previous_ir=previous_ir, errors=feedback
+                    description,
+                    plan,
+                    ctx,
+                    previous_ir=previous_ir,
+                    errors=feedback,
+                    recorder_feedback=fb,
                 ),
                 list(WorkflowGraphArgs.model_fields),
             )
             _merge_usage(usage_total, usage)
-            ir = WorkflowGraphArgs.model_validate(outputs)
+            if not outputs:
+                _log.info("builder round %d: no valid recorder call", round_no)
+                fb = recorder_feedback(short_name, BUILDER_GRAPH_TOOL_NAME, None)
+                continue
+            try:
+                ir = WorkflowGraphArgs.model_validate(outputs)
+            except ValidationError as exc:
+                _log.info("builder round %d: no valid recorder call", round_no)
+                validation_errors = [
+                    f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
+                ]
+                fb = recorder_feedback(short_name, BUILDER_GRAPH_TOOL_NAME, validation_errors)
+                continue
+            fb = None
             doc, warnings = compile_graph(ir)
             errors, structured = validate_generated(doc, ctx)
             best = (doc, warnings, errors, structured)
@@ -684,7 +781,11 @@ class BuilderService:
             previous_ir = json.dumps(ir.model_dump(by_alias=True), indent=1)
             feedback = errors
 
-        assert best is not None
+        if best is None:
+            raise BuilderError(
+                f"builder model produced no valid {short_name} call in "
+                f"{MAX_REPAIR_ROUNDS} rounds"
+            )
         doc, warnings, errors, structured = best
         return {
             "ok": False,
@@ -722,6 +823,8 @@ class BuilderService:
             ),
             list(AgentInstructionsArgs.model_fields),
         )
+        if not outputs:
+            raise BuilderError("builder model produced no structured output")
         drafted = AgentInstructionsArgs.model_validate(outputs)
         try:
             detected = derive_parameters(drafted.instructions)
