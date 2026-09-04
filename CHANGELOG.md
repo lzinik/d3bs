@@ -132,6 +132,28 @@ here by area, with PR numbers linking to the review's finding IDs.
 - Cookie-based session via a server-side auth proxy, strict CSP and
   `Permissions-Policy`, `/login?next=` allowlist (web #33).
 
+### Docs
+
+- **ADR log**: `docs/adr/README.md` (template, numbering rule, index)
+  and `docs/adr/0001-delivery-mode.md` — self-host `d3bs web` + export
+  packs ship first; hosted (`d3bs serve`+`d3bs worker`) is a private
+  beta (trusted tenants, generic-driver-only, `needs_workspace` gated)
+  until task-per-run isolation exists.
+- **Archived** `docs/cloud-saas-roadmap.md` and `docs/followup-agents.md`
+  to `docs/archive/` with banners explaining what superseded each;
+  fixed every inbound link.
+- **`docs/deployment.md` rewritten** for the current product: `d3bs web`
+  (state dir, tokens, backups, upgrade, `/metrics`) and `d3bs serve` +
+  `d3bs worker` on Postgres (topology, migrations, `D3BS_MASTER_KEYS`,
+  rate limits, tenant caps, an inline Docker Compose example for each),
+  with a pointer to the frozen legacy daemon guide.
+- **README**: a "Delivery modes" section (self-host web, export packs,
+  hosted private beta, headless CLI) replacing scattered mentions; a
+  hosted-private-beta badge.
+- **`docs/platform-roadmap.md`**: a "Status (2026-09-04)" table mapping
+  every roadmap section to shipped/partial and the PR numbers that
+  landed it.
+
 ### Added
 
 - **Postgres schema migrations + Fernet key rotation** (L12, L7): the
