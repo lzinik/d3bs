@@ -20,14 +20,11 @@ from typing import Any
 from .core.agent_loader import AgentSpec, load_agent
 from .core.config import (
     WF_ENV_PREFIX,
-    AuthConfig,
     ConfigError,
     DevflowConfig,
-    ProviderConfig,
     _is_allowed_wf_env_name,
-    llm_config_from_env,
-    resolve_config,
 )
+from .core.config import resolve_config_lenient as resolve_config_lenient
 from .core.pipeline import StageRunner, make_runner_dispatcher
 from .core.runners.diff_capture import make_diff_capture_runner
 from .core.runners.validator import make_validator_runner
@@ -48,43 +45,6 @@ def make_store(db_ref: str | Path | None = None) -> WorkflowStore:
 
         return PostgresWorkflowStore(db_ref)
     return SqliteWorkflowStore(db_ref if db_ref is not None else default_db_path())
-
-
-def resolve_config_lenient(*, config_path: Path | None = None) -> DevflowConfig:
-    """Config resolution for `d3bs workflow` commands.
-
-    Watcher workflows may legitimately run with only a GitHub token — no
-    Jira, no GitLab (`solve`'s strict resolution stays untouched). Try
-    the normal cascade first; on failure, build a config from whichever
-    provider env vars exist. An action needing a missing provider fails
-    at bind time with a clear message.
-    """
-    try:
-        return resolve_config(config_path=config_path)
-    except ConfigError:
-        env = dict(os.environ)
-        providers: dict[str, ProviderConfig] = {}
-        if env.get("JIRA_URL") and env.get("JIRA_TOKEN"):
-            email = env.get("JIRA_EMAIL")
-            auth = (
-                AuthConfig(type="basic", username=email, password=env["JIRA_TOKEN"])
-                if email
-                else AuthConfig(type="bearer", token=env["JIRA_TOKEN"])
-            )
-            providers["jira"] = ProviderConfig(url=env["JIRA_URL"], auth=auth)
-        if env.get("GITLAB_URL") and env.get("GITLAB_TOKEN"):
-            providers["gitlab"] = ProviderConfig(
-                url=env["GITLAB_URL"],
-                auth=AuthConfig(type="token", token=env["GITLAB_TOKEN"]),
-            )
-        if env.get("GITHUB_TOKEN"):
-            providers["github"] = ProviderConfig(
-                url=env.get("GITHUB_URL") or "https://api.github.com",
-                auth=AuthConfig(type="bearer", token=env["GITHUB_TOKEN"]),
-            )
-        # Same rule as every tier: the LLM block honors D3BS_LLM_* env
-        # (this is the path `d3bs web` and the builder endpoints run on).
-        return DevflowConfig(llm=llm_config_from_env(env), providers=providers)
 
 
 def build_providers(config: DevflowConfig) -> dict[str, Any]:

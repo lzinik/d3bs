@@ -197,9 +197,11 @@ ignore = ["B008"]
 [tool.ruff.lint.per-file-ignores]
 # Pipeline definitions and CLI help strings are intentionally long for clarity.
 "src/d3bs/pipelines/__init__.py" = ["E501"]
-# BLE001 (Phase 4.4 / M22): see the ratchet block below — cli.py isn't owned
-# by this PR, so its one blind-except stays ignored, not fixed, here.
-"src/d3bs/cli.py" = ["E501", "BLE001"]
+# BLE001 (Phase 4.4 / M22): see the ratchet block below — the cli/
+# package isn't owned by this PR, so its one blind-except stays
+# ignored, not fixed, here. (PR 3.2 split the former cli.py into
+# src/d3bs/cli/{__init__,_common,platform,tenant,legacy}.py.)
+"src/d3bs/cli/*.py" = ["E501", "BLE001"]
 # Exporter renderers are prose builders — long instruction strings.
 "src/d3bs/export/*.py" = ["E501"]
 # Long inline comments documenting docker / SDK invariants.

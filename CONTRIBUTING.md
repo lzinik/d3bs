@@ -227,6 +227,22 @@ nothing in this repo tags a release automatically. Cutting one (updating
 and attaches) is documented in [`docs/releasing.md`](docs/releasing.md);
 only the maintainer tags releases.
 
+## Code layout
+
+- **CLI**: `src/d3bs/cli/` (a package, not a single file — split in PR
+  3.2 from a ~3,000-line `cli.py`). `_common.py` holds the root Typer
+  `app` plus tiny shared helpers; `platform.py` is the supported
+  surface (`web`, `serve`, `worker`, `workflow *`, `db *`, `token *`,
+  `agents`, `auth *`, `cache *`, `config-check`, `init`); `tenant.py`
+  is `tenant *`; `legacy.py` is `d3bs legacy ...` (the frozen pipeline,
+  removed at v0.3) plus its hidden pre-Phase-3 top-level aliases.
+  `__init__.py` is the only place that registers commands/sub-apps
+  onto the root `app` — it does so in the exact order the original
+  file did, since Typer/Click renders `--help` in registration order,
+  not alphabetically. Add a new top-level command/group in
+  `platform.py` or `tenant.py` as appropriate; never re-introduce a
+  monolithic `cli.py`.
+
 ## Project conventions
 
 - **Every non-trivial edit gets a rationale comment.** The codebase is

@@ -1010,12 +1010,12 @@ def config_from_keyring() -> DevflowConfig:
     return DevflowConfig(llm=llm_config_from_env(os.environ), providers=providers)
 
 
-def resolve_config(
+def _resolve_config_strict(
     *,
     config_path: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> DevflowConfig:
-    """Load config using a three-tier cascade:
+    """The three-tier cascade shared by both `resolve_config()` modes:
 
     1. Explicit YAML file (``--config``)
     2. Environment variables (CI/Docker path)
@@ -1045,6 +1045,80 @@ def resolve_config(
         "  2. Set env vars             (JIRA_URL, JIRA_TOKEN, GITLAB_URL, GITLAB_TOKEN)\n"
         "  3. d3bs solve --config   (explicit YAML file)"
     )
+
+
+def _lenient_fallback_config() -> DevflowConfig:
+    """Build a `DevflowConfig` from whichever provider env vars are
+    present, with none required — the fallback `resolve_config(...,
+    lenient=True)` uses when the strict cascade fails entirely.
+
+    Watcher workflows may legitimately run with only a GitHub token —
+    no Jira, no GitLab (the strict/default resolution stays untouched
+    for `d3bs solve`). An action needing a missing provider fails at
+    bind time with a clear message. Always reads ``os.environ``
+    directly (this is a last-resort fallback, not parameterized by the
+    caller's own ``env`` override).
+    """
+    env = dict(os.environ)
+    providers: dict[str, ProviderConfig] = {}
+    if env.get("JIRA_URL") and env.get("JIRA_TOKEN"):
+        email = env.get("JIRA_EMAIL")
+        auth = (
+            AuthConfig(type="basic", username=email, password=env["JIRA_TOKEN"])
+            if email
+            else AuthConfig(type="bearer", token=env["JIRA_TOKEN"])
+        )
+        providers["jira"] = ProviderConfig(url=env["JIRA_URL"], auth=auth)
+    if env.get("GITLAB_URL") and env.get("GITLAB_TOKEN"):
+        providers["gitlab"] = ProviderConfig(
+            url=env["GITLAB_URL"],
+            auth=AuthConfig(type="token", token=env["GITLAB_TOKEN"]),
+        )
+    if env.get("GITHUB_TOKEN"):
+        providers["github"] = ProviderConfig(
+            url=env.get("GITHUB_URL") or "https://api.github.com",
+            auth=AuthConfig(type="bearer", token=env["GITHUB_TOKEN"]),
+        )
+    # Same rule as every tier: the LLM block honors D3BS_LLM_* env
+    # (this is the path `d3bs web` and the builder endpoints run on).
+    return DevflowConfig(llm=llm_config_from_env(env), providers=providers)
+
+
+def resolve_config(
+    *,
+    config_path: Path | None = None,
+    env: dict[str, str] | None = None,
+    lenient: bool = False,
+) -> DevflowConfig:
+    """Load config using the three-tier cascade (YAML > env > keyring).
+
+    ``lenient=False`` (default — `d3bs solve`/`comments`/the legacy
+    pipeline): raises `ConfigError` if all three tiers fail.
+
+    ``lenient=True`` (`d3bs workflow` commands, `d3bs web`, `api/app.py`
+    — see `resolve_config_lenient` below): a GitHub-only or
+    no-provider environment works too. On a `ConfigError` from the
+    strict cascade, falls back to building a config from whichever of
+    ``JIRA_URL``/``JIRA_TOKEN``, ``GITLAB_URL``/``GITLAB_TOKEN``, or
+    ``GITHUB_TOKEN`` are set in the process environment (see
+    `_lenient_fallback_config`).
+    """
+    if not lenient:
+        return _resolve_config_strict(config_path=config_path, env=env)
+    try:
+        return _resolve_config_strict(config_path=config_path, env=env)
+    except ConfigError:
+        return _lenient_fallback_config()
+
+
+def resolve_config_lenient(*, config_path: Path | None = None) -> DevflowConfig:
+    """Thin alias for ``resolve_config(config_path=config_path,
+    lenient=True)`` — kept as a separate name for call-site clarity at
+    every `d3bs workflow` / `d3bs web` / hosted-`serve` entry point.
+    `workflow_runtime.resolve_config_lenient` re-exports this same
+    function for one release (PR 3.2 collapsed what used to be two
+    independent implementations into this single one)."""
+    return resolve_config(config_path=config_path, lenient=True)
 
 
 # ----------------------------------------------------------------------------
