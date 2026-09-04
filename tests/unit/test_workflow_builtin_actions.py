@@ -102,11 +102,15 @@ def test_all_builtins_registered(registry: ActionRegistry) -> None:
         "gitlab.create_mr",
         "gitlab.post_mr_comment",
         "gitlab.push_branch",
+        "http.fetch",
+        "http.request",
         "jira.fetch_ticket",
         "jira.link_mr",
         "jira.post_comment",
+        "mcp.call",
         "repo.check_mr",
         "repo.post_mr_comment",
+        "shell.run",
         "workspace.setup",
         "workspace.teardown",
     ]
@@ -131,6 +135,10 @@ EXPECTED_ACTION_CLASSES = {
     "escalate.post_needs_human": Idempotency.NEVER_RERUN,
     "context.add": Idempotency.NEVER_RERUN,
     "context.search": Idempotency.RETRY_SAFE,
+    "http.fetch": Idempotency.RETRY_SAFE,
+    "http.request": Idempotency.NEVER_RERUN,
+    "shell.run": Idempotency.REPLAY_SAFE,
+    "mcp.call": Idempotency.NEVER_RERUN,
 }
 
 
