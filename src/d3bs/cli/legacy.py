@@ -56,8 +56,13 @@ def _legacy_notice() -> None:
 
 
 legacy_app = typer.Typer(
-    help="The frozen fixed ticket→MR pipeline (deprecated, removed in "
-    "v0.3) — see docs/legacy-pipeline.md.",
+    # Keep this short enough that "(deprecated, removed in v0.3)" survives
+    # at 80 columns — the width Rich falls back to with no terminal (CI, a
+    # pipe), and the one most terminals still default to. The longer
+    # original truncated mid-note there, leaving a dangling "removed in"
+    # with no version on exactly the readers who most need it.
+    help="Frozen ticket→MR pipeline (deprecated, removed in v0.3) — see "
+    "docs/legacy-pipeline.md.",
 )
 legacy_agent_app = typer.Typer(
     help="Run individual legacy agents outside the full pipeline."
