@@ -288,6 +288,7 @@ async def build_tenant_runtime(
         providers=providers,
         config=config,
         secret_resolver=_cred_secret_resolver,
+        mode="serve",
     )
     return TenantRuntime(
         tenant_id=tenant_id,

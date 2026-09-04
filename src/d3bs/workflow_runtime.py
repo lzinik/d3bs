@@ -345,6 +345,7 @@ def build_runtime(
         config=config,
         clock=clock,
         secret_resolver=secret_resolver,
+        mode="web",
     )
     return WorkflowRuntime(
         engine=engine, store=store, registry=registry, providers=providers, config=config
