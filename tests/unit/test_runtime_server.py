@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from mcp import Client
 
 from d3bs.core.config import AuthConfig, DevflowConfig, ProviderConfig
@@ -155,6 +159,74 @@ async def test_checkpoint_errors_pass_through(tmp_path: Path) -> None:
         assert "checkpoint_init first" in _text(result)
 
 
+async def test_checkpoint_next_legacy_mode(tmp_path: Path) -> None:
+    async with Client(_server(tmp_path)) as client:
+        no_run = await client.call_tool("checkpoint_next", {})
+        assert no_run.structured_content["status"] == "no_run"
+        assert no_run.structured_content["eligible"] == []
+
+        await client.call_tool("checkpoint_init", {"workflow": "wf"})
+        await client.call_tool("checkpoint_node", {"node_id": "check", "status": "ok"})
+        view = await client.call_tool("checkpoint_next", {})
+        sc = view.structured_content
+        assert sc["status"] == "running"
+        assert sc["last_node"] == "check"
+        assert sc["eligible"] == []  # no graph loaded -> nothing to derive
+
+
+# ---------------------------------------------------------------------------
+#  Graph mode (--workflow) over MCP
+# ---------------------------------------------------------------------------
+
+
+def _graph_server(tmp_path: Path):
+    from d3bs.core.workflow.schema import load_workflow_doc
+    from d3bs.runtime.graph import GraphGuide
+    from tests.unit.test_runtime_graph import DEMO_DOC
+
+    guide = GraphGuide(load_workflow_doc(DEMO_DOC))
+    return build_server(
+        config=_config(),
+        providers={"github": _github_mock()},
+        state=RunStateFile(tmp_path / ".d3bs-run.json", guide=guide),
+        workspace_root=tmp_path,
+    )
+
+
+async def test_graph_mode_checkpoint_cycle_over_mcp(tmp_path: Path) -> None:
+    async with Client(_graph_server(tmp_path)) as client:
+        init = await client.call_tool(
+            "checkpoint_init", {"workflow": "graph_demo", "inputs": {"target": "t"}}
+        )
+        assert init.structured_content["eligible"] == ["check"]
+
+        # out-of-order: `fix` is not eligible before `check` has been recorded
+        bad = await client.call_tool("checkpoint_node", {"node_id": "fix", "status": "ok"})
+        assert bad.is_error
+        # the refusal names a concrete recovery call, not just a fact
+        assert "node_id='check'" in _text(bad)
+        assert "eligible node id(s): ['check']" in _text(bad)
+
+        ok = await client.call_tool(
+            "checkpoint_node",
+            {"node_id": "check", "status": "ok", "outputs": {"state": "merged"}},
+        )
+        sc = ok.structured_content
+        assert sc["next"] == ["done"]
+        assert sc["run_status"] == "done"  # terminal sentinel auto-detected
+
+        nxt = await client.call_tool("checkpoint_next", {})
+        assert nxt.structured_content["status"] == "done"
+        assert nxt.structured_content["eligible"] == []
+
+
+async def test_graph_mode_init_rejects_missing_required_input(tmp_path: Path) -> None:
+    async with Client(_graph_server(tmp_path)) as client:
+        result = await client.call_tool("checkpoint_init", {"workflow": "graph_demo"})
+        assert result.is_error
+        assert "missing required trigger inputs" in _text(result)
+
+
 # ---------------------------------------------------------------------------
 #  Action wrappers
 # ---------------------------------------------------------------------------
@@ -272,3 +344,132 @@ async def test_git_tool_bad_workspace_path(tmp_path: Path) -> None:
         )
     assert result.is_error
     assert "not an existing directory" in _text(result)
+
+
+# ---------------------------------------------------------------------------
+#  Generic actions (PR 5.3 -> PR 5.7 sidecar wrappers): http_fetch,
+#  http_request, shell_run. Loopback-only local http.server, same knobs
+#  core/urlpolicy.py documents (see test_workflow_generic_actions.py).
+#  No mcp_call wrapper exists (out of scope) — checked via tool_inventory.
+# ---------------------------------------------------------------------------
+
+class _EchoHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        pass
+
+    def _send(self, status: int, body: bytes, headers: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _route(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        if self.path == "/ok-json":
+            self._send(200, b'{"hello": "world"}', {"Content-Type": "application/json"})
+        elif self.path == "/echo-request":
+            payload = {"method": self.command, "body": body.decode("utf-8", "replace")}
+            self._send(200, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+        else:
+            self._send(404, b"unrouted")
+
+    do_GET = _route
+    do_HEAD = _route
+    do_POST = _route
+
+
+@pytest.fixture
+def http_server() -> Any:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EchoHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+
+
+@pytest.fixture(autouse=True)
+def _egress_allow(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("D3BS_EGRESS_ALLOW_HTTP", "1")
+    monkeypatch.setenv("D3BS_EGRESS_ALLOW_HOSTS", "127.0.0.1,localhost")
+
+
+async def test_http_fetch_through_mcp(tmp_path: Path, http_server: int) -> None:
+    async with Client(_server(tmp_path)) as client:
+        result = await client.call_tool(
+            "http_fetch", {"url": f"http://127.0.0.1:{http_server}/ok-json"}
+        )
+    assert not result.is_error
+    sc = result.structured_content
+    assert sc["status"] == 200
+    assert sc["json"] == {"hello": "world"}
+
+
+async def test_http_request_post_through_mcp(tmp_path: Path, http_server: int) -> None:
+    async with Client(_server(tmp_path)) as client:
+        result = await client.call_tool(
+            "http_request",
+            {
+                "url": f"http://127.0.0.1:{http_server}/echo-request",
+                "method": "POST",
+                "json": {"a": 1},
+            },
+        )
+    assert not result.is_error
+    sc = result.structured_content
+    assert sc["json"] == {"method": "POST", "body": '{"a": 1}'}
+
+
+async def test_http_fetch_egress_blocked_without_allowlist(
+    tmp_path: Path, http_server: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("D3BS_EGRESS_ALLOW_HTTP", raising=False)
+    monkeypatch.delenv("D3BS_EGRESS_ALLOW_HOSTS", raising=False)
+    async with Client(_server(tmp_path)) as client:
+        result = await client.call_tool(
+            "http_fetch", {"url": f"http://127.0.0.1:{http_server}/ok-json"}
+        )
+    assert result.is_error
+
+
+async def test_shell_run_through_mcp(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    async with Client(_server(tmp_path)) as client:
+        result = await client.call_tool(
+            "shell_run", {"workspace": str(workspace), "argv": ["echo", "hi-from-shell-run"]}
+        )
+    assert not result.is_error
+    sc = result.structured_content
+    assert sc["exit_code"] == 0
+    assert "hi-from-shell-run" in sc["stdout"]
+
+
+async def test_shell_run_denied_env_var_rejected(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    async with Client(_server(tmp_path)) as client:
+        result = await client.call_tool(
+            "shell_run",
+            {"workspace": str(workspace), "argv": ["echo", "hi"], "env": {"PATH": "/evil"}},
+        )
+    assert result.is_error
+    assert "not allowed" in _text(result)
+
+
+async def test_mcp_call_has_no_sidecar_wrapper(tmp_path: Path) -> None:
+    """Deliberate: a second hop of opaque, operator-configured MCP tool
+    calls proxied through export mode is out of scope (unlike the other
+    three PR 5.3 generic actions, which all got sidecar wrappers)."""
+    async with Client(_server(tmp_path)) as client:
+        tools = {t.name for t in (await client.list_tools()).tools}
+    assert {"http_fetch", "http_request", "shell_run"} <= tools
+    assert "mcp_call" not in tools

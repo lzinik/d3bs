@@ -19,7 +19,7 @@ d3bs workflow export ci_babysitter --out ./pack
 | `.mcp.json` / `mcp.generic.json` | How the harness launches `d3bs-runtime` over stdio (Claude Code rendering / any-harness rendering) |
 | `AGENTS.md` + `mcp.codex.toml` (`--format codex`) | Codex CLI: auto-read instructions doc (runbook + agent cards inlined) + the `[mcp_servers.d3bs]` snippet to append to `~/.codex/config.toml` |
 | `GEMINI.md` + `.gemini/settings.json` (`--format gemini`) | Gemini CLI: auto-loaded context doc + the project-scoped server registration (verified: this is what actually loads — a root-level extension manifest registers nothing) |
-| `workflow.json` | The machine-readable document |
+| `workflow.json` | The machine-readable document — passed to the sidecar as `--workflow workflow.json` (every MCP-config rendering), which is what makes graph enforcement possible |
 | `README.md` | Prerequisites (env vars derived from the doc's actions), run instructions |
 | `.d3bs-run.json` | Created at run time by the sidecar — the checkpoint state and resume point |
 
@@ -27,10 +27,24 @@ d3bs workflow export ci_babysitter --out ./pack
 
 - **In the engine** (`d3bs workflow run`): control flow is ENFORCED —
   edges, caps, and budgets are code.
-- **In a pack**: control flow is INSTRUCTED — the harness's model
-  follows the runbook — but every side effect, structured-output
-  validation, and checkpoint is **mediated by the sidecar**, in
-  deterministic code, with your credentials never leaving your machine.
+- **In a pack**: the sidecar is launched with `--workflow workflow.json`
+  and knows the graph, so **graph order, budgets, and terminal
+  detection are ENFORCED by the sidecar**, not merely instructed —
+  `checkpoint_init`/`checkpoint_node` compute `next`/`eligible` from the
+  real edge conditions (entry node, `edge_mode`, `max_fires`, terminal
+  sentinels — the same semantics `engine.py` uses), refuse an
+  out-of-order record (naming the eligible node(s) instead), detect a
+  terminal sentinel automatically, and turn the execution budget into a
+  hard stop once exhausted (`run_status: "escalated"` is then the only
+  accepted record). What stays INSTRUCTED, not engine-enforced, is the
+  *work itself*: agent-node reasoning and structured output are still
+  produced by your harness's model, following the runbook and its agent
+  cards — the sidecar validates and checkpoints that output, it does
+  not generate it. `checkpoint_next` polls the current routing view
+  (`{status, eligible, last_node, budget}`) without recording anything —
+  useful after a crash-resume. (Legacy mode — no `--workflow` — keeps
+  the original passive-notary behavior: no graph validation, and the
+  budget stays a warning, never a hard stop.)
 - **Runner nodes** (`builtin:diff_capture`, `builtin:validator`) have no
   sidecar backing: the runbook renders them as explicit manual
   procedures. One rung lower; marked in the runbook.
@@ -53,8 +67,12 @@ d3bs workflow export ci_babysitter --out ./pack
   sidecar reads your environment at run time.
 - Git commits made through the sidecar carry a `D3bs-Run-Id` trailer and
   your own git identity.
-- Budgets are restated as instructions and the sidecar **warns loudly**
-  when the execution budget is exhausted (it never bricks mid-run).
+- With `--workflow` loaded, the execution budget (node count or wall
+  clock) is a **hard stop**: once exhausted, `checkpoint_node` refuses
+  every record except one with `run_status: "escalated"` — never a
+  silent brick, always an explicit, actionable refusal. Without
+  `--workflow` (legacy mode), budgets are restated as instructions and
+  the sidecar only **warns loudly** when exhausted.
 - **The sidecar's action surface is a fixed, curated set of tools** —
   `repo_check_mr`, `repo_post_mr_comment`, `jira_fetch_ticket`,
   `jira_post_comment`, `jira_link_mr`, `git_create_branch`,
