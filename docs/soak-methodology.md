@@ -444,13 +444,12 @@ improvement) signal this tier exists to catch.
 
 ### CI wiring
 
-`.github/workflows/nightly.yml` runs one additive job (never gates PR
-CI): `builder-eval-hosted` runs the harness against a hosted
-OpenAI-compatible endpoint IF the `D3BS_EVAL_BASE_URL`/`D3BS_EVAL_MODEL`
-repository variables and the `D3BS_EVAL_API_KEY` secret are configured,
-and otherwise skips itself with a `::notice::` — it never fails the
-nightly run just because no hosted credential exists yet. The qwen2.5:3b
-leg is local-only (`make eval-builder` against a running Ollama, gated on
-`tests/eval/baselines/qwen2.5-3b.json`): once the builder's repair loop
-spends its full budget, one pass takes ~15 minutes even on a fast
-workstation, which is too slow and too noisy for a CPU-only runner.
+`.github/workflows/nightly.yml` runs two additive jobs (never gates PR
+CI): `builder-eval-qwen` starts a digest-pinned `ollama/ollama` container,
+pulls `qwen2.5:3b`, and runs the harness against
+`tests/eval/baselines/qwen2.5-3b.json`; `builder-eval-hosted` runs the
+same harness against a hosted OpenAI-compatible endpoint IF the
+`D3BS_EVAL_BASE_URL`/`D3BS_EVAL_MODEL` repository variables and the
+`D3BS_EVAL_API_KEY` secret are configured, and otherwise skips itself
+with a `::notice::` — it never fails the nightly run just because no
+hosted credential exists yet.
