@@ -111,9 +111,11 @@ async def list_runs(
         limit=limit, offset=offset, status=status, workflow=workflow
     )
     await _load_liveness(request, [r.run_id for r in rows if r.status == "running"])
+    redactor = await _redactor_for(request)
     return {
         "runs": [
-            RunSummary.from_row(r, live=_is_live(request, r.run_id)) for r in rows
+            RunSummary.from_row(r, live=_is_live(request, r.run_id), redactor=redactor)
+            for r in rows
         ]
     }
 
