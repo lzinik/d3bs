@@ -69,7 +69,7 @@ from .actions import (
     ProviderRouter,
 )
 from .conditions import ConditionError, evaluate_condition
-from .refs import WorkflowRefError, resolve_structure
+from .refs import WorkflowRefError, resolve_structure, resolve_value
 from .schema import (
     TERMINAL_SENTINELS,
     NodeSpec,
@@ -377,7 +377,7 @@ class _RunState:
 def _node_kind(node: NodeSpec) -> NodeKind:
     if node.type == "agent":
         return "agent" if node.agent else "runner"
-    return node.type  # action | timer
+    return node.type  # action | timer | human
 
 
 async def start_run(
@@ -1180,11 +1180,15 @@ class WorkflowEngine:
                 if seq is None:
                     # M11: the exec/LLM slot was already reserved in
                     # _schedule, atomically, before this task existed.
-                    wake_at = (
-                        self._clock.now() + timedelta(seconds=parse_duration(node.duration))
-                        if node.type == "timer" and node.duration
-                        else None
-                    )
+                    wake_at = None
+                    if node.type == "timer" and node.duration:
+                        wake_at = self._clock.now() + timedelta(
+                            seconds=parse_duration(node.duration)
+                        )
+                    elif node.type == "human" and node.timeout:
+                        wake_at = self._clock.now() + timedelta(
+                            seconds=parse_duration(node.timeout)
+                        )
                     seq = await self._store.begin_execution(
                         run_id=run_id, node_id=node.id, node_kind=kind,
                         attempt=start_attempt, wake_at=wake_at, epoch=rs.epoch,
@@ -1196,6 +1200,41 @@ class WorkflowEngine:
                 if node.type == "timer":
                     # The row stays `started` with its wake_at; the branch
                     # goes dormant and the run parks when nothing else runs.
+                    rs.open_timers += 1
+                    rs.active.discard(node.id)
+                    return
+                if node.type == "human":
+                    # PR 5.1: same durable-park shape as a timer — "a
+                    # timer whose completion comes from a person" — the
+                    # `started` row IS the mailbox: its outputs_json holds
+                    # {prompt, choices} until a decision lands via
+                    # `submit_node_input` (engine.resume then completes
+                    # it, see `_resume_frontier_row`) or its own optional
+                    # `timeout:` elapses. Render the prompt now, the same
+                    # ref resolution an action's `with:` args use — a
+                    # resolution failure fails the node loudly instead of
+                    # parking a gate nobody could ever satisfy.
+                    try:
+                        prompt = (
+                            resolve_value(node.prompt, rs.ctx())
+                            if node.prompt is not None
+                            else None
+                        )
+                    except WorkflowRefError as e:
+                        resolution_error = f"input resolution failed: {e}"
+                        await self._complete_node(
+                            rs, node, seq, "failed", {}, resolution_error
+                        )
+                        fires, rs.pending_fires = rs.pending_fires, []
+                        await self._store.complete_execution(
+                            run_id, seq, status="failed", outputs={},
+                            error=resolution_error, fires=fires, epoch=rs.epoch,
+                        )
+                        return
+                    await self._store.set_execution_outputs(
+                        run_id, seq, {"prompt": prompt, "choices": list(node.choices)},
+                        epoch=rs.epoch,
+                    )
                     rs.open_timers += 1
                     rs.active.discard(node.id)
                     return
@@ -1697,6 +1736,39 @@ class WorkflowEngine:
             fires, rs.pending_fires = rs.pending_fires, []
             await self._store.complete_execution(
                 rs.run.run_id, row.seq, status="ok", outputs=fired_at,
+                fires=fires, epoch=rs.epoch,
+            )
+            return True
+        if row.node_kind == "human":
+            # PR 5.1: `submit_node_input` (API/CLI) merges a decision
+            # into this row's outputs OUTSIDE the engine, unfenced, any
+            # time the run is parked — resume() is what notices and
+            # completes it. A decision always wins over a due timeout
+            # (it may have landed after the timeout already elapsed but
+            # before anything resumed the run). `force=True` NEVER
+            # fabricates a decision — that is a timer-only affordance;
+            # only a genuinely due `timeout:` completes an undecided
+            # gate on its own.
+            outputs = dict(row.outputs)
+            if outputs.get("decision") is not None:
+                await self._complete_node(rs, node, row.seq, "ok", outputs, None)
+                fired_live.add(row.node_id)
+                fires, rs.pending_fires = rs.pending_fires, []
+                await self._store.complete_execution(
+                    rs.run.run_id, row.seq, status="ok", outputs=outputs,
+                    fires=fires, epoch=rs.epoch,
+                )
+                return True
+            due = row.wake_at is not None and row.wake_at <= self._clock.now()
+            if not due:
+                rs.open_timers += 1
+                return False
+            outputs = {**outputs, "decision": "timeout", "timed_out": True}
+            await self._complete_node(rs, node, row.seq, "ok", outputs, None)
+            fired_live.add(row.node_id)
+            fires, rs.pending_fires = rs.pending_fires, []
+            await self._store.complete_execution(
+                rs.run.run_id, row.seq, status="ok", outputs=outputs,
                 fires=fires, epoch=rs.epoch,
             )
             return True

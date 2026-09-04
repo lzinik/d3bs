@@ -51,6 +51,30 @@ TIMER_DOC: dict[str, Any] = {
 }
 
 
+def _human_doc(**human_overrides: Any) -> dict[str, Any]:
+    # edge_mode "first": switch semantics over the decision — otherwise
+    # the unconditional catch-all edge below fires ALONGSIDE the
+    # decision-specific one under the "all" default.
+    node: dict[str, Any] = {
+        "id": "gate", "type": "human", "prompt": "Ship it?", "edge_mode": "first",
+        "outputs": ["decision"],
+    }
+    node.update(human_overrides)
+    return {
+        "workflow": "wf_human",
+        "nodes": [
+            node,
+            {"id": "ship", "type": "action", "action": "x.a"},
+        ],
+        "edges": [
+            {"from": "gate", "to": "ship", "if": "$nodes.gate.outputs.decision == 'approve'"},
+            {"from": "gate", "to": "failed"},
+            {"from": "ship", "to": "done"},
+        ],
+        "limits": _limits(),
+    }
+
+
 async def _poll_status(client: Any, run_id: str, want: str, *, timeout: float = 5.0) -> dict[str, Any]:
     async def _wait() -> dict[str, Any]:
         while True:
@@ -330,3 +354,155 @@ async def test_scheduler_resume_visible_as_live_and_blocks_concurrent_ui_resume(
             assert resumed == 1
             data = await _poll_status(client, run_id, "done")
             assert data["live"] is False
+
+
+async def test_run_detail_lists_waiting_human_gate(tmp_path: Path) -> None:
+    app = create_app(
+        runtime_builder=make_runtime_builder(tmp_path, registry=_registry()), token=TOKEN
+    )
+    async with app.router.lifespan_context(app):
+        engine = app.state.runtime.engine
+        run_id = await engine.start_run(load_workflow_doc(_human_doc()), {})
+        handle = await engine.execute(run_id)
+        assert handle.status == "parked"
+
+        async with make_client(app) as client:
+            detail = (await client.get(f"/api/runs/{run_id}", headers=AUTH)).json()
+            assert len(detail["waiting"]) == 1
+            w = detail["waiting"][0]
+            assert w["node_id"] == "gate"
+            assert w["prompt"] == "Ship it?"
+            assert w["choices"] == ["approve", "reject"]
+            assert w["wake_at"] is None
+
+            # a non-parked run reports no waiting gates.
+            done_run = await engine.start_run(load_workflow_doc(_doc("wf_no_wait")), {})
+            await engine.execute(done_run)
+            done_detail = (await client.get(f"/api/runs/{done_run}", headers=AUTH)).json()
+            assert done_detail["waiting"] == []
+
+
+async def test_submit_input_web_mode_matrix(tmp_path: Path) -> None:
+    app = create_app(
+        runtime_builder=make_runtime_builder(tmp_path, registry=_registry()), token=TOKEN
+    )
+    async with app.router.lifespan_context(app):
+        engine = app.state.runtime.engine
+        run_id = await engine.start_run(load_workflow_doc(_human_doc()), {})
+        handle = await engine.execute(run_id)
+        assert handle.status == "parked"
+
+        async with make_client(app) as client:
+            # 404 unknown run
+            resp = await client.post(
+                "/api/runs/ghost/input", headers=AUTH, json={"decision": "approve"}
+            )
+            assert resp.status_code == 404
+
+            # 422 unknown decision
+            resp = await client.post(
+                f"/api/runs/{run_id}/input", headers=AUTH, json={"decision": "bogus"}
+            )
+            assert resp.status_code == 422
+
+            # 422 comment too long (over InputRequest's own max_length)
+            resp = await client.post(
+                f"/api/runs/{run_id}/input",
+                headers=AUTH,
+                json={"decision": "approve", "comment": "x" * 4001},
+            )
+            assert resp.status_code == 422
+
+            # 202 happy path: node_id omitted (only one node waiting)
+            resp = await client.post(
+                f"/api/runs/{run_id}/input",
+                headers=AUTH,
+                json={"decision": "approve", "comment": "lgtm"},
+            )
+            assert resp.status_code == 202, resp.text
+            body = resp.json()
+            assert body == {"run_id": run_id, "node_id": "gate", "status": "resuming"}
+
+            await _poll_status(client, run_id, "done")
+            execs = (
+                await client.get(f"/api/runs/{run_id}/executions", headers=AUTH)
+            ).json()["executions"]
+            gate_exec = next(e for e in execs if e["node_id"] == "gate")
+            assert gate_exec["outputs"]["decision"] == "approve"
+            assert gate_exec["outputs"]["comment"] == "lgtm"
+            assert gate_exec["outputs"]["submitted_by"] == "local"
+
+            # 409 terminal now
+            resp = await client.post(
+                f"/api/runs/{run_id}/input", headers=AUTH, json={"decision": "approve"}
+            )
+            assert resp.status_code == 409
+
+        # a fresh run, submitted while still 'running' (never executed):
+        # 409 not parked.
+        running_run = await engine.start_run(load_workflow_doc(_human_doc()), {})
+        async with make_client(app) as client:
+            resp = await client.post(
+                f"/api/runs/{running_run}/input", headers=AUTH, json={"decision": "approve"}
+            )
+            assert resp.status_code == 409
+
+
+async def test_submit_input_requires_node_id_when_multiple_waiting(tmp_path: Path) -> None:
+    fanout_doc = {
+        "workflow": "wf_fanout_gates",
+        "nodes": [
+            {"id": "start", "type": "action", "action": "x.a", "edge_mode": "all"},
+            {"id": "g1", "type": "human"},
+            {"id": "g2", "type": "human"},
+        ],
+        "edges": [
+            {"from": "start", "to": "g1"},
+            {"from": "start", "to": "g2"},
+            {"from": "g1", "to": "done"},
+            {"from": "g2", "to": "done"},
+        ],
+        "limits": _limits(),
+    }
+    app = create_app(
+        runtime_builder=make_runtime_builder(tmp_path, registry=_registry()), token=TOKEN
+    )
+    async with app.router.lifespan_context(app):
+        engine = app.state.runtime.engine
+        run_id2 = await engine.start_run(load_workflow_doc(fanout_doc), {})
+        handle2 = await engine.execute(run_id2)
+        assert handle2.status == "parked"
+
+        async with make_client(app) as client:
+            detail = (await client.get(f"/api/runs/{run_id2}", headers=AUTH)).json()
+            assert len(detail["waiting"]) == 2
+
+            resp = await client.post(
+                f"/api/runs/{run_id2}/input", headers=AUTH, json={"decision": "approve"}
+            )
+            assert resp.status_code == 422
+
+            resp = await client.post(
+                f"/api/runs/{run_id2}/input",
+                headers=AUTH,
+                json={"node_id": "g1", "decision": "approve"},
+            )
+            assert resp.status_code == 202
+            body = resp.json()
+            assert body["node_id"] == "g1"
+
+            # a decided node id is refused (already decided / 409).
+            resp = await client.post(
+                f"/api/runs/{run_id2}/input",
+                headers=AUTH,
+                json={"node_id": "g1", "decision": "reject"},
+            )
+            assert resp.status_code == 409
+
+            # an unknown node id among the waiting set is refused too.
+            resp = await client.post(
+                f"/api/runs/{run_id2}/input",
+                headers=AUTH,
+                json={"node_id": "bogus", "decision": "approve"},
+            )
+            assert resp.status_code == 409

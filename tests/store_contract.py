@@ -218,6 +218,124 @@ class StoreContractMixin:
         assert counts["node_executions"] == 3
         assert counts["llm_calls"] == 3  # agent attempts only; runner/action excluded
 
+    # -----------------------------------------------------------------
+    #  Human/approval node mailbox (PR 5.1)
+    # -----------------------------------------------------------------
+
+    async def test_set_execution_outputs_merges_into_started_row(
+        self, store: WorkflowStore
+    ) -> None:
+        await _mk_run(store)
+        seq = await store.begin_execution(
+            run_id="r1", node_id="gate", node_kind="human", epoch=0
+        )
+        await store.set_execution_outputs(
+            "r1", seq, {"prompt": "Ship it?", "choices": ["approve", "reject"]}, epoch=0
+        )
+        row = (await store.frontier("r1"))[0]
+        assert row.status == "started"
+        assert row.outputs == {"prompt": "Ship it?", "choices": ["approve", "reject"]}
+
+        # a second call MERGES rather than replaces.
+        await store.set_execution_outputs("r1", seq, {"extra": 1}, epoch=0)
+        row = (await store.frontier("r1"))[0]
+        assert row.outputs == {
+            "prompt": "Ship it?", "choices": ["approve", "reject"], "extra": 1,
+        }
+
+        # a no-op once the row is no longer `started` — never raises.
+        await store.complete_execution("r1", seq, status="ok", outputs=row.outputs, epoch=0)
+        await store.set_execution_outputs("r1", seq, {"late": True}, epoch=0)
+        completed = (await store.channels("r1"))["gate"]
+        assert "late" not in completed.outputs
+
+    async def test_submit_node_input_only_while_parked_and_undecided(
+        self, store: WorkflowStore
+    ) -> None:
+        await _mk_run(store)
+        seq = await store.begin_execution(
+            run_id="r1", node_id="gate", node_kind="human", epoch=0
+        )
+        await store.set_execution_outputs(
+            "r1", seq, {"prompt": "Ship it?", "choices": ["approve", "reject"]}, epoch=0
+        )
+
+        # running (not parked): refused.
+        assert await store.submit_node_input("r1", "gate", {"decision": "approve"}) is None
+
+        await store.set_run_status("r1", "parked", epoch=0)
+        updated = await store.submit_node_input(
+            "r1", "gate", {"decision": "approve", "comment": "lgtm"}
+        )
+        assert updated is not None
+        assert updated.seq == seq
+        assert updated.status == "started"  # never changes status
+        assert updated.outputs == {
+            "prompt": "Ship it?", "choices": ["approve", "reject"],
+            "decision": "approve", "comment": "lgtm",
+        }
+
+        # already decided: a second submission is refused.
+        again = await store.submit_node_input("r1", "gate", {"decision": "reject"})
+        assert again is None
+
+        # unknown node id / unknown run: refused, never raises.
+        assert await store.submit_node_input("r1", "ghost", {"decision": "x"}) is None
+        assert await store.submit_node_input("ghost", "gate", {"decision": "x"}) is None
+
+    async def test_submit_node_input_targets_latest_undecided_row(
+        self, store: WorkflowStore
+    ) -> None:
+        """A node id can have more than one `started` human row across a
+        run's lifetime (a cycle re-entering it); submission must land on
+        the latest one still lacking a decision, never an older one."""
+        await _mk_run(store)
+        s1 = await store.begin_execution(
+            run_id="r1", node_id="gate", node_kind="human", epoch=0
+        )
+        await store.set_execution_outputs("r1", s1, {"choices": ["a", "b"]}, epoch=0)
+        await store.set_run_status("r1", "parked", epoch=0)
+        first = await store.submit_node_input("r1", "gate", {"decision": "a"})
+        assert first is not None and first.seq == s1
+        await store.complete_execution(
+            "r1", s1, status="ok", outputs=first.outputs, epoch=0
+        )
+
+        s2 = await store.begin_execution(
+            run_id="r1", node_id="gate", node_kind="human", epoch=0
+        )
+        await store.set_execution_outputs("r1", s2, {"choices": ["a", "b"]}, epoch=0)
+        await store.set_run_status("r1", "parked", epoch=0)
+        second = await store.submit_node_input("r1", "gate", {"decision": "b"})
+        assert second is not None and second.seq == s2
+        assert second.outputs["decision"] == "b"
+
+    async def test_waiting_inputs_lists_only_undecided_started_human_rows(
+        self, store: WorkflowStore
+    ) -> None:
+        await _mk_run(store)
+        s1 = await store.begin_execution(
+            run_id="r1", node_id="gate1", node_kind="human", epoch=0
+        )
+        await store.set_execution_outputs("r1", s1, {"choices": ["approve", "reject"]}, epoch=0)
+        s2 = await store.begin_execution(
+            run_id="r1", node_id="gate2", node_kind="human", epoch=0
+        )
+        await store.set_execution_outputs("r1", s2, {"choices": ["approve", "reject"]}, epoch=0)
+        # a non-human started row must never appear.
+        await store.begin_execution(run_id="r1", node_id="t", node_kind="timer", epoch=0)
+
+        waiting = await store.waiting_inputs("r1")
+        assert {r.node_id for r in waiting} == {"gate1", "gate2"}
+
+        await store.set_run_status("r1", "parked", epoch=0)
+        decided = await store.submit_node_input("r1", "gate1", {"decision": "approve"})
+        assert decided is not None
+        waiting = await store.waiting_inputs("r1")
+        assert {r.node_id for r in waiting} == {"gate2"}
+
+        assert await store.waiting_inputs("ghost") == []
+
     async def test_refresh_run_wake_is_min_of_open_timers(self, store: WorkflowStore) -> None:
         await _mk_run(store)
         now = datetime.now(UTC)

@@ -1090,6 +1090,96 @@ class SqliteWorkflowStore:
         return await self._run_locked(_do)
 
     # ------------------------------------------------------------------
+    #  Human/approval node mailbox (PR 5.1) — no DDL, outputs_json IS
+    #  the mailbox. See store_protocol.WorkflowStore's docstring.
+    # ------------------------------------------------------------------
+
+    async def set_execution_outputs(
+        self, run_id: str, seq: int, outputs: dict[str, Any], *, epoch: int
+    ) -> None:
+        def _do() -> None:
+            conn = self._ensure_conn()
+            _check_epoch(conn, run_id, epoch)
+            row = conn.execute(
+                "SELECT outputs_json FROM node_executions"
+                " WHERE run_id = ? AND seq = ? AND status = 'started'",
+                (run_id, seq),
+            ).fetchone()
+            if row is None:
+                return
+            existing = json.loads(row["outputs_json"]) if row["outputs_json"] else {}
+            merged = {**existing, **outputs}
+            conn.execute(
+                "UPDATE node_executions SET outputs_json = ?"
+                " WHERE run_id = ? AND seq = ? AND status = 'started'",
+                (json.dumps(merged), run_id, seq),
+            )
+
+        await self._run_locked(_do)
+
+    async def submit_node_input(
+        self, run_id: str, node_id: str, payload: dict[str, Any]
+    ) -> ExecRow | None:
+        def _do() -> ExecRow | None:
+            conn = self._ensure_conn()
+            run_row = conn.execute(
+                "SELECT status FROM workflow_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if run_row is None or run_row["status"] != "parked":
+                return None
+            # SQLite: one connection guarded by the store's own lock, so a
+            # plain read-then-write inside this single `_do` is already
+            # atomic with respect to every other coroutine using this
+            # store — no CTE trickery needed here (unlike Postgres, which
+            # has real concurrent connections).
+            candidates = conn.execute(
+                "SELECT * FROM node_executions"
+                " WHERE run_id = ? AND node_id = ? AND node_kind = 'human'"
+                "   AND status = 'started'"
+                " ORDER BY seq DESC",
+                (run_id, node_id),
+            ).fetchall()
+            target = None
+            for row in candidates:
+                outputs = json.loads(row["outputs_json"]) if row["outputs_json"] else {}
+                if "decision" not in outputs:
+                    target = row
+                    break
+            if target is None:
+                return None
+            outputs = json.loads(target["outputs_json"]) if target["outputs_json"] else {}
+            merged = {**outputs, **payload}
+            conn.execute(
+                "UPDATE node_executions SET outputs_json = ?"
+                " WHERE run_id = ? AND seq = ?",
+                (json.dumps(merged), run_id, target["seq"]),
+            )
+            updated = conn.execute(
+                "SELECT * FROM node_executions WHERE run_id = ? AND seq = ?",
+                (run_id, target["seq"]),
+            ).fetchone()
+            return _exec_from_row(updated)
+
+        return await self._run_locked(_do)
+
+    async def waiting_inputs(self, run_id: str) -> list[ExecRow]:
+        def _do() -> list[ExecRow]:
+            rows = self._ensure_conn().execute(
+                "SELECT * FROM node_executions"
+                " WHERE run_id = ? AND node_kind = 'human' AND status = 'started'"
+                " ORDER BY seq ASC",
+                (run_id,),
+            ).fetchall()
+            out: list[ExecRow] = []
+            for row in rows:
+                outputs = json.loads(row["outputs_json"]) if row["outputs_json"] else {}
+                if "decision" not in outputs:
+                    out.append(_exec_from_row(row))
+            return out
+
+        return await self._run_locked(_do)
+
+    # ------------------------------------------------------------------
     #  Action journal
     # ------------------------------------------------------------------
 

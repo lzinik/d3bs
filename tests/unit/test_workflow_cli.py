@@ -80,6 +80,26 @@ def _write_doc(tmp_path: Path, *, timer: bool = False) -> Path:
     return p
 
 
+def _write_human_doc(tmp_path: Path) -> Path:
+    body = """
+    workflow: cli_gate_test
+    nodes:
+      - {id: gate, type: human, prompt: "Ship it?", edge_mode: first, outputs: [decision]}
+      - {id: ship, type: action, action: test.ping}
+      - {id: reject_note, type: action, action: test.ping}
+    edges:
+      - {from: gate, to: ship, if: "$nodes.gate.outputs.decision == 'approve'"}
+      - {from: gate, to: reject_note, if: "$nodes.gate.outputs.decision == 'reject'"}
+      - {from: gate, to: failed}
+      - {from: ship, to: done}
+      - {from: reject_note, to: done}
+    limits: {max_node_executions: 10, max_duration: 1h, max_llm_calls: 0}
+    """
+    p = tmp_path / "gate.yaml"
+    p.write_text(textwrap.dedent(body))
+    return p
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -255,6 +275,112 @@ def test_cancel_routes_through_api_when_web_lock_held(
         assert result.exit_code == 0, result.output
         assert called == ["some-run"]
         assert "status: cancel_requested" in result.output
+    finally:
+        held.close()
+
+
+# ---------------------------------------------------------------------------
+#  workflow input (PR 5.1)
+# ---------------------------------------------------------------------------
+
+
+def test_input_happy_path_resumes_the_run(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    doc = _write_human_doc(tmp_path)
+    db = tmp_path / "wf.db"
+    result = runner.invoke(app, ["workflow", "run", str(doc), "--db", str(db)])
+    assert result.exit_code == 0, result.output
+    assert "status: parked" in result.output
+    listing = runner.invoke(app, ["workflow", "status", "--db", str(db)])
+    run_id = listing.output.split()[0]
+
+    status = runner.invoke(app, ["workflow", "status", run_id, "--db", str(db)])
+    assert "waiting: gate" in status.output
+    assert "choices: approve, reject" in status.output
+    assert "prompt: Ship it?" in status.output
+
+    result = runner.invoke(
+        app,
+        [
+            "workflow", "input", run_id,
+            "--decision", "approve", "--comment", "lgtm",
+            "--db", str(db),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "status: done" in result.output
+
+    detail = runner.invoke(app, ["workflow", "status", run_id, "--db", str(db)])
+    assert "done" in detail.output
+    assert "gate" in detail.output and "ok" in detail.output
+
+
+def test_input_choice_validation_rejects_unknown_decision(
+    tmp_path: Path, fake_runtime: ActionRegistry
+) -> None:
+    doc = _write_human_doc(tmp_path)
+    db = tmp_path / "wf.db"
+    runner.invoke(app, ["workflow", "run", str(doc), "--db", str(db)])
+    listing = runner.invoke(app, ["workflow", "status", "--db", str(db)])
+    run_id = listing.output.split()[0]
+
+    result = runner.invoke(
+        app, ["workflow", "input", run_id, "--decision", "bogus", "--db", str(db)]
+    )
+    assert result.exit_code == 2
+    assert "is not one of" in result.output
+
+
+def test_input_no_waiting_node_exits_1(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    """A run can be `parked` with no human node at all involved (a
+    timer) — `workflow input` must refuse distinctly from the
+    terminal/not-parked cases."""
+    doc = _write_doc(tmp_path, timer=True)
+    db = tmp_path / "wf.db"
+    runner.invoke(app, ["workflow", "run", str(doc), "--input", "value=1", "--db", str(db)])
+    status = runner.invoke(app, ["workflow", "status", "--db", str(db)])
+    run_id = status.output.split()[0]
+
+    result = runner.invoke(
+        app, ["workflow", "input", run_id, "--decision", "approve", "--db", str(db)]
+    )
+    assert result.exit_code == 1
+    assert "has no human node waiting for input" in result.output
+
+
+def test_input_terminal_run_exits_1(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
+    doc = _write_doc(tmp_path)
+    db = tmp_path / "wf.db"
+    runner.invoke(app, ["workflow", "run", str(doc), "--input", "value=1", "--db", str(db)])
+    status = runner.invoke(app, ["workflow", "status", "--db", str(db)])
+    run_id = status.output.split()[0]
+
+    result = runner.invoke(
+        app, ["workflow", "input", run_id, "--decision", "approve", "--db", str(db)]
+    )
+    assert result.exit_code == 1
+    assert "terminal" in result.output
+
+
+def test_input_routes_through_api_when_web_lock_held(
+    tmp_path: Path, fake_runtime: ActionRegistry
+) -> None:
+    import fcntl
+
+    from d3bs.core.workflow.store import default_db_path
+
+    lock_path = default_db_path().parent / "web.lock"
+    held = lock_path.open("w")
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        result = runner.invoke(
+            app,
+            [
+                "workflow", "input", "some-run",
+                "--decision", "approve", "--db", str(tmp_path / "wf.db"),
+            ],
+        )
+        assert result.exit_code == 2
+        assert "d3bs web" in result.output
     finally:
         held.close()
 

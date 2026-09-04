@@ -2511,6 +2511,120 @@ def workflow_resume(
     sys.exit(asyncio.run(run()))
 
 
+@workflow_app.command("input")
+def workflow_input(
+    run_id: str = typer.Argument(...),
+    decision: str = typer.Option(..., "--decision", help="The chosen option (must match the waiting node's choices)."),
+    node: str | None = typer.Option(None, "--node", help="Target node id (required only when more than one node is waiting)."),
+    comment: str | None = typer.Option(None, "--comment", help="Optional free-text comment, up to 4000 chars."),
+    db: Path | None = typer.Option(None, "--db"),
+    config_path: Path | None = typer.Option(None, "--config"),
+    overrides_dir: Path | None = typer.Option(None, "--overrides"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+    log_format: str = typer.Option("text", "--log-format", envvar="D3BS_LOG_FORMAT"),
+) -> None:
+    """Submit a decision to a waiting human/approval node and resume the run.
+
+    `d3bs web` is the single writer while it is up (H10) — same guard
+    `workflow resume` relies on `d3bs web`'s own driving of the run for;
+    this command touches the SQLite file directly, so it refuses to run
+    alongside `d3bs web` rather than race it as a second writer.
+    """
+    _setup_logging(verbose, log_format)
+    if _web_lock_is_held():
+        typer.secho(
+            "`d3bs web` holds the workflow DB — submit input via its API "
+            "instead (POST /api/runs/{run_id}/input)",
+            fg=typer.colors.RED, err=True,
+        )
+        raise typer.Exit(code=2)
+    from .core.config import ConfigError
+
+    async def run() -> int:
+        from datetime import UTC, datetime
+
+        try:
+            runtime = _build_workflow_runtime(config_path, db, overrides_dir)
+        except ConfigError as e:
+            typer.secho(f"config error: {e}", fg=typer.colors.RED, err=True)
+            return 2
+        try:
+            run_row = await runtime.store.get_run(run_id)
+            if run_row is None:
+                typer.secho(f"unknown run {run_id}", fg=typer.colors.RED, err=True)
+                return 1
+            if run_row.status in ("done", "failed", "escalated", "cancelled"):
+                typer.secho(
+                    f"run is terminal ({run_row.status}); cannot submit input",
+                    fg=typer.colors.RED, err=True,
+                )
+                return 1
+            if run_row.status != "parked":
+                typer.secho(
+                    f"run is not parked ({run_row.status}); no waiting human node",
+                    fg=typer.colors.RED, err=True,
+                )
+                return 1
+            waiting = await runtime.store.waiting_inputs(run_id)
+            if not waiting:
+                typer.secho(
+                    f"run {run_id} has no human node waiting for input",
+                    fg=typer.colors.RED, err=True,
+                )
+                return 1
+            if node is not None:
+                match = next((w for w in waiting if w.node_id == node), None)
+                if match is None:
+                    typer.secho(
+                        f"node {node!r} is not waiting for input", fg=typer.colors.RED, err=True
+                    )
+                    return 1
+            elif len(waiting) > 1:
+                ids = sorted({w.node_id for w in waiting})
+                typer.secho(
+                    f"multiple nodes waiting {ids}; use --node to disambiguate",
+                    fg=typer.colors.RED, err=True,
+                )
+                return 2
+            else:
+                match = waiting[0]
+            choices = list(match.outputs.get("choices") or [])
+            if choices and decision not in choices:
+                typer.secho(
+                    f"decision {decision!r} is not one of {choices}",
+                    fg=typer.colors.RED, err=True,
+                )
+                return 2
+            payload: dict[str, Any] = {
+                "decision": decision,
+                "submitted_by": "cli",
+                "submitted_at": datetime.now(UTC).isoformat(),
+            }
+            if comment is not None:
+                payload["comment"] = comment
+            updated = await runtime.store.submit_node_input(run_id, match.node_id, payload)
+            if updated is None:
+                typer.secho(
+                    "could not record the decision (run no longer parked, or "
+                    "the gate was already decided)",
+                    fg=typer.colors.RED, err=True,
+                )
+                return 1
+            from .core.workflow.engine import WorkflowEngineError
+
+            try:
+                handle = await runtime.engine.resume(run_id)
+            except WorkflowEngineError as e:
+                typer.secho(str(e), fg=typer.colors.RED, err=True)
+                return 1
+            typer.echo(f"status: {handle.status}" + (f" ({handle.reason})" if handle.reason else ""))
+            return _workflow_exit_code(handle.status)
+        finally:
+            await runtime.aclose()
+
+    sys.exit(asyncio.run(run()))
+
+
 @workflow_app.command("cancel")
 def workflow_cancel(
     run_id: str = typer.Argument(...),
@@ -2570,9 +2684,14 @@ def workflow_status(
                     return 0
                 for r in runs:
                     wake = f"  wake {r.wake_at.isoformat()}" if r.wake_at else ""
+                    waits = ""
+                    if r.status == "parked":
+                        n = len(await store.waiting_inputs(r.run_id))
+                        if n:
+                            waits = f"  waiting {n}"
                     typer.echo(
                         f"  {r.run_id}  {r.workflow_name:16} {r.status:10}"
-                        f" updated {r.updated_at.isoformat()}{wake}"
+                        f" updated {r.updated_at.isoformat()}{wake}{waits}"
                     )
                 return 0
             row = await store.get_run(run_id)
@@ -2584,6 +2703,16 @@ def workflow_status(
             for e in await store.list_executions(run_id):
                 err = f"  err: {e.error}" if e.error else ""
                 typer.echo(f"  #{e.seq:3} {e.node_id:20} {e.status:9} attempt {e.attempt}{err}")
+            if row.status == "parked":
+                for w in await store.waiting_inputs(run_id):
+                    choices = ", ".join(w.outputs.get("choices") or [])
+                    wake = f"  timeout {w.wake_at.isoformat()}" if w.wake_at else ""
+                    prompt = w.outputs.get("prompt")
+                    typer.echo(
+                        f"  waiting: {w.node_id} — choices: {choices}{wake}"
+                    )
+                    if prompt:
+                        typer.echo(f"    prompt: {prompt}")
             return 0
         finally:
             await store.close()

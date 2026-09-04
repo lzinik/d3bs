@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -45,6 +45,30 @@ class RunSummary(BaseModel):
         )
 
 
+class WaitingInput(BaseModel):
+    """One open human/approval gate (PR 5.1) — a `started` execution of
+    a `human` node whose outputs do not yet carry a `decision`."""
+
+    node_id: str
+    seq: int
+    prompt: str | None = None
+    choices: list[str] = Field(default_factory=list)
+    wake_at: datetime | None = None
+
+    @classmethod
+    def from_row(cls, row: ExecRow, *, redactor: Any | None = None) -> WaitingInput:
+        prompt = row.outputs.get("prompt")
+        if redactor is not None and isinstance(prompt, str):
+            prompt = redactor.scrub(prompt).text
+        return cls(
+            node_id=row.node_id,
+            seq=row.seq,
+            prompt=prompt,
+            choices=list(row.outputs.get("choices") or []),
+            wake_at=row.wake_at,
+        )
+
+
 class RunDetail(RunSummary):
     trigger: dict[str, Any] = Field(default_factory=dict)
     doc: dict[str, Any] = Field(default_factory=dict)
@@ -55,10 +79,19 @@ class RunDetail(RunSummary):
     #: doesn't KeyError, rather than removing it outright.
     edge_fires: dict[str, int] = Field(default_factory=dict)
     counts: dict[str, int] = Field(default_factory=dict)
+    #: Open human/approval gates (PR 5.1) — empty unless the run is
+    #: currently parked at one or more `human` nodes.
+    waiting: list[WaitingInput] = Field(default_factory=list)
 
     @classmethod
     def from_row_detail(
-        cls, row: RunRow, *, live: bool, counts: dict[str, int], redactor: Any | None = None
+        cls,
+        row: RunRow,
+        *,
+        live: bool,
+        counts: dict[str, int],
+        redactor: Any | None = None,
+        waiting: list[ExecRow] | None = None,
     ) -> RunDetail:
         # H5: `doc` is the stored TEMPLATE — ${secret:KEY}/${VAR}
         # references, never resolved values (the engine resolves those
@@ -79,6 +112,9 @@ class RunDetail(RunSummary):
             trigger=row.trigger,
             doc=doc,
             counts=counts,
+            waiting=[
+                WaitingInput.from_row(r, redactor=redactor) for r in (waiting or [])
+            ],
         )
 
 
@@ -130,3 +166,19 @@ class TriggerResponse(BaseModel):
 
 class ResumeRequest(BaseModel):
     force: bool = False
+
+
+class InputRequest(BaseModel):
+    """Body of ``POST /api/runs/{run_id}/input`` (PR 5.1). ``node_id`` is
+    optional only when exactly one human node is waiting — ``comment``'s
+    ``max_length`` gives FastAPI's own 422 for free on an over-long one."""
+
+    node_id: str | None = None
+    decision: str = Field(..., min_length=1)
+    comment: str | None = Field(default=None, max_length=4000)
+
+
+class InputResponse(BaseModel):
+    run_id: str
+    node_id: str
+    status: Literal["resuming", "resume_requested"]

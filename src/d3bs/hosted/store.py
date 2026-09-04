@@ -829,6 +829,88 @@ class PostgresWorkflowStore:
         assert row is not None
         return {"node_executions": int(row["total"]), "llm_calls": int(row["llm"])}
 
+    # -- human/approval node mailbox (PR 5.1) --------------------------
+    #
+    # Real concurrent connections here (unlike SQLite's single-lock
+    # connection), so both writes are single statements rather than a
+    # read-then-write pair. `set_execution_outputs` is fenced the same
+    # way every other engine write in this module is: the UPDATE's own
+    # WHERE gates on `owner_epoch = $epoch`, so a stale write simply
+    # matches 0 rows; a SEPARATE epoch re-check afterward only decides
+    # whether 0-rows means "stale epoch" (raise) or "row wasn't
+    # `started`" (silent no-op, matching the SQLite backend and this
+    # method's own contract) — `_fence` itself always raises, so it is
+    # deliberately NOT called until that distinction is made.
+    # `submit_node_input` is UNFENCED (see store_protocol.py): its own
+    # WITH-target CTE is the sole source of atomicity — it selects the
+    # one waiting row (if any) and the UPDATE only touches that exact
+    # row, so two racing submissions can never both win.
+
+    async def set_execution_outputs(
+        self, run_id: str, seq: int, outputs: dict[str, Any], *, epoch: int
+    ) -> None:
+        pool = await self._pool()
+        tag = await pool.execute(
+            "UPDATE node_executions ne SET outputs_json = ("
+            "  COALESCE(ne.outputs_json::jsonb, '{}'::jsonb) || $3::jsonb"
+            ")::text"
+            " FROM workflow_runs r"
+            " WHERE ne.run_id = $1 AND ne.seq = $2 AND ne.status = 'started'"
+            " AND r.run_id = ne.run_id AND r.owner_epoch = $4",
+            run_id,
+            seq,
+            json.dumps(outputs),
+            epoch,
+        )
+        if tag.rsplit(" ", 1)[-1] != "0":
+            return
+        current = await pool.fetchval(
+            "SELECT owner_epoch FROM workflow_runs WHERE run_id = $1", run_id
+        )
+        if current is None or int(current) != epoch:
+            await self._fence(pool, run_id, epoch)
+        # else: epoch is still current — the row simply was not
+        # `started` (already completed) — no-op, same as SQLite.
+
+    async def submit_node_input(
+        self, run_id: str, node_id: str, payload: dict[str, Any]
+    ) -> ExecRow | None:
+        pool = await self._pool()
+        row = await pool.fetchrow(
+            "WITH target AS ("
+            "  SELECT ne.seq, ne.outputs_json"
+            "  FROM node_executions ne"
+            "  JOIN workflow_runs r ON r.run_id = ne.run_id"
+            "  WHERE ne.run_id = $1 AND ne.node_id = $2 AND ne.node_kind = 'human'"
+            "    AND ne.status = 'started'"
+            "    AND NOT (COALESCE(ne.outputs_json::jsonb, '{}'::jsonb) ? 'decision')"
+            "    AND r.status = 'parked'"
+            "  ORDER BY ne.seq DESC"
+            "  LIMIT 1"
+            ")"
+            " UPDATE node_executions ne"
+            " SET outputs_json = (COALESCE(target.outputs_json::jsonb, '{}'::jsonb)"
+            "   || $3::jsonb)::text"
+            " FROM target"
+            " WHERE ne.run_id = $1 AND ne.seq = target.seq"
+            " RETURNING ne.*",
+            run_id,
+            node_id,
+            json.dumps(payload),
+        )
+        return _exec_from_record(row) if row is not None else None
+
+    async def waiting_inputs(self, run_id: str) -> list[ExecRow]:
+        pool = await self._pool()
+        rows = await pool.fetch(
+            "SELECT * FROM node_executions"
+            " WHERE run_id = $1 AND node_kind = 'human' AND status = 'started'"
+            "   AND NOT (COALESCE(outputs_json::jsonb, '{}'::jsonb) ? 'decision')"
+            " ORDER BY seq ASC",
+            run_id,
+        )
+        return [_exec_from_record(r) for r in rows]
+
     # -- action journal ------------------------------------------------
 
     async def journal_begin(

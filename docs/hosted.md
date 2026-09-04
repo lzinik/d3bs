@@ -645,6 +645,23 @@ already recorded against it is still counted. A terminal run 409s on a
 second cancel request. The console's own **Cancel** button is a
 follow-up, not part of this PR.
 
+## Human/approval nodes in serve mode (PR 5.1)
+
+Serve mode never drives in-process (see "Dispatch" below), so
+`POST /api/runs/{id}/input` never calls `engine.resume` directly the
+way web mode's `spawn_run_task(engine.resume(run_id))` does. Instead,
+after `PostgresWorkflowStore.submit_node_input` durably merges the
+decision into the waiting `human` node's row (unfenced, tenant-scoped
+by the caller's own run lookup), the endpoint calls
+`request_resume(run_id, force=False)` — the same admission-gated path
+`POST /runs/{id}/resume` uses (M5's managed-quota re-check applies
+identically here: a parked run nudged back onto the platform credential
+re-checks quota at input time, not only at trigger time). A worker's
+claim loop then picks the row up like any other resume-requested run
+and drives the completion. The response is `202
+{run_id, node_id, status: "resume_requested"}` rather than web mode's
+`"resuming"` — there is no local task to report as already running.
+
 ## Dispatch: the run is the durable unit, not the event
 
 A claimed `webhook.trigger` event used to be driven to completion

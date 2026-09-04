@@ -1,7 +1,8 @@
 """Workflow document schema v0.
 
-A workflow document is a graph: nodes (``agent`` / ``action`` / ``timer``),
-edges with optional native conditions, and a mandatory ``limits`` block.
+A workflow document is a graph: nodes (``agent`` / ``action`` / ``timer`` /
+``human``), edges with optional native conditions, and a mandatory
+``limits`` block.
 Cycles are allowed and always bounded (``limits.max_node_executions`` plus
 per-edge ``max_fires``). Edge targets may be the terminal sentinels
 ``done`` / ``failed`` / ``escalated``.
@@ -42,6 +43,11 @@ RESERVED_IDS = TERMINAL_SENTINELS | {"trigger", "nodes", "run", "inputs"}
 _ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DURATION_RE = re.compile(r"^(\d+)(s|m|h|d)$")
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+#: `human` node `choices:` entries (PR 5.1). "timeout" is reserved — it is
+#: the decision the engine itself fabricates when a node's own `timeout:`
+#: elapses with nobody having decided (see `engine.py`'s human branch).
+_CHOICE_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+RESERVED_CHOICE = "timeout"
 
 # ----------------------------------------------------------------------
 #  Numeric ceilings (Phase 1.5 / M2)
@@ -190,7 +196,7 @@ class NodeRetry(BaseModel):
     )
 
 
-NodeType = Literal["agent", "action", "timer"]
+NodeType = Literal["agent", "action", "timer", "human"]
 EdgeMode = Literal["all", "first"]
 
 
@@ -213,6 +219,14 @@ class NodeSpec(BaseModel):
     with_: dict[str, Any] = Field(default_factory=dict, alias="with")
     # timer nodes: literal duration — validated at load, tunable via overlay.
     duration: str | None = None
+    # human nodes (PR 5.1): text shown to the approver (may embed
+    # $trigger/$nodes refs, resolved at node start like action args),
+    # the decisions offered (defaulted to approve/reject below), and an
+    # optional duration after which the engine fabricates decision:
+    # "timeout" — same shape/cap as a timer's `duration:`.
+    prompt: str | None = None
+    choices: list[str] = Field(default_factory=list)
+    timeout: str | None = None
     # informational, pipeline convention: missing declared outputs only warn.
     outputs: list[str] = Field(default_factory=list)
     retry: NodeRetry = Field(default_factory=NodeRetry)
@@ -235,6 +249,24 @@ class NodeSpec(BaseModel):
             raise ValueError(f"node id {self.id!r} must match {_ID_RE.pattern}")
         if self.id in RESERVED_IDS:
             raise ValueError(f"node id {self.id!r} is reserved")
+        #: prompt:/choices:/timeout: are human-only (checked below); every
+        #: other kind rejects them here up front. NOTE: `model_fields_set`
+        #: looks tempting for telling "omitted `choices:`" apart from
+        #: "explicit `choices: []`" but must NOT be used here — the
+        #: engine round-trips every doc through `model_dump_json()` ->
+        #: `json.loads()` -> `model_validate()` (`doc_json` snapshot
+        #: storage, re-parsed on every `_load()`), and a full dump
+        #: serializes EVERY field, including `choices: []` on a plain
+        #: action/agent/timer node — so `model_fields_set` would read
+        #: "choices provided" for EVERY node after just one round-trip,
+        #: false-positiving this check for docs that were valid moments
+        #: earlier. Plain truthiness survives the round-trip because a
+        #: valid human node's `choices` is never empty post-validation
+        #: (defaulted below) — the one thing it can't catch is a
+        #: FIRST-load `choices: []` explicitly authored on a human node,
+        #: which silently takes the default instead of erroring; see the
+        #: defaulting comment below for the same tradeoff spelled out.
+        human_only_set = self.prompt is not None or self.choices or self.timeout is not None
         if self.type == "agent":
             if bool(self.agent) == bool(self.runner):
                 raise ValueError(
@@ -243,6 +275,11 @@ class NodeSpec(BaseModel):
             if self.action or self.duration:
                 raise ValueError(
                     f"agent node {self.id!r} may not set action:/duration:"
+                )
+            if human_only_set:
+                raise ValueError(
+                    f"agent node {self.id!r} may not set prompt:/choices:/timeout: "
+                    "(human-only fields)"
                 )
             if self.model and not self.agent:
                 raise ValueError(
@@ -263,7 +300,12 @@ class NodeSpec(BaseModel):
                     f"action node {self.id!r} may not set "
                     "agent:/runner:/duration:/model:"
                 )
-        else:  # timer
+            if human_only_set:
+                raise ValueError(
+                    f"action node {self.id!r} may not set prompt:/choices:/timeout: "
+                    "(human-only fields)"
+                )
+        elif self.type == "timer":
             if not self.duration:
                 raise ValueError(f"timer node {self.id!r} needs duration:")
             try:
@@ -281,6 +323,58 @@ class NodeSpec(BaseModel):
                 raise ValueError(
                     f"timer node {self.id!r} may only set duration:"
                 )
+            if human_only_set:
+                raise ValueError(
+                    f"timer node {self.id!r} may not set prompt:/choices:/timeout: "
+                    "(human-only fields)"
+                )
+        else:  # human
+            if (
+                self.agent
+                or self.runner
+                or self.action
+                or self.duration
+                or self.model
+                or self.inputs
+                or self.with_
+            ):
+                raise ValueError(
+                    f"human node {self.id!r} may only set "
+                    "prompt:/choices:/timeout: (+outputs:/edge_mode:)"
+                )
+            if self.timeout is not None:
+                try:
+                    _check_duration_cap(self.timeout, cap_days=TIMER_DURATION_CAP_DAYS)
+                except ValueError as e:
+                    raise ValueError(f"human node {self.id!r}: {e}") from e
+            # Plain truthiness, not `model_fields_set` — see
+            # `human_only_set`'s comment above for why: an omitted
+            # `choices:` and an explicit `choices: []` both default here
+            # (the tradeoff that keeps `doc_json` round-trips working).
+            if not self.choices:
+                object.__setattr__(self, "choices", ["approve", "reject"])
+            else:
+                seen: set[str] = set()
+                for choice in self.choices:
+                    if not _CHOICE_RE.match(choice):
+                        raise ValueError(
+                            f"human node {self.id!r}: choice {choice!r} must match "
+                            f"{_CHOICE_RE.pattern}"
+                        )
+                    if choice == RESERVED_CHOICE:
+                        raise ValueError(
+                            f"human node {self.id!r}: choice {choice!r} is reserved "
+                            "(the engine uses it for an unattended timeout)"
+                        )
+                    if choice in seen:
+                        raise ValueError(
+                            f"human node {self.id!r}: duplicate choice {choice!r}"
+                        )
+                    seen.add(choice)
+                if not (1 <= len(self.choices) <= 8):
+                    raise ValueError(
+                        f"human node {self.id!r}: choices must have 1..8 entries"
+                    )
         return self
 
 
@@ -510,7 +604,9 @@ class WorkflowDoc(BaseModel):
                 if node_id in declared and key not in declared[node_id]:
                     undeclared.append(f"edge[{i}] if: $nodes.{node_id}.outputs.{key}")
         for n in self.nodes:
-            for label, params in (("inputs", n.inputs), ("with", n.with_)):
+            for label, params in (
+                ("inputs", n.inputs), ("with", n.with_), ("prompt", n.prompt),
+            ):
                 for node_id, key in _iter_param_output_refs(params):
                     if node_id in declared and key not in declared[node_id]:
                         undeclared.append(
@@ -533,7 +629,9 @@ class WorkflowDoc(BaseModel):
         # conditions already fail at compile_condition above.
         typos: list[str] = []
         for n in self.nodes:
-            for label, params in (("inputs", n.inputs), ("with", n.with_)):
+            for label, params in (
+                ("inputs", n.inputs), ("with", n.with_), ("prompt", n.prompt),
+            ):
                 for s in _iter_param_strings(params):
                     for root in _DOLLAR_TOKEN_RE.findall(s):
                         if root and root not in _KNOWN_REF_ROOTS:
@@ -569,7 +667,7 @@ _START_MSG_RE = re.compile(r"start node '([a-z][a-z0-9_]*)'")
 _NAME_LIST_RE = re.compile(r"'([a-z][a-z0-9_]*)'")
 #: `node '<id>' <field>:` occurrences in a per-node graph message, so
 #: those errors anchor on the canvas instead of landing doc-level.
-_NODE_FIELD_MSG_RE = re.compile(r"node '([a-z][a-z0-9_]*)' (inputs|with):")
+_NODE_FIELD_MSG_RE = re.compile(r"node '([a-z][a-z0-9_]*)' (inputs|with|prompt):")
 
 
 def _expand_graph_message(
@@ -716,6 +814,18 @@ def _check_reference_placement(raw: dict[str, Any]) -> list[dict[str, Any]]:
                         node_id=node_id,
                         edge_index=None,
                         field="inputs",
+                    )
+                )
+            # PR 5.1: a human node's `prompt:` is shown to a person —
+            # exactly the presentation-layer leak H5 already guards
+            # `inputs:` against, so it gets the same treatment.
+            if _contains_ref(node.get("prompt")):
+                violations.append(
+                    entry(
+                        loc=["nodes", idx, "prompt"],
+                        node_id=node_id,
+                        edge_index=None,
+                        field="prompt",
                     )
                 )
             # `with:`/`from` are exempt — that IS the allowed location.

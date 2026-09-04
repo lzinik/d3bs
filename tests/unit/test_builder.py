@@ -104,6 +104,58 @@ def test_compile_golden_routes_params_defaults_limits_caps_backedge() -> None:
     assert doc_to_yaml(doc).startswith("workflow: pr_watch")
 
 
+def test_compile_graph_round_trips_a_human_node() -> None:
+    ir = _ir(
+        nodes=[
+            {
+                "id": "gate",
+                "kind": "human",
+                "prompt": "Ship $trigger.mr_id?",
+                "choices": ["approve", "reject"],
+                "timeout": "1h",
+            },
+            {"id": "check", "kind": "action", "action": "repo.check_mr"},
+        ],
+        edges=[
+            {"from": "gate", "to": "check", "if": "$nodes.gate.outputs.decision == 'approve'"},
+            {"from": "gate", "to": "failed"},
+            {"from": "check", "to": "done"},
+        ],
+    )
+    doc, warnings = compile_graph(ir)
+    nodes = {n["id"]: n for n in doc["nodes"]}
+    gate = nodes["gate"]
+    assert gate["type"] == "human"
+    assert gate["prompt"] == "Ship $trigger.mr_id?"
+    assert gate["choices"] == ["approve", "reject"]
+    assert gate["timeout"] == "1h"
+    del warnings  # only the compiled doc's validity is under test here
+    errors, structured = validate_generated(doc, CTX)
+    assert errors == [] and structured == []
+
+
+def test_compile_human_node_defaults_choices_when_omitted() -> None:
+    ir = _ir(
+        nodes=[
+            {"id": "gate", "kind": "human"},
+            {"id": "check", "kind": "action", "action": "repo.check_mr"},
+        ],
+        edges=[{"from": "gate", "to": "check"}, {"from": "check", "to": "done"}],
+    )
+    doc, _ = compile_graph(ir)
+    gate = next(n for n in doc["nodes"] if n["id"] == "gate")
+    assert "choices" not in gate  # compiler leaves it out; schema defaults it
+    errors, structured = validate_generated(doc, CTX)
+    assert errors == [] and structured == []
+
+
+def test_schema_cheat_sheet_mentions_human_kind() -> None:
+    from d3bs.core.builder import _SCHEMA_CHEAT_SHEET
+
+    assert "human" in _SCHEMA_CHEAT_SHEET
+    assert "approval gate" in _SCHEMA_CHEAT_SHEET.lower()
+
+
 def test_compile_node_model_agent_only() -> None:
     doc, _ = compile_graph(
         _ir(

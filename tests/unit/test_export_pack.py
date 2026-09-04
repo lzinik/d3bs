@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from d3bs.core.workflow.schema import load_workflow
+from d3bs.core.workflow.schema import load_workflow, load_workflow_doc
 from d3bs.export import export_pack
 from d3bs.export.conditions_text import describe_condition
 from d3bs.export.runbook import build_runbook
@@ -72,6 +72,45 @@ def test_ticket_to_mr_runbook_content() -> None:
     assert 'run_action' not in text
     # agent nodes point at their cards
     assert "agents/implementer.md" in text
+
+
+def test_human_node_runbook_content() -> None:
+    doc = load_workflow_doc(
+        {
+            "workflow": "approval_demo",
+            "nodes": [
+                {
+                    "id": "gate",
+                    "type": "human",
+                    "prompt": "Ship $trigger.change_id?",
+                    "choices": ["approve", "reject"],
+                    "timeout": "2h",
+                },
+                {"id": "ship", "type": "action", "action": "repo.check_mr"},
+            ],
+            "edges": [
+                {
+                    "from": "gate", "to": "ship",
+                    "if": "$nodes.gate.outputs.decision == 'approve'",
+                },
+                {"from": "gate", "to": "failed"},
+                {"from": "ship", "to": "done"},
+            ],
+            "limits": {"max_node_executions": 10, "max_duration": "1h", "max_llm_calls": 0},
+        }
+    )
+    text = build_runbook(doc)
+    assert "### Node `gate`" in text
+    assert "STOP and ask the user:" in text
+    # the prompt is shown as-authored (may embed $trigger/$nodes refs the
+    # harness resolves via checkpoint_read per the Protocol section).
+    assert "Ship $trigger.change_id?" in text
+    assert "Offer exactly these choices: `approve`, `reject`." in text
+    assert 'checkpoint_node {node_id: "gate", status: "ok", outputs: {decision:' in text
+    assert "If the user does not respond within 2h" in text
+    assert 'outputs: {decision: "timeout"}}' in text
+    # routing still described generically via describe_condition
+    assert "recorded output `decision`" in text
 
 
 # ---------------------------------------------------------------------------

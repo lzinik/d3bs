@@ -40,8 +40,8 @@ from typing import Any, Literal, Protocol, runtime_checkable
 RunStatus = Literal["running", "parked", "done", "failed", "escalated", "cancelled"]
 ExecStatus = Literal["started", "ok", "failed", "skipped", "escalated"]
 # agent = LLM-backed (counts toward max_llm_calls); runner = non-LLM
-# StageRunner ("builtin:*"); action / timer as in the schema.
-NodeKind = Literal["agent", "runner", "action", "timer"]
+# StageRunner ("builtin:*"); action / timer / human as in the schema.
+NodeKind = Literal["agent", "runner", "action", "timer", "human"]
 
 DEFAULT_TENANT = "default"
 
@@ -362,6 +362,44 @@ class WorkflowStore(Protocol):
     async def frontier(self, run_id: str) -> list[ExecRow]: ...
     async def channels(self, run_id: str) -> dict[str, ExecRow]: ...
     async def counts(self, run_id: str) -> dict[str, int]: ...
+
+    # -- human/approval node mailbox (PR 5.1) --------------------------
+    #
+    # A human node's `started` row's outputs_json IS its mailbox: the
+    # engine seeds it with {prompt, choices} at node start
+    # (`set_execution_outputs`, fenced — an ordinary engine write); a
+    # person's decision lands via `submit_node_input`, UNFENCED like
+    # `request_cancel` — it is a control-plane write from the API/CLI,
+    # not a step of whichever drive currently owns the run's epoch, and
+    # must land regardless of whether anything currently holds that
+    # epoch (a parked run has no live driver at all). Never changes any
+    # row's status; the engine's own resume path is what completes the
+    # execution once a decision (or a timeout) is durably recorded.
+    async def set_execution_outputs(
+        self, run_id: str, seq: int, outputs: dict[str, Any], *, epoch: int
+    ) -> None:
+        """Fenced merge of ``outputs`` into a ``started`` row's mailbox —
+        the engine seeding {prompt, choices} at a human node's start.
+        A no-op if the row is not `started` (or the epoch is stale, in
+        which case it raises ``StaleOwnerError`` like every other
+        fenced write)."""
+        ...
+    async def submit_node_input(
+        self, run_id: str, node_id: str, payload: dict[str, Any]
+    ) -> ExecRow | None:
+        """UNFENCED: atomically merge ``payload`` into the LATEST
+        ``started`` row of kind ``human`` for ``node_id`` whose outputs
+        lack a ``decision`` key, only while the run is currently
+        ``parked``. Returns the updated row, or ``None`` if there is no
+        such waiting row (unknown node/already decided/nothing waiting)
+        or the run is not parked. Never changes any row's or the run's
+        status — the caller (API/CLI) separately triggers a resume."""
+        ...
+    async def waiting_inputs(self, run_id: str) -> list[ExecRow]:
+        """Every ``started`` row of kind ``human`` for this run whose
+        outputs do not yet carry a ``decision`` — the open approval
+        gates a caller can submit input to. Read-only, unfenced."""
+        ...
 
     # -- edge fires (Phase 2.1: rows, not a JSON blob) -----------------
     async def edge_fire_counts(self, run_id: str) -> dict[str, int]:

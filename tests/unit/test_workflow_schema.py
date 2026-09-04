@@ -115,6 +115,95 @@ def test_timer_node_field_rules() -> None:
         )
 
 
+def test_human_node_field_rules() -> None:
+    # defaults: choices default to approve/reject, prompt/timeout optional
+    spec = NodeSpec.model_validate({"id": "n", "type": "human"})
+    assert spec.choices == ["approve", "reject"]
+    assert spec.prompt is None
+    assert spec.timeout is None
+
+    spec2 = NodeSpec.model_validate(
+        {
+            "id": "n",
+            "type": "human",
+            "prompt": "Ship it?",
+            "choices": ["ship", "hold"],
+            "timeout": "1h",
+        }
+    )
+    assert spec2.prompt == "Ship it?"
+    assert spec2.choices == ["ship", "hold"]
+    assert spec2.timeout == "1h"
+
+    with pytest.raises(ValueError, match="may only set"):
+        NodeSpec.model_validate({"id": "n", "type": "human", "action": "a.b"})
+    with pytest.raises(ValueError, match="may only set"):
+        NodeSpec.model_validate({"id": "n", "type": "human", "agent": "x"})
+    # `choices: []` is indistinguishable from "omitted" (plain truthiness,
+    # not `model_fields_set` — see the field validator's own comment: the
+    # engine round-trips every doc through model_dump_json()/model_validate(),
+    # which would false-positive `model_fields_set` for every node kind) —
+    # it silently takes the approve/reject default rather than erroring.
+    defaulted = NodeSpec.model_validate({"id": "n", "type": "human", "choices": []})
+    assert defaulted.choices == ["approve", "reject"]
+    with pytest.raises(ValueError, match="1..8 entries"):
+        NodeSpec.model_validate(
+            {"id": "n", "type": "human", "choices": [f"c{i}" for i in range(9)]}
+        )
+    with pytest.raises(ValueError, match="must match"):
+        NodeSpec.model_validate({"id": "n", "type": "human", "choices": ["Bad Choice"]})
+    with pytest.raises(ValueError, match="reserved"):
+        NodeSpec.model_validate({"id": "n", "type": "human", "choices": ["approve", "timeout"]})
+    with pytest.raises(ValueError, match="duplicate choice"):
+        NodeSpec.model_validate({"id": "n", "type": "human", "choices": ["approve", "approve"]})
+    with pytest.raises(ValueError, match="invalid duration"):
+        NodeSpec.model_validate({"id": "n", "type": "human", "timeout": "soon"})
+
+
+def test_other_kinds_reject_human_only_fields() -> None:
+    for extra in ({"prompt": "hi"}, {"choices": ["a", "b"]}, {"timeout": "5m"}):
+        with pytest.raises(ValueError, match="human-only fields"):
+            NodeSpec.model_validate({"id": "n", "type": "action", "action": "a.b", **extra})
+        with pytest.raises(ValueError, match="human-only fields"):
+            NodeSpec.model_validate({"id": "n", "type": "agent", "agent": "x", **extra})
+        with pytest.raises(ValueError, match="human-only fields"):
+            NodeSpec.model_validate(
+                {"id": "n", "type": "timer", "duration": "5m", **extra}
+            )
+
+
+def test_human_node_loads_in_full_doc_and_timeout_capped() -> None:
+    doc = load_workflow_doc(
+        _doc(
+            nodes=[
+                {
+                    "id": "gate",
+                    "type": "human",
+                    "prompt": "Approve $trigger.change_id?",
+                    "choices": ["approve", "reject"],
+                    "timeout": "1h",
+                },
+                {"id": "b", "type": "action", "action": "x.z"},
+            ],
+            edges=[
+                {"from": "gate", "to": "b", "if": "$nodes.gate.outputs.decision == 'approve'"},
+                {"from": "gate", "to": "failed"},
+                {"from": "b", "to": "done"},
+            ],
+        )
+    )
+    assert doc.node("gate").type == "human"
+    assert doc.node("gate").choices == ["approve", "reject"]
+
+    with pytest.raises(ValueError, match="exceeds the"):
+        NodeSpec.model_validate(
+            {
+                "id": "n", "type": "human",
+                "timeout": f"{TIMER_DURATION_CAP_DAYS + 1}d",
+            }
+        )
+
+
 def test_agent_node_model_rules() -> None:
     spec = NodeSpec.model_validate(
         {"id": "n", "type": "agent", "agent": "x", "model": "gpt-4o"}
@@ -869,6 +958,33 @@ def test_secret_ref_under_agent_inputs_rejected_and_anchored() -> None:
         anchored = [s for s in e.structured if s.get("node_id") == "a"]
         assert anchored, f"expected an entry anchored on node 'a': {e.structured}"
         assert anchored[0]["field"] == "inputs"
+    else:  # pragma: no cover - the load must fail
+        raise AssertionError("expected WorkflowValidationError")
+
+
+def test_secret_ref_under_human_prompt_rejected_and_anchored() -> None:
+    try:
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {
+                        "id": "gate",
+                        "type": "human",
+                        "prompt": "token is ${secret:GITLAB_TOKEN}",
+                    },
+                    {"id": "b", "type": "action", "action": "x.z"},
+                ],
+                edges=[
+                    {"from": "gate", "to": "b"},
+                    {"from": "b", "to": "done"},
+                ],
+            )
+        )
+    except WorkflowValidationError as e:
+        assert "only allowed in action arguments" in str(e)
+        anchored = [s for s in e.structured if s.get("node_id") == "gate"]
+        assert anchored, f"expected an entry anchored on node 'gate': {e.structured}"
+        assert anchored[0]["field"] == "prompt"
     else:  # pragma: no cover - the load must fail
         raise AssertionError("expected WorkflowValidationError")
 

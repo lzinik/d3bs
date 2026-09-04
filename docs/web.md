@@ -166,6 +166,20 @@ export packs.
   as `done`/`failed`/`escalated`). The CLI detects `web.lock` and talks
   to the API instead of touching the SQLite file as a second writer.
   The console's own **Cancel** button is a follow-up (not in this PR).
+- **Human/approval nodes (PR 5.1).** A `type: human` node parks the run
+  durably (same shape as a timer — "a timer whose completion comes from
+  a person") until a decision arrives. `GET /api/runs/{id}` lists open
+  gates as `waiting: [{node_id, seq, prompt, choices, wake_at}]`.
+  `POST /api/runs/{id}/input` — body `{node_id?, decision, comment?}`
+  (`node_id` optional only when exactly one node is waiting) — records
+  `submitted_by`/`submitted_at` and resumes the run (`spawn_run_task`,
+  same as `/resume`, so a 409 `"run is already being driven"` is
+  possible on a rare race): 404 unknown run; 409 terminal / not parked /
+  no waiting node / already decided; 422 an unknown decision or a
+  `comment` over 4000 chars. `d3bs workflow input <run_id> --decision
+  <choice> [--node <id>] [--comment ...]` is the CLI equivalent — it
+  refuses when `d3bs web` holds the lock, same as every other
+  direct-SQLite CLI command.
 
 ## Exit criterion, as verified (2026-08-25)
 
