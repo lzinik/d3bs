@@ -280,6 +280,72 @@ async def test_read_path_redacts_non_pattern_tenant_token(
         assert SECRET in resp.json()["executions"][0]["error"]
 
 
+async def test_list_runs_redacts_tenant_credential(
+    serve_app: Any, two_tenants: dict[str, str]
+) -> None:
+    """M8 belt-and-braces, pinned for `GET /api/runs` and the SSE
+    snapshot's `run` summary too: `list_runs` and `build_snapshot` both
+    render a `RunSummary` from the raw row, so they must run the same
+    `_redactor_for`-built tenant redactor over `status_reason` that
+    `/executions` already gets via `Execution.from_row` — otherwise a
+    `status_reason` written by any path that bypassed the worker's
+    write-time scrub (hosted/worker.py) leaks straight out of the list
+    endpoint and the initial `/events` frame."""
+    acme = two_tenants["acme"]
+    SECRET = "opaque-jira-server-pat-does-not-match-any-pattern-555666777"
+    await serve_app.state.cred_store.set(
+        "acme", "jira.token", SECRET, accessor="test"
+    )
+
+    scoped = serve_app.state.base_store.scoped("acme")
+    run_id = "run-list-runs-redact"
+    await scoped.create_run(
+        run_id=run_id, workflow_name="wf", doc_json="{}", trigger={}
+    )
+    # Terminal from the start — bypasses the worker's write-time scrub
+    # entirely, and (per the sibling test above) must be terminal
+    # anyway so the `/events` stream below returns after the snapshot
+    # frame instead of hanging on heartbeats forever.
+    await scoped.set_run_status(
+        run_id, "failed", reason=f"run failed: token {SECRET} rejected", epoch=0
+    )
+
+    async with _client(serve_app) as client:
+        resp = await client.get("/api/runs", headers=_auth(acme))
+        assert resp.status_code == 200, resp.text
+        assert SECRET not in resp.text
+        body = resp.json()
+        by_id = {r["run_id"]: r for r in body["runs"]}
+        assert run_id in by_id
+        assert by_id[run_id]["status_reason"]
+        assert "rejected" in by_id[run_id]["status_reason"]
+
+        async with client.stream(
+            "GET", f"/api/runs/{run_id}/events", headers=_auth(acme)
+        ) as stream:
+            async for line in stream.aiter_lines():
+                if line.startswith("data:"):
+                    assert SECRET not in line
+                    assert "rejected" in line
+                    break
+
+    # Tenant scoping: globex has no matching credential, so its own
+    # run's status_reason comes back unscrubbed.
+    globex = two_tenants["globex"]
+    globex_scoped = serve_app.state.base_store.scoped("globex")
+    g_run_id = "run-list-runs-globex"
+    await globex_scoped.create_run(
+        run_id=g_run_id, workflow_name="wf", doc_json="{}", trigger={}
+    )
+    await globex_scoped.set_run_status(
+        g_run_id, "failed", reason=f"run failed: token {SECRET} rejected", epoch=0
+    )
+    async with _client(serve_app) as client:
+        resp = await client.get("/api/runs", headers=_auth(globex))
+        assert resp.status_code == 200, resp.text
+        assert SECRET in resp.text
+
+
 async def test_workflow_revisions_hosted(
     serve_app: Any, two_tenants: dict[str, str]
 ) -> None:
