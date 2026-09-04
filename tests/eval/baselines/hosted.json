@@ -1,0 +1,7 @@
+{
+  "model": "unset",
+  "floor": 0.0,
+  "measured": null,
+  "measured_at": null,
+  "notes": "No hosted OpenAI-compatible credential is configured yet (nightly.yml's `builder-eval-hosted` job needs the `D3BS_EVAL_BASE_URL` / `D3BS_EVAL_MODEL` repository variables and the `D3BS_EVAL_API_KEY` secret; it exits 0 with a notice and skips the eval run when any of those are empty). floor stays 0 until a real run against the chosen hosted model measures a score — raise it deliberately, in its own PR, once that first run lands (see docs/soak-methodology.md's builder-eval tier)."
+}

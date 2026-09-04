@@ -69,7 +69,8 @@ pytest tests/unit/test_config.py::test_config_from_env -q
 # Nightly-only legs (slow / expensive; not run on every PR — see
 # nightly.yml): tests/phase0/ (real Docker), tests/soak/ (Tier-1 fixture
 # soak), scripts/phase5_exit.py (the hosted multi-tenant exit harness),
-# and the coverage job below.
+# scripts/builder_eval.py (the 20-prompt builder eval, `make eval-builder`
+# locally — see docs/soak-methodology.md §8), and the coverage job below.
 ```
 
 `make test` / `make test-pg` (needs `D3BS_TEST_POSTGRES_DSN`) / `make

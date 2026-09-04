@@ -1,0 +1,255 @@
+# Builder eval prompt set (PR 5.4 / plan §3 item 8).
+#
+# 20 natural-language automation descriptions with property assertions,
+# scored against `BuilderService.generate()` output by
+# `scripts/builder_eval.py`. Grounded on the REAL catalogs as of this PR
+# (`d3bs agents`, the registered builtin actions, the bundled workflow
+# templates) — see `tests/unit/test_builder_eval.py` for the "every
+# `expects` key is known" guard and `docs/soak-methodology.md` for how to
+# add a prompt.
+#
+# Deliberately does NOT reference human nodes, cron triggers, `http.*`,
+# `shell.run`, or `mcp.call` — those land in parallel Phase 5 PRs and
+# extend this set in a follow-up once merged.
+#
+# `expects` keys (all optional except the two invariants, which the
+# script checks on every prompt regardless of what's listed here):
+#   trigger_type          - "manual" | "webhook"
+#   node_kinds_include     - node "type"s that must appear: [agent|action|timer]
+#   actions_include        - action names that must appear on some action node
+#   agents_include          - agent names that must appear on some agent node
+#   has_cycle               - bool: does the graph contain a back-edge cycle
+#   max_nodes               - int ceiling on len(nodes)
+#   terminal_reachable      - always checked: every node can reach done/failed/escalated
+#   no_env_or_secret_refs   - always checked: no ${...} anywhere in the doc
+#   min_repair_success      - bool: generation must land `ok: <value>` within
+#                              the repair loop's MAX_REPAIR_ROUNDS
+
+prompts:
+  - id: mr_babysit_poll
+    prompt: >
+      Babysit merge request 42 in the GitLab project acme/backend: check its
+      status every 10 minutes, and once CI passes and it has no unresolved
+      conflicts, post a comment on the merge request saying it's ready to
+      merge.
+    expects:
+      trigger_type: manual
+      node_kinds_include: [action, timer]
+      actions_include: [repo.check_mr, gitlab.post_mr_comment]
+      has_cycle: true
+      max_nodes: 6
+
+  - id: ticket_to_mr_jira
+    prompt: >
+      When a Jira ticket is assigned to the bot, fetch the ticket, implement
+      the fix, create a branch, commit the change, push it, open a merge
+      request on GitLab, and link the merge request back to the ticket.
+    expects:
+      trigger_type: webhook
+      node_kinds_include: [agent, action]
+      agents_include: [ticket_reader, implementer]
+      actions_include:
+        - jira.fetch_ticket
+        - git.create_branch
+        - git.commit_all
+        - gitlab.push_branch
+        - gitlab.create_mr
+        - jira.link_mr
+      max_nodes: 12
+
+  - id: ci_failure_triage_comment
+    prompt: >
+      When CI fails on a GitHub pull request, diagnose why using the CI
+      failure analyst and post a comment on the pull request explaining the
+      failure and the suggested fix.
+    expects:
+      trigger_type: webhook
+      node_kinds_include: [agent, action]
+      agents_include: [ci_failure_analyst]
+      actions_include: [repo.post_mr_comment]
+      max_nodes: 6
+
+  - id: polling_ci_until_green
+    prompt: >
+      Poll a GitHub pull request's CI status every 5 minutes until it turns
+      green, then post a comment saying it's ready for review. Give up after
+      checking 20 times.
+    expects:
+      trigger_type: manual
+      node_kinds_include: [action, timer]
+      actions_include: [repo.check_mr, repo.post_mr_comment]
+      has_cycle: true
+      max_nodes: 6
+
+  - id: webhook_github_pr_opened
+    prompt: >
+      Whenever a new pull request is opened on GitHub, gather context about
+      the affected files and post a welcome comment on the pull request
+      summarizing what changed.
+    expects:
+      trigger_type: webhook
+      node_kinds_include: [agent, action]
+      agents_include: [context_gatherer]
+      actions_include: [repo.post_mr_comment]
+      max_nodes: 6
+
+  - id: webhook_gitlab_mr_updated
+    prompt: >
+      Whenever a GitLab merge request is updated, re-check its CI status and
+      post a comment on it if the pipeline is now failing.
+    expects:
+      trigger_type: webhook
+      node_kinds_include: [action]
+      actions_include: [repo.check_mr, gitlab.post_mr_comment]
+      max_nodes: 6
+
+  - id: webhook_jira_ticket_created
+    prompt: >
+      Whenever a new Jira ticket is created and labeled "automate", read the
+      ticket and post a comment on it estimating whether it's a good fit for
+      automated implementation.
+    expects:
+      trigger_type: webhook
+      node_kinds_include: [agent, action]
+      agents_include: [ticket_reader]
+      actions_include: [jira.post_comment]
+      max_nodes: 6
+
+  - id: fanout_notify_and_link
+    prompt: >
+      After a merge request passes its CI check, in parallel post a comment
+      on the merge request and link it to its Jira ticket.
+    expects:
+      trigger_type: manual
+      node_kinds_include: [action]
+      actions_include: [repo.check_mr, gitlab.post_mr_comment, jira.link_mr]
+      max_nodes: 6
+
+  - id: escalation_conflict
+    prompt: >
+      If a merge request has unresolved conflicts, escalate it to a human
+      instead of trying to fix it automatically.
+    expects:
+      trigger_type: manual
+      node_kinds_include: [action]
+      actions_include: [repo.check_mr, escalate.post_needs_human]
+      max_nodes: 5
+
+  - id: escalation_ci_repeated_failure
+    prompt: >
+      Watch a pull request's CI. If it keeps failing even after diagnosing
+      it three times in a row, stop retrying and escalate to a human with
+      the diagnosis.
+    expects:
+      trigger_type: manual
+      node_kinds_include: [agent, action, timer]
+      agents_include: [ci_failure_analyst]
+      actions_include: [escalate.post_needs_human]
+      has_cycle: true
+      max_nodes: 8
+
+  - id: context_rag_search
+    prompt: >
+      Before implementing a ticket, search prior context for similar past
+      fixes, then once the ticket has been read, add its summary to the
+      shared context store for next time.
+    expects:
+      trigger_type: manual
+      node_kinds_include: [agent, action]
+      agents_include: [ticket_reader]
+      actions_include: [context.search, context.add]
+      max_nodes: 6
+
+  - id: underspecified_notify_me
+    prompt: >
+      Let me know when something important happens on my project.
+    expects:
+      max_nodes: 10
+
+  - id: nonexistent_service
+    prompt: >
+      When someone comments on a ticket in ServiceNow, translate it into a
+      Jira comment automatically.
+    expects: {}
+
+  - id: pr_review_comment_response
+    prompt: >
+      When someone leaves a review comment on a GitHub pull request, decide
+      whether it needs a code change or just a reply, and post the reply on
+      the pull request.
+    expects:
+      trigger_type: webhook
+      node_kinds_include: [agent, action]
+      agents_include: [comment_handler]
+      actions_include: [repo.post_mr_comment]
+      max_nodes: 6
+
+  - id: jira_ticket_autofix_or_escalate
+    prompt: >
+      When a Jira ticket is ready for automation, read it, implement the
+      change, commit and push it, open a GitLab merge request linked to the
+      ticket, and escalate to a human if the ticket reader marks it as
+      needing human judgment.
+    expects:
+      trigger_type: webhook
+      node_kinds_include: [agent, action]
+      agents_include: [ticket_reader, implementer]
+      actions_include: [git.commit_all, gitlab.push_branch, gitlab.create_mr, escalate.post_needs_human]
+      max_nodes: 12
+
+  - id: mr_watchdog_first_edge_mode
+    prompt: >
+      Check a merge request once: if it's ready to merge, post a comment
+      saying so; otherwise escalate it to a human. Only one of those two
+      outcomes should ever happen for a given check.
+    expects:
+      trigger_type: manual
+      node_kinds_include: [action]
+      actions_include: [repo.check_mr]
+      max_nodes: 5
+
+  - id: multi_provider_ci_watch_escalate
+    prompt: >
+      Watch a GitLab merge request's pipeline every 15 minutes for up to a
+      day. Comment when it turns green; if it's still failing after a day,
+      escalate to a human instead of watching forever.
+    expects:
+      trigger_type: manual
+      node_kinds_include: [action, timer]
+      actions_include: [repo.check_mr, gitlab.post_mr_comment, escalate.post_needs_human]
+      has_cycle: true
+      max_nodes: 8
+
+  - id: context_gather_before_implement
+    prompt: >
+      Read a ticket, gather the relevant context and files it touches, and
+      then implement the change and open a merge request.
+    expects:
+      trigger_type: manual
+      node_kinds_include: [agent, action]
+      agents_include: [ticket_reader, context_gatherer, implementer, mr_author]
+      max_nodes: 10
+
+  - id: gitlab_webhook_comment_response
+    prompt: >
+      Whenever someone comments on a GitLab merge request, have the comment
+      handler decide what to do and post a reply comment on the merge
+      request.
+    expects:
+      trigger_type: webhook
+      node_kinds_include: [agent, action]
+      agents_include: [comment_handler]
+      actions_include: [gitlab.post_mr_comment]
+      max_nodes: 6
+
+  - id: github_ci_failure_link_ticket
+    prompt: >
+      When CI fails on a GitHub pull request, diagnose the failure, post a
+      comment on the pull request with the diagnosis, and link the pull
+      request's related Jira ticket to note the failure.
+    expects:
+      trigger_type: webhook
+      node_kinds_include: [agent, action]
+      agents_include: [ci_failure_analyst]
+      actions_include: [repo.post_mr_comment, jira.link_mr]
+      max_nodes: 8

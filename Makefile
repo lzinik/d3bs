@@ -8,20 +8,21 @@
 # nicer syntax but adds a dependency this repo doesn't otherwise need.
 
 .DEFAULT_GOAL := help
-.PHONY: help install lint format typecheck test test-pg test-all harness web clean
+.PHONY: help install lint format typecheck test test-pg test-all harness eval-builder web clean
 
 help:
 	@echo "d3bs dev targets:"
-	@echo "  make install    - uv sync the dev extra (creates .venv)"
-	@echo "  make lint       - ruff check src tests scripts"
-	@echo "  make format     - ruff format src tests scripts"
-	@echo "  make typecheck  - mypy src"
-	@echo "  make test       - pytest tests/unit"
-	@echo "  make test-pg    - pytest tests/integration (needs D3BS_TEST_POSTGRES_DSN)"
-	@echo "  make test-all   - unit + integration + the no-Docker part of tests/phase0"
-	@echo "  make harness    - the Phase 5 hosted multi-tenant exit harness"
-	@echo "  make web        - prints how to run d3bs web (does not start it)"
-	@echo "  make clean      - remove __pycache__/.pytest_cache/coverage artifacts"
+	@echo "  make install     - uv sync the dev extra (creates .venv)"
+	@echo "  make lint        - ruff check src tests scripts"
+	@echo "  make format      - ruff format src tests scripts"
+	@echo "  make typecheck   - mypy src"
+	@echo "  make test        - pytest tests/unit"
+	@echo "  make test-pg     - pytest tests/integration (needs D3BS_TEST_POSTGRES_DSN)"
+	@echo "  make test-all    - unit + integration + the no-Docker part of tests/phase0"
+	@echo "  make harness     - the Phase 5 hosted multi-tenant exit harness"
+	@echo "  make eval-builder - the builder eval harness against local Ollama qwen2.5:3b"
+	@echo "  make web         - prints how to run d3bs web (does not start it)"
+	@echo "  make clean       - remove __pycache__/.pytest_cache/coverage artifacts"
 
 # ---------------------------------------------------------------------------
 #  install
@@ -98,6 +99,24 @@ harness:
 		exit 1; \
 	fi
 	uv run python scripts/phase5_exit.py
+
+# PR 5.4 / plan §3 item 8: the 20-prompt builder eval harness against a
+# local Ollama server (must already be running with `ollama pull
+# qwen2.5:3b` done — see docs/soak-methodology.md's builder-eval tier).
+# `D3BS_EGRESS_ALLOW_HTTP`/`D3BS_EGRESS_ALLOW_HOSTS` open the loopback
+# HTTP egress the generic driver's url policy otherwise blocks
+# (core/urlpolicy.py) — the same opt-in tests/live's Ollama leg needs.
+# Override `EVAL_MODEL`/`EVAL_BASE_URL` for a different local model/port;
+# for a hosted OpenAI-compatible endpoint, call scripts/builder_eval.py
+# directly with `--base-url`/`--api-key`/`--model` instead.
+EVAL_MODEL ?= qwen2.5:3b
+EVAL_BASE_URL ?= http://127.0.0.1:11434/v1
+eval-builder:
+	D3BS_EGRESS_ALLOW_HTTP=1 D3BS_EGRESS_ALLOW_HOSTS=127.0.0.1 \
+	uv run python scripts/builder_eval.py \
+		--base-url $(EVAL_BASE_URL) --api-key ollama --model $(EVAL_MODEL) \
+		--baseline tests/eval/baselines/qwen2.5-3b.json --fail-under-baseline \
+		--out report.json
 
 # Deliberately does not start anything — `d3bs web` is a single-writer
 # process (docs/web.md); starting a second one against the same state dir

@@ -325,3 +325,120 @@ in CI — they're the cheapest, fastest signal we have on
   about model behavior, only about whether d3bs's own parsers,
   evaluators, and store invariants hold across the input space soak and
   example-based tests only sample a few points of.
+
+---
+
+## 8. Builder eval — a sixth, model-agnostic tier (PR 5.4)
+
+The five tiers above measure the ticket→MR pipeline. The **builder
+eval** measures a different LLM-driven surface entirely: the AI
+workflow *builder* (`core/builder.py`'s `BuilderService.generate()`,
+the exact code path `POST /builder/generate` runs) — does the model
+turn a natural-language automation description into a valid,
+`d3bs`-schema-conformant workflow document, grounded on the real
+agent/action/template catalogs?
+
+Implementation: `scripts/builder_eval.py` + `tests/eval/`.
+
+```
+tests/eval/
+  builder_prompts.yaml       # 20 prompts, each with property `expects`
+  baselines/
+    qwen2.5-3b.json          # committed local-Ollama baseline
+    hosted.json              # floor 0 until a hosted model is configured
+```
+
+### What is measured
+
+Each of the 20 prompts in `tests/eval/builder_prompts.yaml` is a
+natural-language automation description plus an `expects` block of
+property assertions (trigger type, which node kinds/agents/actions must
+appear, whether the graph must contain a cycle, a node-count ceiling,
+and — for prompts where it's meaningful — whether generation must
+succeed within the repair loop). Two invariants are checked on **every**
+prompt regardless of what it declares: every node must be able to reach
+a terminal (`done`/`failed`/`escalated`), and the document must never
+contain a raw `${...}` environment/secret reference (the builder's own
+secrets rule, checked again here as a second, independent guard). A
+prompt passes only when every one of its properties passes; the score
+is the mean per-prompt pass rate (with `--repeat 1`, the default, this
+is exactly "prompts passed / total").
+
+This is model-agnostic by construction: the harness drives
+`BuilderService.generate()` over the same generic OpenAI-compatible
+driver Ollama, vLLM, and any hosted OpenAI-compatible endpoint go
+through (`d3bs.workflow_runtime.build_stage_runner` over
+`DevflowConfig(llm=LLMConfig(provider="openai-compatible", ...))`) — no
+code path here is Anthropic-specific, and nothing here starts `d3bs
+web`/`d3bs serve`.
+
+### Running it
+
+```bash
+# Local Ollama (needs `ollama pull qwen2.5:3b` done once):
+make eval-builder
+
+# Any OpenAI-compatible endpoint:
+D3BS_EGRESS_ALLOW_HTTP=1 D3BS_EGRESS_ALLOW_HOSTS=127.0.0.1 \
+  uv run python scripts/builder_eval.py \
+    --base-url http://127.0.0.1:11434/v1 --api-key ollama --model qwen2.5:3b \
+    --baseline tests/eval/baselines/qwen2.5-3b.json --fail-under-baseline \
+    --out report.json
+```
+
+(`D3BS_EGRESS_ALLOW_HTTP`/`D3BS_EGRESS_ALLOW_HOSTS` open the loopback
+HTTP egress `core/urlpolicy.py` otherwise blocks — only needed for a
+loopback/plain-HTTP endpoint like a local Ollama; a real hosted HTTPS
+endpoint needs neither.)
+
+Exit codes: `0` ran fine (and met the baseline floor, if
+`--fail-under-baseline` was passed); `1` ran fine but scored under the
+floor; `2` the harness itself failed (bad prompts file, model
+unreachable, …) — never a silent pass.
+
+### How to add a prompt
+
+1. Ground it in the REAL catalogs (`d3bs agents`, the registered
+   builtin actions, the bundled templates) — an `expects` block that
+   names an agent/action the model can't actually reach isn't testing
+   anything.
+2. Pick `expects` keys from the documented set in
+   `tests/eval/builder_prompts.yaml`'s header comment; an unknown key
+   fails the whole prompts file to load (`tests/unit/
+   test_builder_eval.py` pins this).
+3. Run the harness locally once (`make eval-builder`) and read the
+   per-prompt table — confirm the new prompt's properties evaluate the
+   way you expect on a real model's output before committing it.
+4. Do NOT reference human nodes / cron triggers / `http.*` / `shell.run`
+   / `mcp.call` in a prompt until the PR that lands the corresponding
+   builder support merges (Phase 5 lands these in parallel PRs) — a
+   follow-up extends the set once they're in.
+
+### How baselines move
+
+A baseline file (`{model, floor, measured, measured_at, notes}`) is a
+promise: "this model won't regress below `floor` on this prompt set."
+`floor` only rises **deliberately**, in its own PR, after a real
+`--repeat 1` (or higher) run demonstrably measures a higher score — set
+it to the measured score rounded DOWN to the nearest 0.05, never above
+what was actually measured. Nothing in CI writes to the baseline files;
+`--fail-under-baseline` only reads `floor` and fails the job (exit `1`)
+when the measured score drops under it. A low floor (including `0.0`)
+is an honest floor, not a bug — see `tests/eval/baselines/qwen2.5-3b.json`'s
+`notes` for why the initial qwen2.5:3b baseline is 0: a 3B model
+reliably fails to produce a schema-valid `record_workflow_graph` call
+for this prompt set's catalog size within the builder's repair-loop
+budget. That's exactly the kind of regression (or, eventually,
+improvement) signal this tier exists to catch.
+
+### CI wiring
+
+`.github/workflows/nightly.yml` runs two additive jobs (never gates PR
+CI): `builder-eval-qwen` starts a digest-pinned `ollama/ollama` container,
+pulls `qwen2.5:3b`, and runs the harness against
+`tests/eval/baselines/qwen2.5-3b.json`; `builder-eval-hosted` runs the
+same harness against a hosted OpenAI-compatible endpoint IF the
+`D3BS_EVAL_BASE_URL`/`D3BS_EVAL_MODEL` repository variables and the
+`D3BS_EVAL_API_KEY` secret are configured, and otherwise skips itself
+with a `::notice::` — it never fails the nightly run just because no
+hosted credential exists yet.
