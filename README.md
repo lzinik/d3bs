@@ -7,6 +7,7 @@
 [![security](https://github.com/lzinik/d3bs/actions/workflows/security.yml/badge.svg)](https://github.com/lzinik/d3bs/actions/workflows/security.yml)
 ![python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![license](https://img.shields.io/badge/license-proprietary-lightgrey)
+![hosted](https://img.shields.io/badge/hosted%20mode-private%20beta-orange)
 
 ---
 
@@ -40,10 +41,13 @@ crashed process resumes exactly where it stopped.
   configured — including local ones.
 - **Connects to your tools.** Jira, GitHub, and GitLab providers; webhook
   triggers map provider payloads into workflow inputs.
-- **Self-hosted or hosted.** Single-user on SQLite (`d3bs web`), or
-  multi-tenant on Postgres (`d3bs serve` + `d3bs worker`) with per-tenant
-  API keys, encrypted credentials, webhook ingress, usage metering, and a
-  context store.
+- **Self-hosted, with hosted in private beta.** Single-user on SQLite
+  (`d3bs web`) is the primary, recommended path. Multi-tenant on
+  Postgres (`d3bs serve` + `d3bs worker`) — per-tenant API keys,
+  encrypted credentials, webhook ingress, usage metering, a context
+  store — exists and is CI-tested, but is offered as a private beta to
+  trusted tenants until task-per-run compute isolation lands; see
+  "Delivery modes" below.
 
 The design spine is **LLM decides, orchestrator acts**: agents return
 Pydantic-validated structured data via recorder tools; deterministic Python
@@ -55,6 +59,29 @@ reviewed GitLab MR inside a Docker sandbox — is still here, as **one example
 workflow** (and the `d3bs solve` CLI). Its babysitter successor watches CI
 on an open PR for days, across restarts, and that is the shape the platform
 generalizes.
+
+---
+
+## Delivery modes
+
+d3bs ships four ways to run a workflow. See
+[`docs/adr/0001-delivery-mode.md`](docs/adr/0001-delivery-mode.md) for
+the decision behind this list and [`docs/deployment.md`](docs/deployment.md)
+for the deployment-shaped detail on the two server modes.
+
+| Mode | What runs it | AI credentials | Status |
+| --- | --- | --- | --- |
+| **Self-host web** (`d3bs web`) | Your machine/infra, one process, SQLite | Your key, or any OpenAI-compatible endpoint | **Primary, recommended.** |
+| **Export packs** | Your own AI harness (Claude Code, Codex, Gemini CLI, any MCP client) + the `d3bs-runtime` sidecar | None — your existing AI seat | Shipped; see [`docs/export.md`](docs/export.md). |
+| **Hosted** (`d3bs serve` + `d3bs worker`) | d3bs-operated or self-run Postgres multi-tenant cluster | BYO key per tenant | **Private beta** — trusted tenants only, until task-per-run isolation exists; see [`docs/hosted.md`](docs/hosted.md). |
+| **CLI, headless** | Either server mode, or a bare `d3bs workflow run` against local SQLite | Same as the mode it talks to | Shipped; no browser required for any of the above. |
+
+Self-host and export packs need no d3bs-side credentials at all beyond
+whatever LLM/provider keys the workflow itself uses. Hosted is real,
+CI-tested code — the private-beta label is about who it's offered to
+(trusted tenants, not self-serve sign-up) while per-run compute
+isolation is still process-level rather than task-per-run; see the ADR
+for the exact constraints.
 
 ---
 
@@ -288,7 +315,8 @@ the Configuration table above).
 ## Documentation
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — platform system design, durable-execution model, security boundary.
-- [`docs/platform-roadmap.md`](docs/platform-roadmap.md) — the platform definition + phased roadmap (all phases shipped).
+- [`docs/adr/README.md`](docs/adr/README.md) — architecture decision records: the log of significant, hard-to-reverse decisions and why.
+- [`docs/platform-roadmap.md`](docs/platform-roadmap.md) — the platform definition + phased roadmap, with a current status table.
 - [`docs/web.md`](docs/web.md) — the `d3bs web` control plane.
 - [`docs/hosted.md`](docs/hosted.md) — hosted multi-tenant mode: tenancy, credentials, workers, metering.
 - [`docs/export.md`](docs/export.md) — export packs: run workflows in your own AI harness.

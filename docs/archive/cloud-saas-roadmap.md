@@ -1,4 +1,11 @@
-> **⚠️ SUPERSEDED (2026-08-24)** by [`platform-roadmap.md`](platform-roadmap.md).
+> **📦 ARCHIVED (2026-09-04):** superseded by
+> [`platform-roadmap.md`](../platform-roadmap.md) and
+> [`adr/0001-delivery-mode.md`](../adr/0001-delivery-mode.md) — self-host
+> `d3bs web` + export packs are the product; hosted stays a private beta.
+> Kept for the multi-tenancy mechanics it originated (imported by
+> Phase 5), not as a live plan.
+>
+> **⚠️ SUPERSEDED (2026-08-24)** by [`platform-roadmap.md`](../platform-roadmap.md).
 > The "we own the model / Bedrock / no user AI keys" premise was reversed —
 > d3bs is now a vendor-neutral graph workflow platform. §7 (multi-tenancy
 > model) and the Iter-2 mechanics remain valid and are imported by the new
@@ -9,8 +16,8 @@
 > **Status:** design / proposal (iteration 0). Nothing here is shipped.
 > **Audience:** maintainers planning the move from a local CLI to a hosted,
 > multi-tenant service on AWS.
-> **Companion docs:** [`ARCHITECTURE.md`](../ARCHITECTURE.md) (how a run works
-> today), [`deployment.md`](deployment.md) (running the daemon in production).
+> **Companion docs:** [`ARCHITECTURE.md`](../../ARCHITECTURE.md) (how a run works
+> today), [`deployment.md`](../deployment.md) (running the daemon in production).
 
 ---
 
@@ -50,17 +57,17 @@ hard refactor (the **sandbox execution model**).
 
 | Concern | Today | File |
 | --- | --- | --- |
-| HTTP surface | FastAPI: `POST /webhooks/{jira,gitlab}`, `GET /health`, `GET /status` | [`core/webhooks/server.py`](../src/d3bs/core/webhooks/server.py) |
-| Run trigger | Inbound webhook → parse → HMAC-verify → dedup → enqueue | [`core/webhooks/`](../src/d3bs/core/webhooks/) |
-| Queue | In-process `asyncio.Queue` behind an `EventQueue` **Protocol** ("swap in Redis without touching worker code") | [`core/queue.py`](../src/d3bs/core/queue.py) |
-| Workers | asyncio pool, per-ticket lock, idempotency, session resume | [`core/worker.py`](../src/d3bs/core/worker.py) |
-| State | **SQLite** files (idempotency, sessions) | [`core/session_store.py`](../src/d3bs/core/session_store.py) |
-| Run entrypoint | `solve_ticket(ticket_id, *, repo, config, …)` | [`orchestrator.py:118`](../src/d3bs/orchestrator.py) |
-| **Inference** | **One chokepoint:** every agent stage runs via `claude_agent_sdk.query()` with `ClaudeAgentOptions(model=…)` | [`core/stage_runner.py`](../src/d3bs/core/stage_runner.py) |
-| **LLM backend** | `llm.provider` field **reserved for future backends** ("only `anthropic` today"); `model`, `api_key`, `base_url`/proxy already modeled | [`core/config.py:353-378`](../src/d3bs/core/config.py) |
-| LLM key | User-supplied: `D3BS_API_KEY` / `ANTHROPIC_API_KEY`, or OS keyring | [`core/config.py`](../src/d3bs/core/config.py), [`core/credentials.py`](../src/d3bs/core/credentials.py) |
-| Sandbox | `docker run` per run, `docker exec` per Bash call (security boundary), workspace bind-mounted 1:1 | [`core/sandbox/`](../src/d3bs/core/sandbox/), [`core/hooks.py`](../src/d3bs/core/hooks.py) |
-| Providers | `TicketProvider` + `RepoProvider` ABCs; Jira + GitLab done; **ClickUp/Notion named in the ABC docstring** | [`core/providers/__init__.py`](../src/d3bs/core/providers/__init__.py) |
+| HTTP surface | FastAPI: `POST /webhooks/{jira,gitlab}`, `GET /health`, `GET /status` | [`core/webhooks/server.py`](../../src/d3bs/core/webhooks/server.py) |
+| Run trigger | Inbound webhook → parse → HMAC-verify → dedup → enqueue | [`core/webhooks/`](../../src/d3bs/core/webhooks/) |
+| Queue | In-process `asyncio.Queue` behind an `EventQueue` **Protocol** ("swap in Redis without touching worker code") | [`core/queue.py`](../../src/d3bs/core/queue.py) |
+| Workers | asyncio pool, per-ticket lock, idempotency, session resume | [`core/worker.py`](../../src/d3bs/core/worker.py) |
+| State | **SQLite** files (idempotency, sessions) | [`core/session_store.py`](../../src/d3bs/core/session_store.py) |
+| Run entrypoint | `solve_ticket(ticket_id, *, repo, config, …)` | [`orchestrator.py:118`](../../src/d3bs/orchestrator.py) |
+| **Inference** | **One chokepoint:** every agent stage runs via `claude_agent_sdk.query()` with `ClaudeAgentOptions(model=…)` | [`core/stage_runner.py`](../../src/d3bs/core/stage_runner.py) |
+| **LLM backend** | `llm.provider` field **reserved for future backends** ("only `anthropic` today"); `model`, `api_key`, `base_url`/proxy already modeled | [`core/config.py:353-378`](../../src/d3bs/core/config.py) |
+| LLM key | User-supplied: `D3BS_API_KEY` / `ANTHROPIC_API_KEY`, or OS keyring | [`core/config.py`](../../src/d3bs/core/config.py), [`core/credentials.py`](../../src/d3bs/core/credentials.py) |
+| Sandbox | `docker run` per run, `docker exec` per Bash call (security boundary), workspace bind-mounted 1:1 | [`core/sandbox/`](../../src/d3bs/core/sandbox/), [`core/hooks.py`](../../src/d3bs/core/hooks.py) |
+| Providers | `TicketProvider` + `RepoProvider` ABCs; Jira + GitLab done; **ClickUp/Notion named in the ABC docstring** | [`core/providers/__init__.py`](../../src/d3bs/core/providers/__init__.py) |
 | Tenancy | **None** — one keyring + one config = one customer | — |
 
 **The gaps separating this from the target SaaS:**
@@ -130,7 +137,7 @@ account**. Subscribers never supply an AI key.
 set `CLAUDE_CODE_USE_BEDROCK=1` and the standard AWS credential chain (IAM
 role) replaces the Anthropic key; all SDK features work unchanged. And every
 agent call already passes through `DefaultStageRunner`
-([`core/stage_runner.py`](../src/d3bs/core/stage_runner.py)), so there is
+([`core/stage_runner.py`](../../src/d3bs/core/stage_runner.py)), so there is
 exactly **one** place to make Bedrock the backend and exactly one place to
 enforce control.
 
@@ -149,7 +156,7 @@ one location:
   and debugging.
 
 **What goes away:** the user `api_key` path
-([`config.py`](../src/d3bs/core/config.py) `D3BS_API_KEY`/`ANTHROPIC_API_KEY`)
+([`config.py`](../../src/d3bs/core/config.py) `D3BS_API_KEY`/`ANTHROPIC_API_KEY`)
 and the keyring LLM entry. Per-tenant Secrets Manager holds only **provider**
 tokens (Jira/GitLab) — *not* an LLM key, because that's ours.
 
@@ -199,7 +206,7 @@ Unchanged from the prior analysis — this is where "many iterations" will go.
 
 **Problem.** Today the orchestrator and sandbox share a host: `docker run` +
 rewrite every Bash call into `docker exec -w <workspace> <cid>`
-([`core/hooks.py`](../src/d3bs/core/hooks.py)). That assumes a local Docker
+([`core/hooks.py`](../../src/d3bs/core/hooks.py)). That assumes a local Docker
 daemon and gives only process-level isolation — wrong for multi-tenant
 untrusted code execution, and impossible on Fargate (no DinD).
 
@@ -298,9 +305,9 @@ process-isolation gates us to **private beta** until Iter 4 lands.
 - **Per-tenant index isolation** must be airtight (separate KB/namespace) —
   retrieval leakage across tenants is a security incident.
 - **Sandbox in-task exec model (Iter 4)** — running the agent loop inside a
-  Fargate task changes the Bash/file hooks ([`core/hooks.py`](../src/d3bs/core/hooks.py)); focused spike.
+  Fargate task changes the Bash/file hooks ([`core/hooks.py`](../../src/d3bs/core/hooks.py)); focused spike.
 - **Repo access from AWS** — per-tenant deploy tokens, egress controls, and a
-  multi-tenant key for the warm-clone cache ([`core/cache/`](../src/d3bs/core/cache/)).
+  multi-tenant key for the warm-clone cache ([`core/cache/`](../../src/d3bs/core/cache/)).
 - **`d3bs-web` hosting** — Vercel vs. ECS alongside the data plane; decide in
   Iter 1.
 - **Optional output-control depth** — a critic/verifier pass + offline eval
