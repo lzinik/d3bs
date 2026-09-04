@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from ..api.workflows import first_workspace_node, workspace_allowed
 from ..core.log import log_event
 from ..core.workflow.engine import WorkflowEngineError
 from ..core.workflow.schema import WorkflowDoc
@@ -211,6 +212,24 @@ async def dispatch_event(
         run_id=run_id, tenant_id=event.tenant_id,
         workflow=workflow_name, event_id=event.event_id,
     )
+
+    # PR 3.5 private-beta gate, defense in depth: `api/workflows.py`'s
+    # PUT/trigger already reject a workspace-touching doc while the
+    # operator flag is unset — but a webhook-triggered run reaches HERE
+    # off a doc that was ACCEPTED earlier (possibly while the flag was
+    # still set) and never passes back through that check. epoch=0: this
+    # row was just INSERTed by create_leased_run above and has not been
+    # through engine.resume()'s acquire yet.
+    if not workspace_allowed() and (node := first_workspace_node(doc)) is not None:
+        await base_store.set_run_status(
+            run_id, "escalated", reason="hosted:workspace_disabled", epoch=0
+        )
+        log_event(
+            _log, logging.WARNING, "dispatch.run_workspace_disabled",
+            run_id=run_id, tenant_id=event.tenant_id, workflow=workflow_name,
+            node_id=node.id,
+        )
+        return DispatchResult(run_id=run_id, status="escalated")
 
     runtime = await build_tenant_runtime(
         event.tenant_id,

@@ -152,6 +152,24 @@ edges:
   `escalated`. `if:` conditions compile at validation time; `max_fires`
   gives a durable per-run cap (an exhausted edge evaluates false) — the
   bounded-cycle primitive.
+- **Conditions** (decision #4, PR 3.3, `core/workflow/expr.py`): a small
+  in-house, dependency-free, restricted grammar is the PRIMARY
+  evaluator — a tokenizer + recursive-descent parser + a pure, total
+  evaluator with no arithmetic, no method calls, and a fixed filter set
+  (`default lower upper trim length int string startswith endswith
+  contains matches`). The `$` sigil is mandatory on a ref
+  (`$trigger.<path>` / `$nodes.<id>.status|outputs.<path>|error` /
+  `$run.<field>`); a missing ref reads as `null` rather than raising,
+  and an incompatible-type ordering comparison is `false` rather than a
+  `TypeError` — evaluation is bounded (AST depth/length caps) and needs
+  no wall-clock timeout. A bare (un-sugared) condition, or one using
+  arithmetic/method calls/anything else outside the grammar, falls back
+  — for one release, deprecated, `D3BS_CONDITIONS_STRICT=1` rejects it
+  instead — to the hardened Jinja sandbox this replaced (still immutable
+  + binop-guarded + a 2s wall-clock backstop in `engine._eval_condition`,
+  for exactly the reason a general template language needs one and this
+  grammar does not). See `docs/adr/0002-condition-language.md` for the
+  full rationale, the EBNF, and the deliberate Jinja-divergences.
 - **Data flow:** `$trigger.x` and `$nodes.<id>.outputs.<key>` references
   resolve through `refs.py` — as whole values (any type) or embedded
   inside longer strings (`d3bs/$trigger.ticket_id`; `$$` escapes a
@@ -159,11 +177,20 @@ edges:
   `$stages.x`) is a typo: rejected at validation and at resolution,
   never passed through as a literal. Dotless forms (`$HOME`, `$5`,
   `$(cmd)`, `${VAR}`) are not references. Agent `inputs` keys are the
-  Jinja2 variables of the agent's prompt template.
+  Jinja2 variables of the agent's prompt template. A webhook run's raw
+  delivery payload is also always reachable as `$trigger.payload` (not
+  just via values explicitly listed in `trigger.map`). Sigil collapse
+  (decision #4) folds bind-time credential references the same way: a
+  document-level `secrets:` block (`NAME -> {secret: KEY} | {env: VAR}`)
+  is referenced as `$secrets.NAME` inside a node's `with:` only —
+  resolved at action-bind time through the identical path
+  `${secret:KEY}`/`${VAR}` (still accepted, deprecated) use; see
+  "Environment references in stored documents" in `docs/hosted.md`.
 - **Triggers:** `manual` (caller supplies `inputs`; `"!required"` marks
   mandatory ones), `webhook` (provider + events + a `map` of
-  `$payload.<path>` extractions; every required input must be mapped —
-  statically checked), or `schedule` (PR 5.2: a standard 5-field
+  `$trigger.payload.<path>` extractions — `$payload.<path>` is the
+  deprecated spelling; every required input must be mapped — statically
+  checked), or `schedule` (PR 5.2: a standard 5-field
   `cron` expression + `timezone`, in-house-parsed —
   `core/workflow/cron.py`, no `croniter` dependency. A schedule has no
   delivery payload, so every input must carry a default — `"!required"`
@@ -662,6 +689,22 @@ this API.
 
 Execution topology: API pods never execute workflows; workers never serve
 HTTP. Both share only Postgres.
+
+**The Protocol seam (PR 3.5).** `api/*.py` reaches Postgres only through
+`core/workflow/store_protocol.py`'s three Protocols on `app.state.
+base_store`/`tenant_directory`: `WorkflowStore` (tenant-scoped run/doc
+CRUD, shared with `d3bs web`'s SQLite backend), `TenantDirectory`
+(unscoped tenant lookups — `verify_token`, the webhook-token-to-tenant
+resolve) and `ClaimableStore` (run-lease control plus the webhook-
+bindings projection). `hosted/store.py`'s `PostgresWorkflowStore`
+implements all three; no `api/` module imports `asyncpg` or calls a raw
+pool method — `tests/unit/test_workflow_import_clean.
+py::test_api_no_asyncpg_or_pool_tokens` enforces it by text scan. This
+is also the seam a durable-execution swap (§4's `WorkflowStore`
+constraint, `docs/adr/0004-hosted-executor.md`) would go under without
+touching a single `api/` call site. Hosted mode itself ships as a
+**private beta**: trusted tenants only, workspace-touching nodes gated
+behind `D3BS_SERVE_ALLOW_WORKSPACE` (§7, `docs/hosted.md`).
 
 ---
 

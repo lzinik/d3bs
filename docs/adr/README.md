@@ -48,7 +48,7 @@ one's Status accordingly and link forward).
 | # | Title | Status | Owner |
 | --- | --- | --- | --- |
 | [0001](0001-delivery-mode.md) | Delivery mode: self-host first, hosted stays private beta | accepted (2026-09-04) | PR 3.6 |
-| [0002](0002-condition-language.md) | Condition language: in-house restricted AST replaces Jinja | in flight — file not yet merged | PR 3.3 |
+| [0002](0002-condition-language.md) | Condition language: in-house restricted AST replaces Jinja | accepted (2026-09-04) | PR 3.3 |
 | [0003](0003-driver-convergence.md) | Driver convergence: generic loop as reference runtime | accepted (2026-09-04) | PR 3.4 |
 | [0004](0004-hosted-executor.md) | Hosted executor: in-house interpreter, DBOS-style switch trigger named | in flight — file not yet merged | PR 3.5 |
 

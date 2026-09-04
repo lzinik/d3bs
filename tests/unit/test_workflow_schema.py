@@ -1063,3 +1063,200 @@ def test_secret_ref_placement_checked_before_condition_compile() -> None:
 def test_secret_ref_regex_does_not_match_env_syntax() -> None:
     assert SECRET_REF.match("${secret:FOO_BAR.baz-1}")
     assert not SECRET_REF.match("${FOO_BAR}")
+
+
+# ---------------------------------------------------------------------------
+#  PR 3.3 / decision #4: restricted grammar `if:` validation + node-id
+#  typo catch (the restricted grammar is null-safe — see expr.py — so a
+#  typo'd $nodes.<id> would otherwise silently evaluate false forever;
+#  caught statically here instead).
+# ---------------------------------------------------------------------------
+
+
+def test_edge_condition_unknown_node_id_rejected_at_load() -> None:
+    with pytest.raises(WorkflowValidationError, match="unknown node id 'ghost'"):
+        load_workflow_doc(
+            _doc(edges=[{"from": "a", "to": "b", "if": "$nodes.ghost.status == 'ok'"}, {"from": "b", "to": "done"}])
+        )
+
+
+def test_edge_condition_jinja_fallback_still_warns_not_errors_on_unknown_node(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A BARE (non-$) ref never parses under the restricted grammar, so it
+    # always falls back to the deprecated Jinja evaluator — which still
+    # only catches a typo'd node id at RUNTIME (StrictUndefined), same as
+    # before PR 3.3. Loading must still succeed (with a warning).
+    with caplog.at_level("WARNING"):
+        doc = load_workflow_doc(
+            _doc(edges=[{"from": "a", "to": "b", "if": "nodes.ghost.status == 'ok'"}, {"from": "b", "to": "done"}])
+        )
+    assert doc.workflow == "t"
+    assert any("deprecated Jinja fallback" in r.getMessage() for r in caplog.records)
+
+
+def test_edge_condition_restricted_grammar_loads_with_no_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING"):
+        load_workflow_doc(
+            _doc(edges=[{"from": "a", "to": "b", "if": "$nodes.a.status == 'ok'"}, {"from": "b", "to": "done"}])
+        )
+    assert caplog.records == []
+
+
+def test_edge_condition_strict_mode_rejects_jinja_fallback_at_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("D3BS_CONDITIONS_STRICT", "1")
+    with pytest.raises(WorkflowValidationError, match="D3BS_CONDITIONS_STRICT"):
+        load_workflow_doc(
+            _doc(edges=[{"from": "a", "to": "b", "if": "nodes.a.status == 'ok'"}, {"from": "b", "to": "done"}])
+        )
+
+
+def test_edge_condition_genuinely_broken_still_a_load_error() -> None:
+    with pytest.raises(WorkflowValidationError, match="failed to compile"):
+        load_workflow_doc(
+            _doc(edges=[{"from": "a", "to": "b", "if": "nodes.a.status =="}, {"from": "b", "to": "done"}])
+        )
+
+
+# ---------------------------------------------------------------------------
+#  PR 3.3: $trigger.payload.<path> (canonical) vs deprecated $payload.<path>
+# ---------------------------------------------------------------------------
+
+
+def test_trigger_map_canonical_form_loads_with_no_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING"):
+        doc = load_workflow_doc(
+            _doc(
+                trigger={
+                    "type": "webhook",
+                    "provider": "github",
+                    "map": {"mr_id": "$trigger.payload.pull_request.number"},
+                    "inputs": {"mr_id": "!required"},
+                }
+            )
+        )
+    assert doc.trigger.map["mr_id"] == "$trigger.payload.pull_request.number"
+    assert caplog.records == []
+
+
+def test_trigger_map_legacy_payload_form_warns() -> None:
+    caplog_records: list[str] = []
+    import logging
+
+    class _Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            caplog_records.append(record.getMessage())
+
+    logger = logging.getLogger("d3bs.core.workflow.schema")
+    handler = _Handler()
+    logger.addHandler(handler)
+    try:
+        load_workflow_doc(
+            _doc(
+                trigger={
+                    "type": "webhook",
+                    "provider": "github",
+                    "map": {"mr_id": "$payload.pull_request.number"},
+                    "inputs": {"mr_id": "!required"},
+                }
+            )
+        )
+    finally:
+        logger.removeHandler(handler)
+    assert any("deprecated $payload" in m for m in caplog_records)
+
+
+# ---------------------------------------------------------------------------
+#  PR 3.3: secrets: block + $secrets.NAME
+# ---------------------------------------------------------------------------
+
+
+def test_secrets_block_declares_a_name_and_with_reference_resolves() -> None:
+    doc = load_workflow_doc(
+        _doc(
+            secrets={"GITLAB_TOKEN": {"secret": "gitlab_token"}, "API_HOST": {"env": "API_HOST"}},
+            nodes=[
+                {
+                    "id": "a", "type": "action", "action": "x.y",
+                    "with": {"token": "$secrets.GITLAB_TOKEN", "host": "$secrets.API_HOST"},
+                },
+                {"id": "b", "type": "action", "action": "x.z"},
+            ],
+        )
+    )
+    assert doc.secrets["GITLAB_TOKEN"].secret == "gitlab_token"
+    assert doc.secrets["API_HOST"].env == "API_HOST"
+    assert doc.nodes[0].with_ == {"token": "$secrets.GITLAB_TOKEN", "host": "$secrets.API_HOST"}
+
+
+def test_secrets_decl_needs_exactly_one_of_secret_or_env() -> None:
+    with pytest.raises(WorkflowValidationError):
+        load_workflow_doc(_doc(secrets={"X": {}}))
+    with pytest.raises(WorkflowValidationError):
+        load_workflow_doc(_doc(secrets={"X": {"secret": "a", "env": "B"}}))
+
+
+def test_secrets_block_invalid_name_rejected() -> None:
+    with pytest.raises(WorkflowValidationError, match="invalid name"):
+        load_workflow_doc(_doc(secrets={"1bad": {"secret": "a"}}))
+
+
+def test_undeclared_secrets_reference_rejected() -> None:
+    with pytest.raises(WorkflowValidationError, match=r"\$secrets\.GHOST"):
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {"id": "a", "type": "action", "action": "x.y", "with": {"t": "$secrets.GHOST"}},
+                    {"id": "b", "type": "action", "action": "x.z"},
+                ]
+            )
+        )
+
+
+def test_secrets_reference_outside_with_rejected_like_secret_ref() -> None:
+    with pytest.raises(WorkflowValidationError, match="only allowed in action arguments"):
+        load_workflow_doc(
+            _doc(
+                secrets={"X": {"secret": "a"}},
+                edges=[{"from": "a", "to": "b", "if": "$secrets.X == 'x'"}, {"from": "b", "to": "done"}],
+            )
+        )
+
+
+def test_legacy_secret_ref_without_secrets_block_warns(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("WARNING"):
+        load_workflow_doc(
+            _doc(
+                nodes=[
+                    {"id": "a", "type": "action", "action": "x.y", "with": {"t": "${secret:X}"}},
+                    {"id": "b", "type": "action", "action": "x.z"},
+                ]
+            )
+        )
+    assert any("no secrets: block declared" in r.getMessage() for r in caplog.records)
+
+
+def test_legacy_secret_ref_with_secrets_block_present_does_not_warn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A doc that HAS declared a secrets: block (for some other name) is
+    # still allowed to keep an unrelated ${secret:...} reference around
+    # for one release without a warning — only a doc with NO secrets:
+    # block at all is treated as pre-PR-3.3.
+    with caplog.at_level("WARNING"):
+        load_workflow_doc(
+            _doc(
+                secrets={"OTHER": {"secret": "other"}},
+                nodes=[
+                    {"id": "a", "type": "action", "action": "x.y", "with": {"t": "${secret:X}"}},
+                    {"id": "b", "type": "action", "action": "x.z"},
+                ],
+            )
+        )
+    assert not any("no secrets: block declared" in r.getMessage() for r in caplog.records)

@@ -93,7 +93,10 @@ def test_resolve_map_equals_walker_for_scalar_leaves(
     payload, parts, leaf = data
     mapping = {"out": "$payload." + ".".join(parts)}
     out = resolve_map(mapping, payload)
-    assert out == {"out": leaf}
+    # PR 3.3: resolve_map always attaches the raw payload too, under
+    # "payload" — that's what makes $trigger.payload.* resolve from
+    # conditions/params for a webhook-triggered run.
+    assert out == {"out": leaf, "payload": payload}
 
 
 @given(data=_payload_and_path(), extra=_key)
@@ -154,7 +157,7 @@ def test_missing_dict_key_raises(key: str) -> None:
 def test_non_payload_values_are_literals(value: Any) -> None:
     assert is_payload_ref(value) is False
     out = resolve_map({"k": value}, {"anything": "here"})
-    assert out == {"k": value}
+    assert out == {"k": value, "payload": {"anything": "here"}}
 
 
 @given(bad=st.sampled_from(["$payload", "$payload.", "$payload..a", "payload.a", "$Payload.a"]))

@@ -96,9 +96,14 @@ def _module_level_imports_of(path: Path) -> list[str]:
     ``TYPE_CHECKING`` guard, or any other nested block. This is the
     weaker, api/-appropriate check: it lets a route handler import
     ``d3bs.hosted`` lazily (the established pattern — see api/app.py's
-    ``_serve_lifespan`` and api/auth.py's ``_verify_serve_token``) while
-    still catching an accidental module-level import that would break
-    the no-postgres unit leg at collection time.
+    ``_serve_lifespan`` and api/workflows.py's ``trigger_workflow``,
+    which imports ``hosted.dispatch`` inside the handler) while still
+    catching an accidental module-level import that would break the
+    no-postgres unit leg at collection time. PR 3.5 removed api/auth.py's
+    own lazy hosted import — auth now reaches Postgres only through
+    ``TenantDirectory.verify_token`` on ``app.state.tenant_directory``,
+    no ``d3bs.hosted`` import at all — see ``test_api_no_asyncpg_or_pool_tokens``
+    below for the stronger rule that replaced it.
     """
     import d3bs
 
@@ -116,6 +121,62 @@ def _module_level_imports_of(path: Path) -> list[str]:
             elif node.module:
                 found.append(node.module)
     return found
+
+
+#: PR 3.5: `api/` reaches Postgres only through the `TenantDirectory`/
+#: `ClaimableStore` Protocol methods on `app.state.base_store`/
+#: `tenant_directory` (`core/workflow/store_protocol.py`) — never a raw
+#: asyncpg pool. A plain TEXT scan, not AST: both tokens are banned as
+#: SUBSTRINGS anywhere in a file (comments/docstrings included), matching
+#: the brief's acceptance check verbatim (`grep -rn "asyncpg\|_pool"
+#: src/d3bs/api`).
+API_BANNED_TOKENS = ("asyncpg", "_pool")
+
+
+def _banned_token_hits(paths: list[Path], tokens: tuple[str, ...]) -> list[str]:
+    offenders: list[str] = []
+    for path in paths:
+        for lineno, line in enumerate(path.read_text().splitlines(), start=1):
+            for token in tokens:
+                if token in line:
+                    offenders.append(f"{path.name}:{lineno}: contains {token!r}")
+    return offenders
+
+
+def test_api_no_asyncpg_or_pool_tokens() -> None:
+    import d3bs
+
+    root = Path(d3bs.__file__).parent
+    api_dir = root / "api"
+    offenders = _banned_token_hits(sorted(api_dir.rglob("*.py")), API_BANNED_TOKENS)
+    assert offenders == [], (
+        "api/ must reach Postgres only through TenantDirectory/ClaimableStore "
+        f"Protocol methods, never a raw asyncpg pool: {offenders}"
+    )
+
+
+def test_api_no_asyncpg_or_pool_tokens_catches_a_reintroduced_pool_call(
+    tmp_path: Path,
+) -> None:
+    """Test the test: a negative fixture with a reintroduced ``_pool(``
+    call must fail the same scan the real api/ tree is checked against
+    above — proves the hygiene rule actually catches a regression rather
+    than vacuously passing on an api/ tree that happens to be clean today."""
+    bad = tmp_path / "bad_module.py"
+    bad.write_text(
+        "async def leak(store):\n"
+        "    pool = await store._pool()\n"
+        "    return pool\n"
+    )
+    offenders = _banned_token_hits([bad], API_BANNED_TOKENS)
+    assert offenders, "the scan must flag a reintroduced `_pool(` call"
+
+    clean = tmp_path / "clean_module.py"
+    clean.write_text(
+        "async def ok(directory):\n"
+        "    return await directory.verify_token('t')\n"
+    )
+    assert _banned_token_hits([clean], API_BANNED_TOKENS) == []
 
 
 def test_api_no_module_level_hosted_import() -> None:
