@@ -31,12 +31,23 @@ CURATED_TOOLS: dict[str, str] = {
     "git.commit_all": "git_commit_all",
     "gitlab.push_branch": "gitlab_push_branch",
     "gitlab.create_mr": "gitlab_create_mr",
+    "http.fetch": "http_fetch",
+    "http.request": "http_request",
+    "shell.run": "shell_run",
 }
 
 #: Actions whose runtime tool needs the harness working copy path.
 WORKSPACE_TOOLS = frozenset(
-    {"git.create_branch", "git.commit_all", "gitlab.push_branch"}
+    {"git.create_branch", "git.commit_all", "gitlab.push_branch", "shell.run"}
 )
+
+#: `mcp.call` deliberately has NO sidecar wrapper (unlike PR 5.3's other
+#: three generic actions): an MCP sidecar calling other MCP servers on
+#: behalf of a foreign harness — proxying a second hop of opaque,
+#: operator-configured tool calls through export mode — is out of scope.
+#: `_action_node` below gives it a specific explanation instead of the
+#: generic "not available" text every other non-curated action gets.
+_MCP_CALL_ACTION = "mcp.call"
 
 FIDELITY_BANNER = (
     "> **How this pack works.** In d3bs's own engine this control flow is "
@@ -104,6 +115,20 @@ def _action_node(node: NodeSpec) -> list[str]:
         retry = _retry_line(node)
         if retry:
             lines.append(retry)
+        return lines
+    if node.action == _MCP_CALL_ACTION:
+        lines.append(
+            "**Not available in export mode.** `mcp.call` has no runtime "
+            "tool in the d3bs-runtime sidecar — deliberately: it would mean "
+            "the sidecar calling OTHER MCP servers on your behalf, a second "
+            "hop of opaque, operator-configured tool calls proxied through "
+            "export mode, which is out of scope here. Do not attempt this "
+            "step. Record it as `checkpoint_node "
+            f"{{node_id: \"{node.id}\", status: \"failed\", error: \"mcp.call "
+            "is not available in export mode\"}}` and follow the failure "
+            "routing below (or, if the routing does not cover this, stop "
+            "and tell the user this step needs to be done manually)."
+        )
         return lines
     lines.append(
         f"**Not available in export mode.** The `{node.action}` action has "

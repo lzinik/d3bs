@@ -117,6 +117,46 @@ def test_human_node_runbook_content() -> None:
     assert "recorded output `decision`" in text
 
 
+_GENERIC_ACTIONS_DOC: dict[str, object] = {
+    "workflow": "generic_actions_demo",
+    "start": "fetch",
+    "nodes": [
+        {"id": "fetch", "type": "action", "action": "http.fetch",
+         "with": {"url": "https://example.com/status"}},
+        {"id": "runcmd", "type": "action", "action": "shell.run",
+         "with": {"argv": ["make", "test"]}},
+        {"id": "proxy", "type": "action", "action": "mcp.call",
+         "with": {"server": "x", "tool": "y"}},
+    ],
+    "edges": [
+        {"from": "fetch", "to": "runcmd"},
+        {"from": "runcmd", "to": "proxy"},
+        {"from": "proxy", "to": "done"},
+    ],
+    "limits": {"max_node_executions": 10, "max_duration": "1h", "max_llm_calls": 0},
+}
+
+
+def test_runbook_generic_action_curated_tools() -> None:
+    """PR 5.7: http.fetch/http.request/shell.run got sidecar wrappers
+    (PR 5.3's fourth generic action, mcp.call, deliberately did not)."""
+    doc = load_workflow_doc(_GENERIC_ACTIONS_DOC)
+    text = build_runbook(doc)
+    assert "`http_fetch`" in text
+    assert "`shell_run`" in text
+    # shell.run is workspace-bound, like the git_* tools
+    assert "working copy" in text
+
+
+def test_runbook_mcp_call_explicit_out_of_scope() -> None:
+    doc = load_workflow_doc(_GENERIC_ACTIONS_DOC)
+    text = build_runbook(doc)
+    assert "Not available in export mode" in text
+    assert "`mcp.call` has no runtime tool" in text
+    assert "second hop" in text
+    assert "`mcp_call`" not in text  # no such tool exists to reference
+
+
 # ---------------------------------------------------------------------------
 #  Pack assembly
 # ---------------------------------------------------------------------------

@@ -410,6 +410,121 @@ def build_server(
             args["labels"] = labels
         return await _run("gitlab.create_mr", args)
 
+    @server.tool(
+        name="http_fetch",
+        description=(
+            "http.fetch: GET/HEAD a URL (RETRY_SAFE — safe to retry). Every "
+            "hop (initial url + each redirect) is checked against the "
+            "sidecar's egress policy; the response body is capped and "
+            "Set-Cookie/Authorization/Proxy-Authorization headers are "
+            "scrubbed before you see them."
+        ),
+        structured_output=True,
+    )
+    @_tool_errors
+    async def http_fetch(
+        url: str,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        params: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
+        max_bytes: int | None = None,
+        ok_statuses: list[int] | None = None,
+        expect_json: bool = False,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {"url": url, "method": method, "expect_json": expect_json}
+        if headers is not None:
+            args["headers"] = headers
+        if params is not None:
+            args["params"] = params
+        if timeout_seconds is not None:
+            args["timeout_seconds"] = timeout_seconds
+        if max_bytes is not None:
+            args["max_bytes"] = max_bytes
+        if ok_statuses is not None:
+            args["ok_statuses"] = ok_statuses
+        return await _run("http.fetch", args)
+
+    @server.tool(
+        name="http_request",
+        description=(
+            "http.request: any method (GET/HEAD/POST/PUT/PATCH/DELETE) — "
+            "NEVER_RERUN, so a failed call is NOT safe to retry as-is (no "
+            "generic dedup key exists for an arbitrary URL). Same egress "
+            "policy, response cap, and header scrub as http_fetch. Pass "
+            "`json` or `body`, never both."
+        ),
+        structured_output=True,
+    )
+    @_tool_errors
+    async def http_request(
+        url: str,
+        method: str,
+        headers: dict[str, str] | None = None,
+        params: dict[str, str] | None = None,
+        json: dict[str, Any] | list[Any] | None = None,
+        body: str | None = None,
+        timeout_seconds: float | None = None,
+        max_bytes: int | None = None,
+        ok_statuses: list[int] | None = None,
+        expect_json: bool = False,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {"url": url, "method": method, "expect_json": expect_json}
+        if headers is not None:
+            args["headers"] = headers
+        if params is not None:
+            args["params"] = params
+        if json is not None:
+            args["json"] = json
+        if body is not None:
+            args["body"] = body
+        if timeout_seconds is not None:
+            args["timeout_seconds"] = timeout_seconds
+        if max_bytes is not None:
+            args["max_bytes"] = max_bytes
+        if ok_statuses is not None:
+            args["ok_statuses"] = ok_statuses
+        return await _run("http.request", args)
+
+    @server.tool(
+        name="shell_run",
+        description=(
+            "shell.run: run argv (a list — never a shell string) in the "
+            "workspace, REPLAY_SAFE at the workspace-lifetime level only "
+            "(see git_commit_all's caution: it is not safe to retry within "
+            "one live execution if the command itself has side effects). "
+            "`cwd` is relative to the workspace; a fixed env-name denylist "
+            "(PATH/HOME/SHELL/D3BS_*/LD_*/DYLD_*) can never be overridden."
+        ),
+        structured_output=True,
+    )
+    @_tool_errors
+    async def shell_run(
+        workspace: str,
+        argv: list[str],
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
+        max_output_bytes: int | None = None,
+        fail_on_nonzero: bool = True,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {"argv": argv, "fail_on_nonzero": fail_on_nonzero}
+        if cwd is not None:
+            args["cwd"] = cwd
+        if env is not None:
+            args["env"] = env
+        if timeout_seconds is not None:
+            args["timeout_seconds"] = timeout_seconds
+        if max_output_bytes is not None:
+            args["max_output_bytes"] = max_output_bytes
+        return await _run("shell.run", args, workspace=workspace)
+
+    # NOTE: mcp.call has no sidecar wrapper — an MCP sidecar calling other
+    # MCP servers on behalf of a foreign harness (proxying a second hop of
+    # opaque, operator-configured tool calls through export mode) is out
+    # of scope; export/runbook.py's non-curated branch tells the harness
+    # so explicitly (see `_action_node`'s `mcp.call`-specific message).
+
     # NOTE: there used to be a `run_action` escape hatch here that ran any
     # registered d3bs action by name with raw, model-supplied args. It was
     # removed (C1): it forwarded unvalidated args straight to the
