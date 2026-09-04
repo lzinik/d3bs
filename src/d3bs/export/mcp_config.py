@@ -12,7 +12,7 @@ import json
 
 _SERVER_ENTRY = {
     "command": "d3bs-runtime",
-    "args": ["--state-file", ".d3bs-run.json"],
+    "args": ["--state-file", ".d3bs-run.json", "--workflow", "workflow.json"],
     "env": {},
 }
 

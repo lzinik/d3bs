@@ -7,12 +7,24 @@ from pathlib import Path
 
 import pytest
 
+from d3bs.core.workflow.schema import load_workflow_doc
+from d3bs.runtime.graph import GraphGuide
 from d3bs.runtime.state import RunStateFile, StateError
+from tests.unit.test_runtime_graph import DEMO_DOC
 
 
 @pytest.fixture
 def state(tmp_path: Path) -> RunStateFile:
     return RunStateFile(tmp_path / ".d3bs-run.json")
+
+
+@pytest.fixture
+def graph_state(tmp_path: Path) -> RunStateFile:
+    """RunStateFile with DEMO_DOC's graph loaded (see test_runtime_graph.py
+    for the doc's shape: `check` (edge_mode first) -> done|fix|failed,
+    `fix` -> check, `check->fix` capped at 2 fires)."""
+    guide = GraphGuide(load_workflow_doc(DEMO_DOC))
+    return RunStateFile(tmp_path / ".d3bs-run.json", guide=guide)
 
 
 async def test_init_record_read_cycle(state: RunStateFile) -> None:
@@ -154,3 +166,137 @@ async def test_invalid_run_id_in_state_file_rejected(tmp_path: Path) -> None:
         await state.init("wf")
     with pytest.raises(StateError, match="invalid run_id"):
         state.current_run_id()
+
+
+# ---------------------------------------------------------------------------
+#  Graph mode (RunStateFile(path, guide=GraphGuide(doc))) — see
+#  test_runtime_graph.py's DEMO_DOC for the fixture graph's shape.
+# ---------------------------------------------------------------------------
+
+
+async def test_graph_init_rejects_wrong_workflow_name(graph_state: RunStateFile) -> None:
+    with pytest.raises(StateError, match="does not match the loaded graph"):
+        await graph_state.init("some_other_workflow", inputs={"target": "t"})
+
+
+async def test_graph_init_rejects_missing_required_input(graph_state: RunStateFile) -> None:
+    with pytest.raises(StateError, match=r"missing required trigger inputs: \['target'\]"):
+        await graph_state.init("graph_demo")
+
+
+async def test_graph_init_lists_entry_node_as_eligible(graph_state: RunStateFile) -> None:
+    s = await graph_state.init("graph_demo", inputs={"target": "t"})
+    assert s["eligible"] == ["check"]
+    assert s["limits"] == {
+        "max_node_executions": 20, "max_duration": "1h", "max_llm_calls": 0,
+    }
+
+
+async def test_graph_init_explicit_limits_override_doc_defaults(graph_state: RunStateFile) -> None:
+    s = await graph_state.init(
+        "graph_demo", inputs={"target": "t"}, limits={"max_node_executions": 3}
+    )
+    assert s["limits"]["max_node_executions"] == 3
+    assert s["limits"]["max_duration"] == "1h"  # un-overridden doc default
+
+
+async def test_graph_record_non_eligible_node_rejected(graph_state: RunStateFile) -> None:
+    await graph_state.init("graph_demo", inputs={"target": "t"})
+    with pytest.raises(StateError, match=r"not eligible.*eligible: \['check'\]"):
+        await graph_state.record_node("fix", "ok")
+
+
+async def test_graph_record_unknown_node_rejected(graph_state: RunStateFile) -> None:
+    await graph_state.init("graph_demo", inputs={"target": "t"})
+    with pytest.raises(StateError, match="not in workflow"):
+        await graph_state.record_node("ghost", "ok")
+
+
+async def test_graph_record_computes_next_from_condition(graph_state: RunStateFile) -> None:
+    await graph_state.init("graph_demo", inputs={"target": "t"})
+    out = await graph_state.record_node("check", "ok", outputs={"state": "broken"})
+    assert out["next"] == ["fix"]
+    assert out["eligible"] == ["fix"]
+    assert out["budget"] == {"used": 1, "max": 20}
+    assert out["run_status"] == "running"  # not terminal yet
+
+
+async def test_graph_edge_mode_first_stops_at_first_true_edge(graph_state: RunStateFile) -> None:
+    await graph_state.init("graph_demo", inputs={"target": "t"})
+    out = await graph_state.record_node("check", "ok", outputs={"state": "merged"})
+    # "done" (idx0) wins even though the unconditional catch-all (idx2)
+    # would also be true — edge_mode "first" stops at the first match.
+    assert out["next"] == ["done"]
+    assert out["run_status"] == "done"  # terminal sentinel auto-detected
+
+
+async def test_graph_max_fires_exhausts_loop_back(graph_state: RunStateFile) -> None:
+    await graph_state.init("graph_demo", inputs={"target": "t"})
+    for _ in range(2):
+        out = await graph_state.record_node("check", "ok", outputs={"state": "broken"})
+        assert out["next"] == ["fix"]
+        fix_out = await graph_state.record_node("fix", "ok")
+        assert fix_out["next"] == ["check"]
+    # third time: the check->fix edge (max_fires=2) is exhausted, so
+    # `check` falls through to the unconditional catch-all instead.
+    out = await graph_state.record_node("check", "ok", outputs={"state": "broken"})
+    assert out["next"] == ["failed"]
+    assert out["run_status"] == "failed"
+    assert out["eligible"] == []
+
+
+async def test_graph_terminal_sentinel_sets_run_status_automatically(
+    graph_state: RunStateFile,
+) -> None:
+    await graph_state.init("graph_demo", inputs={"target": "t"})
+    out = await graph_state.record_node("check", "ok", outputs={"state": "merged"})
+    assert out["run_status"] == "done"
+    view = await graph_state.read()
+    assert view["status"] == "done"
+
+
+async def test_graph_budget_hard_stop_only_escalated_accepted(
+    graph_state: RunStateFile,
+) -> None:
+    await graph_state.init(
+        "graph_demo", inputs={"target": "t"}, limits={"max_node_executions": 1}
+    )
+    await graph_state.record_node("check", "ok", outputs={"state": "in_progress"})
+    # budget already exhausted (1/1) — a normal record is refused...
+    with pytest.raises(StateError, match="execution budget exhausted"):
+        await graph_state.record_node("fix", "ok")
+    # ...but an explicit escalation is always accepted, bypassing the
+    # eligibility gate too (fix is not eligible per the graph).
+    out = await graph_state.record_node("fix", "escalated", run_status="escalated")
+    assert out["recorded"] is True
+    assert out["run_status"] == "escalated"
+
+
+async def test_graph_checkpoint_next_matches_state_and_survives_reopen(
+    graph_state: RunStateFile, tmp_path: Path,
+) -> None:
+    await graph_state.init("graph_demo", inputs={"target": "t"})
+    out = await graph_state.record_node("check", "ok", outputs={"state": "broken"})
+    view = await graph_state.frontier()
+    assert view == {
+        "status": "running",
+        "eligible": out["eligible"],
+        "last_node": "check",
+        "budget": {"used": 1, "max": 20},
+    }
+    # Crash-resume: a FRESH RunStateFile re-reading the same file (a new
+    # process, same as a killed-and-restarted harness session) must
+    # compute the identical eligible set — everything it needs is
+    # persisted, not in-memory.
+    guide = GraphGuide(load_workflow_doc(DEMO_DOC))
+    reopened = RunStateFile(tmp_path / ".d3bs-run.json", guide=guide)
+    assert await reopened.frontier() == view
+
+
+async def test_graph_legacy_mode_checkpoint_next_has_no_eligible(
+    state: RunStateFile,
+) -> None:
+    await state.init("wf")
+    view = await state.frontier()
+    assert view["eligible"] == []
+    assert view["budget"] == {"used": 0, "max": None}

@@ -53,6 +53,10 @@ def test_babysitter_runbook_content() -> None:
     assert "| `mr_id` | **required** |" in text
     # terminal routing uses run_status
     assert 'run_status: "done"' in text
+    # PR 5.7: the sidecar-knows-the-graph protocol text
+    assert "checkpoint_next" in text
+    assert "the sidecar knows the graph" in text.lower()
+    assert "run_status: \"escalated\"" in text
 
 
 def test_ticket_to_mr_runbook_content() -> None:
@@ -146,6 +150,31 @@ def test_mcp_config_shape(tmp_path: Path) -> None:
     assert generic["servers"][0]["transport"] == "stdio"
 
 
+def test_all_renderings_pass_workflow_flag(tmp_path: Path) -> None:
+    """PR 5.7: every MCP-config rendering points the sidecar at the
+    pack's own workflow.json — that's what turns on graph enforcement
+    (out-of-order refusal, real next/eligible, hard budget stop)."""
+    import tomllib
+
+    export_pack(
+        load_workflow("ci_babysitter"), tmp_path,
+        formats={"claude", "generic", "codex", "gemini"},
+    )
+    claude = json.loads((tmp_path / ".mcp.json").read_text())
+    args = claude["mcpServers"]["d3bs"]["args"]
+    assert "--workflow" in args and "workflow.json" in args
+    assert args.index("--workflow") + 1 == args.index("workflow.json")
+
+    generic = json.loads((tmp_path / "mcp.generic.json").read_text())
+    assert generic["servers"][0]["args"] == args
+
+    gemini = json.loads((tmp_path / ".gemini" / "settings.json").read_text())
+    assert gemini["mcpServers"]["d3bs"]["args"] == args
+
+    toml = tomllib.loads((tmp_path / "mcp.codex.toml").read_text())
+    assert toml["mcp_servers"]["d3bs"]["args"] == args
+
+
 def test_agent_card_ships_unrendered_template(tmp_path: Path) -> None:
     export_pack(load_workflow("ci_babysitter"), tmp_path)
     card = (tmp_path / "agents/ci_failure_analyst.md").read_text()
@@ -166,6 +195,13 @@ def test_readme_env_vars_follow_doc_actions(tmp_path: Path) -> None:
     export_pack(load_workflow("ticket_to_mr"), tmp_path / "t2m")
     readme = (tmp_path / "t2m/README.md").read_text()
     assert "JIRA_URL" in readme and "GITLAB_TOKEN" in readme
+
+
+def test_readme_mentions_workflow_flag(tmp_path: Path) -> None:
+    export_pack(load_workflow("ci_babysitter"), tmp_path)
+    readme = (tmp_path / "README.md").read_text()
+    assert "--workflow workflow.json" in readme
+    assert "this pack directory" in readme.lower()
 
 
 def test_no_secrets_in_pack(tmp_path: Path, monkeypatch) -> None:

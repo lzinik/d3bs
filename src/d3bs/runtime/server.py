@@ -212,7 +212,10 @@ def build_server(
             "Start (or resume) the exported run. Call once at the beginning "
             "with the workflow name, the run inputs, and the runbook's "
             "limits. Returns the full run state — if a previous session was "
-            "interrupted, this is your resume point."
+            "interrupted, this is your resume point. With a workflow graph "
+            "loaded (--workflow), also validates the workflow name and "
+            "every required input, and the response's `eligible` field "
+            "names the node(s) you may record next."
         ),
         structured_output=True,
     )
@@ -229,9 +232,17 @@ def build_server(
         name="checkpoint_node",
         description=(
             "Record one node's result (status: ok|failed|escalated, plus its "
-            "outputs). Pass run_status (done|failed|escalated) when a routing "
-            "rule reaches a terminal sentinel. Heed any budget warning in "
-            "the response."
+            "outputs). With a workflow graph loaded (--workflow): an "
+            "out-of-order record is refused with the eligible node(s) named "
+            "in the error; the response's `next`/`eligible` fields tell you "
+            "what fires next — do exactly that, don't re-derive routing "
+            "yourself; a terminal sentinel is detected automatically (you "
+            "do not need to pass run_status for it) and you are done; once "
+            "the execution budget is exhausted the ONLY accepted record is "
+            "one with run_status='escalated' — do that and report to the "
+            "user. Without a workflow graph, pass run_status "
+            "(done|failed|escalated) yourself when a routing rule reaches a "
+            "terminal sentinel, and heed any budget warning in the response."
         ),
         structured_output=True,
     )
@@ -258,6 +269,21 @@ def build_server(
     @_tool_errors
     async def checkpoint_read() -> dict[str, Any]:
         return await state.read()
+
+    @server.tool(
+        name="checkpoint_next",
+        description=(
+            "Poll the current routing view WITHOUT recording anything: "
+            "{status, eligible, last_node, budget}. Use this after resuming "
+            "an interrupted session, or whenever you are unsure what to do "
+            "next — `eligible` names exactly which node(s) checkpoint_node "
+            "will currently accept."
+        ),
+        structured_output=True,
+    )
+    @_tool_errors
+    async def checkpoint_next() -> dict[str, Any]:
+        return await state.frontier()
 
     # ------------------------------------------------------------------
     #  Curated action wrappers (thin shims; logic lives in builtin_actions)

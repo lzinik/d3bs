@@ -155,6 +155,72 @@ async def test_checkpoint_errors_pass_through(tmp_path: Path) -> None:
         assert "checkpoint_init first" in _text(result)
 
 
+async def test_checkpoint_next_legacy_mode(tmp_path: Path) -> None:
+    async with Client(_server(tmp_path)) as client:
+        no_run = await client.call_tool("checkpoint_next", {})
+        assert no_run.structured_content["status"] == "no_run"
+        assert no_run.structured_content["eligible"] == []
+
+        await client.call_tool("checkpoint_init", {"workflow": "wf"})
+        await client.call_tool("checkpoint_node", {"node_id": "check", "status": "ok"})
+        view = await client.call_tool("checkpoint_next", {})
+        sc = view.structured_content
+        assert sc["status"] == "running"
+        assert sc["last_node"] == "check"
+        assert sc["eligible"] == []  # no graph loaded -> nothing to derive
+
+
+# ---------------------------------------------------------------------------
+#  Graph mode (--workflow) over MCP
+# ---------------------------------------------------------------------------
+
+
+def _graph_server(tmp_path: Path):
+    from d3bs.core.workflow.schema import load_workflow_doc
+    from d3bs.runtime.graph import GraphGuide
+    from tests.unit.test_runtime_graph import DEMO_DOC
+
+    guide = GraphGuide(load_workflow_doc(DEMO_DOC))
+    return build_server(
+        config=_config(),
+        providers={"github": _github_mock()},
+        state=RunStateFile(tmp_path / ".d3bs-run.json", guide=guide),
+        workspace_root=tmp_path,
+    )
+
+
+async def test_graph_mode_checkpoint_cycle_over_mcp(tmp_path: Path) -> None:
+    async with Client(_graph_server(tmp_path)) as client:
+        init = await client.call_tool(
+            "checkpoint_init", {"workflow": "graph_demo", "inputs": {"target": "t"}}
+        )
+        assert init.structured_content["eligible"] == ["check"]
+
+        # out-of-order: `fix` is not eligible before `check` has been recorded
+        bad = await client.call_tool("checkpoint_node", {"node_id": "fix", "status": "ok"})
+        assert bad.is_error
+        assert "eligible: ['check']" in _text(bad)
+
+        ok = await client.call_tool(
+            "checkpoint_node",
+            {"node_id": "check", "status": "ok", "outputs": {"state": "merged"}},
+        )
+        sc = ok.structured_content
+        assert sc["next"] == ["done"]
+        assert sc["run_status"] == "done"  # terminal sentinel auto-detected
+
+        nxt = await client.call_tool("checkpoint_next", {})
+        assert nxt.structured_content["status"] == "done"
+        assert nxt.structured_content["eligible"] == []
+
+
+async def test_graph_mode_init_rejects_missing_required_input(tmp_path: Path) -> None:
+    async with Client(_graph_server(tmp_path)) as client:
+        result = await client.call_tool("checkpoint_init", {"workflow": "graph_demo"})
+        assert result.is_error
+        assert "missing required trigger inputs" in _text(result)
+
+
 # ---------------------------------------------------------------------------
 #  Action wrappers
 # ---------------------------------------------------------------------------

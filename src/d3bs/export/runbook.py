@@ -258,10 +258,27 @@ def build_runbook(doc: WorkflowDoc) -> str:
         "limits below>}`. If a previous session was interrupted, this "
         "RESUMES it — continue from the recorded state instead of starting "
         "over.",
-        "2. After every node, `checkpoint_node`. For any `nodes.*` or "
+        "2. **The sidecar knows the graph** (it was launched with "
+        "`--workflow workflow.json`): `checkpoint_init` and every "
+        "`checkpoint_node` answer with `next` (what just fired) and "
+        "`eligible` (what you may record next) — do exactly those, do not "
+        "re-derive routing yourself. An out-of-order record is refused "
+        "with the eligible node(s) named in the error; call "
+        "`checkpoint_next` if you are ever unsure what to do next (it "
+        "reports the same view without recording anything — safe to call "
+        "after a crash-resume, too).",
+        "3. After every node, `checkpoint_node`. For any `nodes.*` or "
         "`trigger.*` value a rule references, consult `checkpoint_read`. A "
         "node missing from `nodes` has status `pending`.",
-        "3. State lives in `.d3bs-run.json` next to this pack — run your "
+        "4. When `checkpoint_node`'s response reaches a terminal status "
+        "(`done`/`failed`/`escalated` — it sets this automatically, you do "
+        "not need to pass `run_status` for it), you are done: report to "
+        "the user.",
+        "5. When `checkpoint_node` refuses because the execution budget is "
+        "exhausted, the ONLY accepted record is one with "
+        "`run_status: \"escalated\"` — make exactly that call, then stop "
+        "and report to the user.",
+        "6. State lives in `.d3bs-run.json` next to this pack — run your "
         "harness from the pack directory.",
         "",
         "## Run inputs",

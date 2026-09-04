@@ -39,6 +39,22 @@ def main() -> None:
             "from the pack directory as the README instructs)."
         ),
     )
+    parser.add_argument(
+        "--workflow",
+        default=None,
+        help=(
+            "Path to the pack's workflow.json (or an equivalent YAML "
+            "document), loaded with d3bs's strict schema loader. When "
+            "given, the sidecar enforces the workflow graph: "
+            "checkpoint_init validates the workflow name and required "
+            "inputs, checkpoint_node refuses an out-of-order record "
+            "(naming the eligible node(s) instead) and computes next/"
+            "eligible from the real edge conditions, terminal sentinels "
+            "are detected automatically, and the execution budget "
+            "becomes a hard stop instead of a warning. Without this "
+            "flag: legacy behaviour, unchanged."
+        ),
+    )
     parser.add_argument("--verbose", action="store_true")
     ns = parser.parse_args()
 
@@ -55,9 +71,15 @@ def main() -> None:
 
     workspace_root = Path(ns.workspace).resolve() if ns.workspace is not None else None
 
+    guide = None
+    if ns.workflow is not None:
+        from .graph import GraphGuide, load_graph_doc
+
+        guide = GraphGuide(load_graph_doc(Path(ns.workflow).resolve()))
+
     server = build_server(
         config=config,
-        state=RunStateFile(Path(ns.state_file).resolve()),
+        state=RunStateFile(Path(ns.state_file).resolve(), guide=guide),
         workspace_root=workspace_root,
         log_level="INFO" if ns.verbose else "ERROR",
     )

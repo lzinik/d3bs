@@ -31,9 +31,15 @@ def build_readme(doc: WorkflowDoc, *, formats: set[str]) -> str:
         "This pack runs inside **your own AI harness**: your model follows "
         "`runbook.md`; the bundled `d3bs-runtime` MCP sidecar performs every "
         "side effect, validates structured output, and keeps the checkpoint "
-        "state (`.d3bs-run.json` — also your resume point). Control flow is "
-        "*instructed* here, not engine-enforced; the runbook states this "
-        "fidelity contract up front.",
+        "state (`.d3bs-run.json` — also your resume point). The sidecar is "
+        "launched with `--workflow workflow.json` (see the MCP config "
+        "files) — it knows the graph and enforces it: an out-of-order "
+        "`checkpoint_node` is refused, routing (`next`/`eligible`) is "
+        "computed from the real edge conditions, terminal sentinels are "
+        "detected automatically, and the execution budget is a hard stop. "
+        "Agent-node *work* is still your harness's model, following the "
+        "runbook and its agent cards — the runbook states this fidelity "
+        "contract up front.",
         "",
         "## Prerequisites",
         "",
@@ -45,8 +51,9 @@ def build_readme(doc: WorkflowDoc, *, formats: set[str]) -> str:
         "",
         "## Run it",
         "",
-        "Always run **from this pack directory** (the sidecar and the state "
-        "file resolve relative to it).",
+        "Always run **from this pack directory** — the sidecar, the state "
+        "file, and `workflow.json` (passed as `--workflow workflow.json`) "
+        "all resolve relative to it.",
         "",
     ]
     if "claude" in formats:
