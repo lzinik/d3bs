@@ -237,13 +237,29 @@ compromised.
 - The web bearer token is generated with `secrets.token_urlsafe(32)`,
   written mode `0600`, compared with `hmac.compare_digest`
   (`api/auth.py:47-57,103`).
+- PR 5.6: named, individually revocable tokens (`d3bs token
+  create/list/revoke`, `api/tokens.py`) sit alongside the bootstrap
+  file token — a compromised laptop or CI job's token can now be
+  revoked without rotating the credential every other caller shares.
+  Same trust tier as the file token otherwise: **no RBAC** — any
+  authenticated caller (bootstrap token or any named token) may create,
+  list, or revoke ANY token, itself included, so a compromised named
+  token can revoke every other token including the one that should
+  have kicked it out first. Verification is constant-time
+  (`hmac.compare_digest` over the sha256 hash, same shape as hosted's
+  `tenant_api_keys`); a revoked token fails closed with no cache to
+  invalidate. Every mutating `/api/*` request now logs `key_id`
+  (`api.request`, `api/app.py`) so a compromised-token incident can at
+  least be scoped to which caller did what, after the fact.
 
 **Explicitly out of scope today**: read-only rootfs and running as the
 host uid/gid are opt-in, not default (`D3BS_SANDBOX_READONLY_ROOTFS`,
 `D3BS_SANDBOX_RUN_AS_HOST_USER`) — many images `pip install`/`npm
 install` at runtime and would break under either, so this is a
-documented trade-off, not a gap. The web bearer token still has no
-rotation command and is echoed once at generation.
+documented trade-off, not a gap. The bootstrap file token still has no
+rotation command beyond deleting the file and is echoed once at
+generation; named tokens (above) are the rotation-friendly path for
+every OTHER caller, but not for the bootstrap token itself.
 
 **Residual risk / plan**: low — this is the smallest attacker set d3bs
 reasons about (a trusted single operator's own LAN). No plan-phase work
