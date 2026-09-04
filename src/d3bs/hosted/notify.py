@@ -30,6 +30,7 @@ from typing import Any
 import asyncpg
 
 from ..api.events import SNAPSHOT_EVENT, TERMINAL_RUN_STATUSES, build_snapshot
+from .pg import close_connection
 
 _log = logging.getLogger(__name__)
 
@@ -176,13 +177,13 @@ class NotifyRelay:
             except asyncio.CancelledError:
                 if conn is not None:
                     with contextlib.suppress(Exception):
-                        await conn.close()
+                        await close_connection(conn)
                 raise
             except Exception:
                 self.connected = False
                 _log.warning("notify relay reconnecting in %.0fs", backoff)
                 if conn is not None:
                     with contextlib.suppress(Exception):
-                        await conn.close()
+                        await close_connection(conn)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 15.0)

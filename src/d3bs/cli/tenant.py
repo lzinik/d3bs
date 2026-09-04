@@ -82,12 +82,13 @@ def tenant_create(
 
     async def _run() -> None:
         from ..hosted import tenants as hosted_tenants
+        from ..hosted.pg import close_pool
 
         pool = await _tenant_pool(db_url)()
         try:
             record, key = await hosted_tenants.create_tenant(pool, tenant_id, display_name)
         finally:
-            await pool.close()
+            await close_pool(pool)
         typer.secho(f"tenant {record.tenant_id} created", fg=typer.colors.GREEN)
         typer.echo(f"webhook token: {record.webhook_token}")
         typer.echo(f"API key (shown once): {key.token}")
@@ -99,6 +100,7 @@ def tenant_create(
 def tenant_list(db_url: str | None = typer.Option(None, "--db-url")) -> None:
     async def _run() -> None:
         from ..hosted import tenants as hosted_tenants
+        from ..hosted.pg import close_pool
 
         pool = await _tenant_pool(db_url)()
         try:
@@ -116,7 +118,7 @@ def tenant_list(db_url: str | None = typer.Option(None, "--db-url")) -> None:
                     f"\t{record.display_name}"
                 )
         finally:
-            await pool.close()
+            await close_pool(pool)
 
     asyncio.run(_run())
 
@@ -178,6 +180,8 @@ def tenant_quota_set(
             raise typer.Exit(2)
 
     async def _run() -> None:
+        from ..hosted.pg import close_pool
+
         pool = await _tenant_pool(db_url)()
         try:
             updated = await pool.execute(
@@ -201,7 +205,7 @@ def tenant_quota_set(
                     f"{tenant_id}: max concurrent runs -> {cap_label}", fg="green"
                 )
         finally:
-            await pool.close()
+            await close_pool(pool)
 
     asyncio.run(_run())
 
@@ -214,12 +218,13 @@ def tenant_key_issue(
 ) -> None:
     async def _run() -> None:
         from ..hosted import tenants as hosted_tenants
+        from ..hosted.pg import close_pool
 
         pool = await _tenant_pool(db_url)()
         try:
             key = await hosted_tenants.issue_key(pool, tenant_id, name=name)
         finally:
-            await pool.close()
+            await close_pool(pool)
         typer.echo(f"API key (shown once): {key.token}")
 
     asyncio.run(_run())
@@ -232,12 +237,13 @@ def tenant_key_revoke(
 ) -> None:
     async def _run() -> None:
         from ..hosted import tenants as hosted_tenants
+        from ..hosted.pg import close_pool
 
         pool = await _tenant_pool(db_url)()
         try:
             ok = await hosted_tenants.revoke_key(pool, key_id)
         finally:
-            await pool.close()
+            await close_pool(pool)
         if not ok:
             typer.secho("no active key with that id", fg=typer.colors.RED, err=True)
             raise typer.Exit(code=1)
@@ -249,12 +255,13 @@ def tenant_key_revoke(
 def _tenant_set_status(tenant_id: str, db_url: str | None, status: str) -> None:
     async def _run() -> None:
         from ..hosted import tenants as hosted_tenants
+        from ..hosted.pg import close_pool
 
         pool = await _tenant_pool(db_url)()
         try:
             ok = await hosted_tenants.set_status(pool, tenant_id, status)
         finally:
-            await pool.close()
+            await close_pool(pool)
         if not ok:
             typer.secho(f"no tenant {tenant_id!r}", fg=typer.colors.RED, err=True)
             raise typer.Exit(code=1)
@@ -326,6 +333,7 @@ def tenant_cred_set(
             raise typer.Exit(code=2) from exc
 
     async def _run() -> None:
+        from ..hosted.pg import close_pool
         from ..hosted.secrets import PostgresCredentialStore
 
         pool = await _tenant_pool(db_url)()
@@ -333,7 +341,7 @@ def tenant_cred_set(
             store = PostgresCredentialStore(pool, master)
             await store.set(tenant_id, key, value, accessor="cli")
         finally:
-            await pool.close()
+            await close_pool(pool)
         typer.secho(f"stored {tenant_id}/{key}", fg=typer.colors.GREEN)
 
     asyncio.run(_run())
@@ -354,6 +362,7 @@ def tenant_cred_list(
     master = _master_keys_or_exit()
 
     async def _run() -> None:
+        from ..hosted.pg import close_pool
         from ..hosted.secrets import PostgresCredentialStore
 
         pool = await _tenant_pool(db_url)()
@@ -371,7 +380,7 @@ def tenant_cred_list(
                 for name in await store.list_keys(tenant_id):
                     typer.echo(name)
         finally:
-            await pool.close()
+            await close_pool(pool)
 
     asyncio.run(_run())
 
@@ -385,6 +394,7 @@ def tenant_cred_delete(
     master = _master_keys_or_exit()
 
     async def _run() -> None:
+        from ..hosted.pg import close_pool
         from ..hosted.secrets import PostgresCredentialStore
 
         pool = await _tenant_pool(db_url)()
@@ -392,7 +402,7 @@ def tenant_cred_delete(
             store = PostgresCredentialStore(pool, master)
             await store.delete(tenant_id, key, accessor="cli")
         finally:
-            await pool.close()
+            await close_pool(pool)
         typer.secho(f"deleted {tenant_id}/{key}", fg=typer.colors.GREEN)
 
     asyncio.run(_run())
@@ -413,6 +423,7 @@ def tenant_reencrypt(
     master = _master_keys_or_exit()
 
     async def _run() -> None:
+        from ..hosted.pg import close_pool
         from ..hosted.secrets import PostgresCredentialStore
 
         pool = await _tenant_pool(db_url)()
@@ -420,7 +431,7 @@ def tenant_reencrypt(
             store = PostgresCredentialStore(pool, master)
             counts = await store.reencrypt(tenant)
         finally:
-            await pool.close()
+            await close_pool(pool)
         typer.secho(
             f"checked {counts['checked']} row(s), rewrote {counts['rewritten']}"
             " under the newest key",
@@ -446,13 +457,14 @@ def tenant_audit_prune(
     days = int(older_than[:-1])
 
     async def _run() -> None:
+        from ..hosted.pg import close_pool
         from ..hosted.secrets import prune_audit
 
         pool = await _tenant_pool(db_url)()
         try:
             deleted = await prune_audit(pool, days)
         finally:
-            await pool.close()
+            await close_pool(pool)
         typer.secho(f"deleted {deleted} audit row(s) older than {older_than}", fg="green")
 
     asyncio.run(_run())
@@ -466,12 +478,13 @@ def tenant_webhook_url(
 ) -> None:
     async def _run() -> None:
         from ..hosted import tenants as hosted_tenants
+        from ..hosted.pg import close_pool
 
         pool = await _tenant_pool(db_url)()
         try:
             records = await hosted_tenants.list_tenants(pool)
         finally:
-            await pool.close()
+            await close_pool(pool)
         for record in records:
             if record.tenant_id == tenant_id:
                 typer.echo(f"/webhooks/{provider}/{record.webhook_token}")

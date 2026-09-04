@@ -361,13 +361,13 @@ def db_status(db_url: str | None = typer.Option(None, "--db-url")) -> None:
     url = _require_pg_url(db_url)
 
     async def _run() -> None:
-        from ..hosted.pg import create_pool, migration_status
+        from ..hosted.pg import close_pool, create_pool, migration_status
 
         pool = await create_pool(url)
         try:
             applied, pending = await migration_status(pool)
         finally:
-            await pool.close()
+            await close_pool(pool)
         typer.echo("applied:")
         for m in applied:
             typer.echo(f"  {m.label}")
@@ -394,14 +394,14 @@ def db_migrate(db_url: str | None = typer.Option(None, "--db-url")) -> None:
     url = _require_pg_url(db_url)
 
     async def _run() -> None:
-        from ..hosted.pg import create_pool
+        from ..hosted.pg import close_pool, create_pool
         from ..hosted.pg import migrate as run_migrate
 
         pool = await create_pool(url)
         try:
             ran = await run_migrate(pool)
         finally:
-            await pool.close()
+            await close_pool(pool)
         if not ran:
             typer.secho("already up to date", fg=typer.colors.GREEN)
             return
