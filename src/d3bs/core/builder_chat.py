@@ -64,11 +64,15 @@ _ID_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
 
 class AddNodeArgs(BaseModel):
     id: str = Field(..., pattern=_ID_PATTERN)
-    kind: Literal["agent", "action", "timer"]
+    kind: Literal["agent", "action", "timer", "human"]
     agent: str = ""
     model: str = ""
     action: str = ""
     duration: str = ""
+    #: human kind only (PR 5.1).
+    prompt: str = ""
+    choices: list[str] = Field(default_factory=list)
+    timeout: str = ""
     params: dict[str, str] = Field(default_factory=dict)
 
 
@@ -78,6 +82,11 @@ class UpdateNodeArgs(BaseModel):
     model: str | None = None
     action: str | None = None
     duration: str | None = None
+    #: human kind only (PR 5.1); empty string/list treated as "not
+    #: provided" like every other field here — use `clear` to remove.
+    prompt: str | None = None
+    choices: list[str] | None = None
+    timeout: str | None = None
     params: dict[str, str] | None = None
     retry_max: int | None = Field(default=None, ge=0, le=RETRY_MAX_CAP)
     retry_backoff_seconds: float | None = Field(default=None, ge=0, le=BACKOFF_SECONDS_CAP)
@@ -273,6 +282,15 @@ class GraphSession:
             spec["action"] = a.action
             if a.params:
                 spec["with"] = dict(a.params)
+        elif a.kind == "human":
+            if a.prompt and (secret := self._check_secret_refs({"prompt": a.prompt})):
+                return secret
+            if a.prompt:
+                spec["prompt"] = a.prompt
+            if a.choices:
+                spec["choices"] = list(a.choices)
+            if a.timeout:
+                spec["timeout"] = a.timeout
         else:
             if not a.duration:
                 return "Error: timer nodes need `duration` (e.g. 15m)."
@@ -293,6 +311,9 @@ class GraphSession:
         model = a.model or None
         action = a.action or None
         duration = a.duration or None
+        prompt = a.prompt or None
+        choices = a.choices if a.choices else None
+        timeout = a.timeout or None
         params = a.params if a.params else None
         if agent is not None and agent not in set(self.ctx.agent_names):
             return f"Error: unknown agent {agent!r}; available: {self.ctx.agent_names}"
@@ -315,6 +336,17 @@ class GraphSession:
         if duration is not None and node.get("duration") != duration:
             node["duration"] = duration
             changed.append("duration")
+        if prompt is not None and (secret := self._check_secret_refs({"prompt": prompt})):
+            return secret
+        if prompt is not None and node.get("prompt") != prompt:
+            node["prompt"] = prompt
+            changed.append("prompt")
+        if choices is not None and node.get("choices") != choices:
+            node["choices"] = list(choices)
+            changed.append("choices")
+        if timeout is not None and node.get("timeout") != timeout:
+            node["timeout"] = timeout
+            changed.append("timeout")
         if params is not None:
             key = "inputs" if node.get("type") == "agent" else "with"
             if node.get(key) != params:
@@ -553,7 +585,11 @@ def build_graph_tools(session: GraphSession) -> list[SessionTool]:
             "Add one node. agent nodes need `agent` (from the catalog; `params` "
             "become its template inputs; optional `model` overrides the agent's "
             "model); action nodes need `action` (+`params` as arguments); timer "
-            "nodes need `duration` (30s/15m/2h/7d).",
+            "nodes need `duration` (30s/15m/2h/7d); human nodes are approval "
+            "gates — `prompt` is the question shown to a person, `choices` the "
+            "decisions offered (defaults to approve/reject), optional `timeout` "
+            "auto-decides 'timeout' if nobody responds. Use human nodes before "
+            "irreversible actions; route on $nodes.<id>.outputs.decision.",
             {
                 "id": str,
                 "kind": str,
@@ -561,6 +597,9 @@ def build_graph_tools(session: GraphSession) -> list[SessionTool]:
                 "model": str,
                 "action": str,
                 "duration": str,
+                "prompt": str,
+                "choices": list,
+                "timeout": str,
                 "params": dict,
             },
             AddNodeArgs,
@@ -570,13 +609,17 @@ def build_graph_tools(session: GraphSession) -> list[SessionTool]:
             "update_node",
             "Update fields on one node (only the fields you pass change; "
             "`params` replaces inputs/with wholesale; `clear` removes fields "
-            "like model/retry/timeout_seconds/edge_mode/outputs).",
+            "like model/retry/timeout_seconds/edge_mode/outputs/prompt/"
+            "choices/timeout).",
             {
                 "id": str,
                 "agent": str,
                 "model": str,
                 "action": str,
                 "duration": str,
+                "prompt": str,
+                "choices": list,
+                "timeout": str,
                 "params": dict,
                 "retry_max": int,
                 "retry_backoff_seconds": float,

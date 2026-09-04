@@ -146,6 +146,13 @@ def compile_graph(ir: WorkflowGraphArgs) -> tuple[dict[str, Any], list[str]]:
                 spec["action"] = node.action
             if node.params:
                 spec["with"] = dict(node.params)
+        elif node.kind == "human":
+            if node.prompt:
+                spec["prompt"] = node.prompt
+            if node.choices:
+                spec["choices"] = list(node.choices)
+            if node.timeout:
+                spec["timeout"] = node.timeout
         else:  # timer
             timer_count += 1
             if node.duration:
@@ -398,7 +405,12 @@ d3bs workflows are durable graphs:
   the agent's template variables; optional `model` overrides that agent's
   model for this node — same configured provider), `action` (a deterministic call from the
   action catalog; `params` are its arguments), `timer` (a `duration` like
-  30s/15m/2h/7d that parks the run durably — use timers for polling loops).
+  30s/15m/2h/7d that parks the run durably — use timers for polling loops),
+  `human` (an approval gate: `prompt` is the question shown to a person,
+  `choices` the decisions offered — defaults to approve/reject — and an
+  optional `timeout` duration after which the run auto-decides "timeout";
+  use it for approval gates before irreversible actions; routing reads
+  `$nodes.<id>.outputs.decision`).
 - Edges connect node ids; `to` may also be a terminal sentinel: done,
   failed, escalated. At least one edge must reach a terminal. An edge
   without `if` always fires. Conditions read run data:
@@ -488,8 +500,9 @@ record_workflow_graph tool. Call the tool exactly once and stop.""",
     parts.append(
         """Graph shape to record:
 - name: a lowercase slug for the workflow
-- nodes: [{id, kind: agent|action|timer, agent?, model?, action?, duration?,
-  params?, retry_max?, timeout_seconds?, edge_mode?, outputs?}]
+- nodes: [{id, kind: agent|action|timer|human, agent?, model?, action?,
+  duration?, prompt?, choices?, timeout?, params?, retry_max?,
+  timeout_seconds?, edge_mode?, outputs?}]
 - edges: [{from, to, if?, max_fires?}] — reach a terminal sentinel
 - trigger_type/trigger_provider/trigger_events/trigger_inputs/trigger_map
 - limits may be omitted (safe defaults are applied)"""

@@ -74,9 +74,22 @@ def _node(draw: st.DrawFn, node_id: str, kind: str) -> dict[str, Any]:
             node["runner"] = "builtin:validator"
         if draw(st.booleans()):
             node["needs_workspace"] = draw(st.booleans())
-    else:  # timer
+    elif kind == "timer":
         node["type"] = "timer"
         node["duration"] = f"{draw(st.integers(min_value=1, max_value=5))}s"
+    else:  # human
+        node["type"] = "human"
+        if draw(st.booleans()):
+            node["prompt"] = draw(_safe_text)
+        if draw(st.booleans()):
+            node["choices"] = draw(
+                st.lists(
+                    st.sampled_from(["approve", "reject", "escalate", "hold"]),
+                    min_size=1, max_size=4, unique=True,
+                )
+            )
+        if draw(st.booleans()):
+            node["timeout"] = f"{draw(st.integers(min_value=1, max_value=5))}s"
     if draw(st.booleans()):
         node["edge_mode"] = draw(st.sampled_from(["all", "first"]))
     return node
@@ -85,7 +98,11 @@ def _node(draw: st.DrawFn, node_id: str, kind: str) -> dict[str, Any]:
 @st.composite
 def _workflow_doc_raw(draw: st.DrawFn) -> dict[str, Any]:
     n = draw(st.integers(min_value=1, max_value=4))
-    kinds = draw(st.lists(st.sampled_from(["action", "agent", "timer"]), min_size=n, max_size=n))
+    kinds = draw(
+        st.lists(
+            st.sampled_from(["action", "agent", "timer", "human"]), min_size=n, max_size=n
+        )
+    )
     ids = [f"n{i}" for i in range(n)]
     nodes = [draw(_node(ids[i], kinds[i])) for i in range(n)]
     edges = [{"from": ids[i], "to": ids[i + 1]} for i in range(n - 1)]

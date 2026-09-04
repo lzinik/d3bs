@@ -85,6 +85,41 @@ def test_add_node_agent_happy_and_catalog_error() -> None:
     assert "sentinel" in msg
 
 
+def test_add_node_human_kind_and_update_fields() -> None:
+    s = _session()
+    from d3bs.core.builder_chat import AddNodeArgs, UpdateNodeArgs
+
+    msg = s.add_node(
+        AddNodeArgs(
+            id="gate", kind="human", prompt="Ship it?", choices=["approve", "reject"],
+            timeout="1h",
+        )
+    )
+    assert "Added human node 'gate'" in msg and s.changed
+    assert s.doc["nodes"][-1] == {
+        "id": "gate", "type": "human", "prompt": "Ship it?",
+        "choices": ["approve", "reject"], "timeout": "1h",
+    }
+
+    msg = s.update_node(UpdateNodeArgs(id="gate", prompt="Ship it now?"))
+    assert "prompt" in msg
+    assert s.doc["nodes"][-1]["prompt"] == "Ship it now?"
+
+    msg = s.update_node(UpdateNodeArgs(id="gate", clear=["timeout"]))
+    assert "-timeout" in msg
+    assert "timeout" not in s.doc["nodes"][-1]
+
+
+def test_add_node_human_rejects_secret_refs_in_prompt() -> None:
+    s = _session()
+    from d3bs.core.builder_chat import AddNodeArgs
+
+    msg = s.add_node(
+        AddNodeArgs(id="gate", kind="human", prompt="token is ${secret:gitlab.token}")
+    )
+    assert "not allowed" in msg and not s.changed
+
+
 def test_add_node_rejects_secret_refs() -> None:
     s = _session()
     from d3bs.core.builder_chat import AddNodeArgs

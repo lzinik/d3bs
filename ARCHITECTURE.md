@@ -124,9 +124,14 @@ edges:
 ```
 
 - **Node kinds:** `agent` (a named agent or a non-LLM `runner:`), `action`
-  (registry call with `with:` args), `timer` (`duration: ^\d+(s|m|h|d)$`).
-  Shared knobs: `retry {max, backoff_seconds}`, `timeout_seconds`,
-  `needs_workspace`, `edge_mode: all|first`, declared `outputs`.
+  (registry call with `with:` args), `timer` (`duration: ^\d+(s|m|h|d)$`),
+  `human` (PR 5.1: an approval gate — `prompt:` shown to a person,
+  `choices:` the decisions offered (1-8, default `[approve, reject]`,
+  `timeout` reserved for the engine's own unattended decision), optional
+  `timeout:` after which the run auto-decides `"timeout"` — same cap as
+  a timer's `duration:`). Shared knobs: `retry {max, backoff_seconds}`,
+  `timeout_seconds`, `needs_workspace`, `edge_mode: all|first`, declared
+  `outputs`.
 - **The action registry** (`core/workflow/builtin_actions.py`) mixes
   curated, provider-specific verbs (`git.*`, `jira.*`, `gitlab.*`,
   `repo.*`, `escalate.*`, `context.*`) with four **generic** actions —
@@ -193,6 +198,30 @@ checkpoints:
   remains but open timers exist, the run parks and `execute()` returns;
   `resume()` (or the WakeScheduler / hosted dispatch) completes due timers
   and continues.
+- **Human nodes park the run** (PR 5.1) — the same durable shape as a
+  timer: "a timer whose completion comes from a person". A `human`
+  node's `started` execution row IS its mailbox — the engine seeds
+  `outputs_json` with `{prompt, choices}` at node start
+  (`store.set_execution_outputs`, fenced); a person's decision merges
+  in via `store.submit_node_input(run_id, node_id, payload)`,
+  deliberately UNFENCED like `request_cancel` (a control-plane write
+  from the API/CLI, not a step of whichever drive currently owns the
+  run's epoch — and a parked run has no live driver to hold one), only
+  while the run is `parked` and only into the latest waiting row that
+  has no `decision` yet. `resume()` then notices the row's outputs
+  carry a `decision` and completes the node `ok` with the full mailbox
+  (`prompt`, `choices`, `decision`, `comment`, `submitted_by`,
+  `submitted_at`) as its outputs — edges route on
+  `$nodes.<id>.outputs.decision`. An optional `timeout:` sets the row's
+  `wake_at` exactly like a timer's `duration:`; if it elapses before
+  anyone decides, `resume()` completes the node `ok` with
+  `{decision: "timeout", timed_out: true, ...}` instead — but
+  `resume(force=True)` (the timer-only "fire it now" affordance) never
+  fabricates a decision, so an undecided gate stays open under `force`.
+  A human node with no `timeout:` keeps `wake_at` NULL, so
+  `refresh_run_wake`/`list_due` never wake the run for it — only an
+  actual decision (or another open timer/human-with-timeout elsewhere
+  in the graph) does.
 - **Limits are hard** — `max_node_executions` / `max_duration` /
   `max_llm_calls` (agent-backed attempts only); breach terminates the run
   `escalated` with reason `limit_breached:<which>`. `max_llm_calls` bounds

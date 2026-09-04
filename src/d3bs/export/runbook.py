@@ -170,6 +170,32 @@ def _runner_node(node: NodeSpec) -> list[str]:
     return list(procedure)
 
 
+def _human_node(node: NodeSpec) -> list[str]:
+    choices = node.choices or ["approve", "reject"]
+    choices_text = ", ".join(f"`{c}`" for c in choices)
+    prompt = node.prompt or "Approve or reject this step?"
+    lines = [
+        f"**STOP and ask the user:** {prompt}",
+        f"Offer exactly these choices: {choices_text}.",
+        "Wait for the user's actual decision — do not guess, assume, or "
+        "proceed without it.",
+        "Then record it: `checkpoint_node "
+        f"{{node_id: \"{node.id}\", status: \"ok\", outputs: {{decision: "
+        "<the chosen option>, comment: <any comment the user gave, or "
+        "omit>}}`.",
+    ]
+    if node.timeout:
+        lines.append(
+            f"If the user does not respond within {node.timeout}, record "
+            f"`checkpoint_node {{node_id: \"{node.id}\", status: \"ok\", "
+            'outputs: {decision: "timeout"}}` instead — a chat harness is '
+            "not a daemon: if you cannot genuinely wait that long, STOP and "
+            "tell the user to re-run this pack later; state persists in "
+            "`.d3bs-run.json`."
+        )
+    return lines
+
+
 def _timer_node(node: NodeSpec) -> list[str]:
     return [
         f"**Wait {node.duration}.** A chat harness is not a daemon: if you "
@@ -273,6 +299,8 @@ def build_runbook(doc: WorkflowDoc) -> str:
             parts.extend(_action_node(node))
         elif node.type == "timer":
             parts.extend(_timer_node(node))
+        elif node.type == "human":
+            parts.extend(_human_node(node))
         elif node.agent is not None:
             parts.extend(_agent_node(node))
         else:

@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -14,7 +15,7 @@ from fastapi.responses import StreamingResponse
 from ..core.workflow.store_protocol import RunRow, RunStatus, WorkflowStore
 from .auth import require_token
 from .events import SNAPSHOT_EVENT, EventBus, build_snapshot, spawn_run_task
-from .models import Execution, ResumeRequest, RunDetail, RunSummary
+from .models import Execution, InputRequest, InputResponse, ResumeRequest, RunDetail, RunSummary
 
 router = APIRouter(dependencies=[Depends(require_token)])
 
@@ -122,12 +123,15 @@ async def get_run(request: Request, run_id: str) -> RunDetail:
     run = await _get_run_or_404(request, run_id)
     if run.status == "running":
         await _load_liveness(request, [run_id])
-    counts = await _store(request).counts(run_id)
+    store = _store(request)
+    counts = await store.counts(run_id)
+    waiting = await store.waiting_inputs(run_id) if run.status == "parked" else []
     return RunDetail.from_row_detail(
         run,
         live=_is_live(request, run_id),
         counts=counts,
         redactor=request.app.state.redactor,
+        waiting=waiting,
     )
 
 
@@ -198,6 +202,97 @@ async def resume_run(
     engine = request.app.state.runtime.engine
     spawn_run_task(request.app, run_id, engine.resume(run_id, force=force))
     return {"run_id": run_id, "status": "resuming"}
+
+
+@router.post("/runs/{run_id}/input", status_code=202)
+async def submit_input(
+    request: Request, run_id: str, body: InputRequest
+) -> InputResponse:
+    """Submit a decision to a waiting human/approval node (PR 5.1) and
+    resume the run — the same web/serve split ``resume_run`` uses.
+
+    404 unknown run; 409 terminal / not parked / no waiting human node
+    / the gate was already decided (or decided by a racing request in
+    the tiny window after the checks below); 422 an unknown decision
+    for the node's own `choices`, an over-long `comment` (enforced by
+    ``InputRequest.comment``'s own ``max_length``), or ``node_id``
+    omitted while more than one node is waiting.
+    """
+    store = _store(request)
+    run = await _get_run_or_404(request, run_id)
+    if run.status in TERMINAL_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail=f"run is terminal ({run.status}); cannot submit input",
+        )
+    if run.status != "parked":
+        raise HTTPException(
+            status_code=409,
+            detail=f"run is not parked ({run.status}); no waiting human node",
+        )
+    waiting = await store.waiting_inputs(run_id)
+    if not waiting:
+        raise HTTPException(
+            status_code=409, detail="no human node is waiting for input"
+        )
+    if body.node_id is not None:
+        match = next((w for w in waiting if w.node_id == body.node_id), None)
+        if match is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"node {body.node_id!r} is not waiting for input",
+            )
+    elif len(waiting) > 1:
+        ids = sorted({w.node_id for w in waiting})
+        raise HTTPException(
+            status_code=422,
+            detail=f"node_id is required: multiple nodes waiting {ids}",
+        )
+    else:
+        match = waiting[0]
+    choices = list(match.outputs.get("choices") or [])
+    if choices and body.decision not in choices:
+        raise HTTPException(
+            status_code=422,
+            detail=f"decision {body.decision!r} is not one of {choices}",
+        )
+    payload: dict[str, Any] = {
+        "decision": body.decision,
+        "submitted_by": request.state.principal.key_id,
+        "submitted_at": datetime.now(UTC).isoformat(),
+    }
+    if body.comment is not None:
+        payload["comment"] = body.comment
+    updated = await store.submit_node_input(run_id, match.node_id, payload)
+    if updated is None:
+        # Raced to terminal/re-decided/un-parked between the checks
+        # above and this call — same shape as `cancel_run`'s own
+        # request_cancel race handling.
+        raise HTTPException(
+            status_code=409,
+            detail="could not record the decision (run no longer parked, "
+            "or the gate was already decided)",
+        )
+    node_id = match.node_id
+    if request.app.state.mode == "serve":
+        # M5: same admission gate `resume_run` applies — a parked run
+        # nudged back onto the platform credential re-checks quota here,
+        # not only at trigger time.
+        billing = getattr(request.app.state, "billing", None)
+        if billing is not None:
+            detail = await billing.managed_admission_error(
+                request.app.state.cred_store,
+                str(request.state.principal.tenant_id),
+            )
+            if detail is not None:
+                raise HTTPException(status_code=402, detail=detail)
+        await request.app.state.base_store.request_resume(run_id, force=False)
+        return InputResponse(run_id=run_id, node_id=node_id, status="resume_requested")
+    if _is_live(request, run_id):
+        raise HTTPException(status_code=409, detail="run is already being driven")
+    engine = request.app.state.runtime.engine
+    spawn_run_task(request.app, run_id, engine.resume(run_id))
+    return InputResponse(run_id=run_id, node_id=node_id, status="resuming")
 
 
 @router.post("/runs/{run_id}/cancel")

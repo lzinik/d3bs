@@ -64,8 +64,11 @@ CASES: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
     ),
     (
         "extra_forbidden_field",
-        {"nodes": [{"id": "a", "type": "action", "action": "x", "prompt": "no"}]},
-        {"node_id": "a", "field": "prompt"},
+        # PR 5.1: `prompt` is now a REAL (human-only) NodeSpec field, so it
+        # no longer exercises pydantic's own `extra="forbid"` — a genuinely
+        # unknown field name is needed for that.
+        {"nodes": [{"id": "a", "type": "action", "action": "x", "bogus_field": "no"}]},
+        {"node_id": "a", "field": "bogus_field"},
     ),
     (
         "edge_bad_endpoint",

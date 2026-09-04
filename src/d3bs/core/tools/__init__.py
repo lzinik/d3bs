@@ -460,12 +460,20 @@ class IRNode(BaseModel):
     """
 
     id: str = Field(..., min_length=1)
-    kind: Literal["agent", "action", "timer"]
+    kind: Literal["agent", "action", "timer", "human"]
     agent: str = ""
     #: agent kind only — override the named agent's model for this node.
     model: str = ""
     action: str = ""
     duration: str = ""
+    #: human kind only (PR 5.1): text shown to the approver, the
+    #: decisions offered (empty -> compiler defaults to approve/reject),
+    #: and an optional duration after which the run auto-decides
+    #: "timeout" — same shape as `duration` above, different field so a
+    #: human node's timeout is never confused with a timer's.
+    prompt: str = ""
+    choices: list[str] = Field(default_factory=list)
+    timeout: str = ""
     params: dict[str, str] = Field(default_factory=dict)
     retry_max: int | None = Field(default=None, ge=0)
     retry_backoff_seconds: float | None = Field(default=None, ge=0)

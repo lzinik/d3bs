@@ -1034,6 +1034,172 @@ async def test_park_resume_cycle_until_done() -> None:
     assert run is not None and run.status == "done" and run.wake_at is None
 
 
+# ---------------------------------------------------------------------------
+#  Human/approval nodes: park + decision routing + timeout (PR 5.1)
+# ---------------------------------------------------------------------------
+
+
+def _gate_doc(**human_overrides: Any) -> dict[str, Any]:
+    # edge_mode "first": switch semantics over the decision — otherwise
+    # the unconditional catch-all edge (below) would fire ALONGSIDE
+    # whichever decision-specific edge matched under the "all" default,
+    # racing a non-terminal sibling against an immediate terminal winner.
+    node: dict[str, Any] = {
+        "id": "gate", "type": "human", "prompt": "Ship $trigger.change?", "edge_mode": "first",
+        "outputs": ["decision"],
+    }
+    node.update(human_overrides)
+    return {
+        "workflow": "approval",
+        "nodes": [
+            node,
+            {"id": "ship", "type": "action", "action": "ship.it"},
+            {"id": "notify", "type": "action", "action": "notify.reject"},
+        ],
+        "edges": [
+            {"from": "gate", "to": "ship", "if": "$nodes.gate.outputs.decision == 'approve'"},
+            {"from": "gate", "to": "notify", "if": "$nodes.gate.outputs.decision == 'reject'"},
+            {"from": "gate", "to": "failed"},
+            {"from": "ship", "to": "done"},
+            {"from": "notify", "to": "done"},
+        ],
+        "limits": _limits(),
+    }
+
+
+async def test_human_node_parks_with_wake_at_none_when_no_timeout() -> None:
+    engine, store, registry, _, _ = _engine()
+    _register_recorder(registry, "ship.it")
+    _register_recorder(registry, "notify.reject")
+    run_id = await engine.start_run(load_workflow_doc(_gate_doc()), {"change": "c1"})
+    handle = await engine.execute(run_id)
+    assert handle.status == "parked"
+    assert handle.wake_at is None
+    run = await store.get_run(run_id)
+    assert run is not None and run.status == "parked" and run.wake_at is None
+    waiting = await store.waiting_inputs(run_id)
+    assert len(waiting) == 1
+    assert waiting[0].node_id == "gate"
+    assert waiting[0].outputs == {"prompt": "Ship c1?", "choices": ["approve", "reject"]}
+
+
+@pytest.mark.parametrize("decision,expected_node", [("approve", "ship"), ("reject", "notify")])
+async def test_human_node_decision_routes_the_matching_edge(
+    decision: str, expected_node: str
+) -> None:
+    engine, store, registry, _, _ = _engine()
+    ship_calls = _register_recorder(registry, "ship.it")
+    notify_calls = _register_recorder(registry, "notify.reject")
+    run_id = await engine.start_run(load_workflow_doc(_gate_doc()), {"change": "c1"})
+    await engine.execute(run_id)
+
+    updated = await store.submit_node_input(
+        run_id, "gate", {"decision": decision, "comment": "looks good", "submitted_by": "alice"}
+    )
+    assert updated is not None
+    assert updated.outputs["decision"] == decision
+
+    handle = await engine.resume(run_id)
+    assert handle.status == "done"
+    if expected_node == "ship":
+        assert len(ship_calls) == 1 and notify_calls == []
+    else:
+        assert len(notify_calls) == 1 and ship_calls == []
+    channels = await store.channels(run_id)
+    assert channels["gate"].status == "ok"
+    assert channels["gate"].outputs["decision"] == decision
+    assert channels["gate"].outputs["comment"] == "looks good"
+    assert channels["gate"].outputs["submitted_by"] == "alice"
+    assert channels["gate"].outputs["prompt"] == "Ship c1?"
+
+
+async def test_human_node_timeout_fires_via_list_due_and_wake_scheduler() -> None:
+    engine, store, registry, _, clock = _engine()
+    _register_recorder(registry, "ship.it")
+    notify_calls = _register_recorder(registry, "notify.reject")
+    doc = load_workflow_doc(_gate_doc(timeout="30m"))
+    run_id = await engine.start_run(doc, {"change": "c1"})
+    handle = await engine.execute(run_id)
+    assert handle.status == "parked"
+    assert handle.wake_at == clock.now() + timedelta(minutes=30)
+
+    # not yet due: nothing scheduled
+    assert await store.list_due(now=clock.now()) == []
+    clock.advance(1801)
+    due = await store.list_due(now=clock.now())
+    assert [r.run_id for r in due] == [run_id]
+
+    scheduler = WakeScheduler(store=store, engine=engine)
+    resumed = await scheduler.tick()
+    assert resumed == 1
+    run = await store.get_run(run_id)
+    # only the unconditional catch-all edge ("gate" -> failed) matches a
+    # 'timeout' decision — the doc's approve/reject conditions do not.
+    assert run is not None and run.status == "failed"
+    channels = await store.channels(run_id)
+    assert channels["gate"].outputs["decision"] == "timeout"
+    assert channels["gate"].outputs["timed_out"] is True
+    assert notify_calls == []
+
+
+async def test_human_node_resume_force_never_fabricates_a_decision() -> None:
+    """Unlike a timer (whose `force=True` treats it as due immediately,
+    see `test_resume_before_due_reparks_and_force_fires`), `force` on a
+    human node must never accelerate its `timeout:` — only genuinely
+    elapsed time may complete it, with or without `force`."""
+    engine, store, registry, _, clock = _engine()
+    _register_recorder(registry, "ship.it")
+    _register_recorder(registry, "notify.reject")
+    doc = load_workflow_doc(_gate_doc(timeout="30m"))
+    run_id = await engine.start_run(doc, {"change": "c1"})
+    await engine.execute(run_id)
+
+    # not yet due: force=True must NOT invent a decision.
+    handle = await engine.resume(run_id, force=True)
+    assert handle.status == "parked"
+    waiting = await store.waiting_inputs(run_id)
+    assert len(waiting) == 1 and "decision" not in waiting[0].outputs
+
+    # once genuinely due, resume() completes it with a timeout decision
+    # regardless of force — the timeout elapsing, not force, decides.
+    clock.advance(1801)
+    handle = await engine.resume(run_id, force=True)
+    assert handle.status == "failed"  # only the catch-all edge matches
+    channels = await store.channels(run_id)
+    assert channels["gate"].outputs["decision"] == "timeout"
+
+
+async def test_submit_node_input_refused_when_run_not_parked() -> None:
+    engine, store, registry, _, _ = _engine()
+    _register_recorder(registry, "ship.it")
+    _register_recorder(registry, "notify.reject")
+    run_id = await engine.start_run(load_workflow_doc(_gate_doc()), {"change": "c1"})
+    # Never executed: the run is still 'running', not 'parked'.
+    result = await store.submit_node_input(run_id, "gate", {"decision": "approve"})
+    assert result is None
+
+    await engine.execute(run_id)
+    ok = await store.submit_node_input(run_id, "gate", {"decision": "approve"})
+    assert ok is not None
+    # Already decided: a second submission is refused.
+    again = await store.submit_node_input(run_id, "gate", {"decision": "reject"})
+    assert again is None
+
+
+async def test_cancel_while_waiting_on_human_node() -> None:
+    engine, store, registry, _, _ = _engine()
+    _register_recorder(registry, "ship.it")
+    _register_recorder(registry, "notify.reject")
+    run_id = await engine.start_run(load_workflow_doc(_gate_doc()), {"change": "c1"})
+    handle = await engine.execute(run_id)
+    assert handle.status == "parked"
+
+    new_status = await store.request_cancel(run_id, reason="cancelled:test")
+    assert new_status == "cancelled"  # parked, no driver -> immediate
+    run = await store.get_run(run_id)
+    assert run is not None and run.status == "cancelled"
+
+
 async def test_resume_terminal_run_refused() -> None:
     engine, _, registry, _, _ = _engine()
     _register_recorder(registry, "work", result={"finished": True})
