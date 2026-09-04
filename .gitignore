@@ -24,6 +24,11 @@ pip-wheel-metadata/
 coverage.xml
 htmlcov/
 
+# scripts/builder_eval.py generated reports (--out); the committed
+# baselines live under tests/eval/baselines/ instead.
+/report.json
+/builder-eval-*.json
+
 # ---------------------------------------------------------------------------
 # Local configuration / secrets
 # ---------------------------------------------------------------------------

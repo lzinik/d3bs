@@ -1,0 +1,7 @@
+{
+  "model": "qwen2.5:3b",
+  "floor": 0.0,
+  "measured": 0.0,
+  "measured_at": "2026-09-04T03:39:40.628616+00:00",
+  "notes": "Measured locally against a real Ollama server (`d3bs.core.drivers.openai_compat.OpenAICompatDriver`, base_url http://127.0.0.1:11434/v1) at commit 574fb141ae923283543371c310ba03935587d58c: `python scripts/builder_eval.py --base-url http://127.0.0.1:11434/v1 --api-key ollama --model qwen2.5:3b`. All 20 prompts scored 0: qwen2.5:3b never produces a schema-valid `record_workflow_graph` call within `BuilderService`'s `max_iterations=4` budget for this catalog-grounded (~4200 input token) prompt — it hallucinates its own node/edge shape instead of the advertised tool schema (verified by inspecting the raw /v1/chat/completions response), and `BuilderService.generate()` has no per-round recovery for a completely-empty-outputs `StageResult` (only schema-validation errors feed the repair loop; see core/builder.py's `generate()` — reported as a secondary finding in PR 5.4, not fixed there, out of that PR's owned files). This is an honest floor, not a harness bug: it documents a real ceiling on this model for the builder's current recorder-tool complexity. Raise the floor deliberately, in its own PR, only after a change (prompt, catalog size, or the builder's repair-loop robustness) demonstrably moves the measured score."
+}
