@@ -66,8 +66,14 @@ def _underlying(cmd: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
-def test_top_level_help_lists_legacy_last_with_deprecation_note() -> None:
-    result = runner.invoke(app, ["--help"], env=_HELP_ENV)
+# 80 is the width Rich falls back to with no terminal attached (CI, a
+# pipe) and the one most terminals still default to, so the note has to
+# survive there — not only on a wide developer terminal. Asserting only
+# at 200 hid a real truncation: the row came out "... removed in" with
+# the version cut off for anyone at 80 columns.
+@pytest.mark.parametrize("columns", ["80", "200"])
+def test_top_level_help_lists_legacy_last_with_deprecation_note(columns: str) -> None:
+    result = runner.invoke(app, ["--help"], env={**_HELP_ENV, "COLUMNS": columns})
     assert result.exit_code == 0
 
     # "legacy" must be the last VISIBLE command in the rendered panel.
