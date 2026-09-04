@@ -4,6 +4,7 @@ intent rows."""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -408,3 +409,76 @@ async def test_workflow_revisions_hosted(
             await client.get("/api/workflows/pr_triage", headers=_auth(acme))
         ).json()
         assert "acme/web2" not in got["yaml"] and got["rev"] == 3
+
+
+async def test_get_run_redacts_tenant_credential(
+    serve_app: Any, two_tenants: dict[str, str]
+) -> None:
+    """M8 belt-and-braces: pins `GET /api/runs/{run_id}` (`get_run` in
+    api/runs.py) to the same tenant-scoped `_redactor_for` used by
+    `/executions` and `/channels`, instead of the process-global
+    redactor — a tenant's stored credential must be scrubbed from both
+    `doc` and `status_reason` on the read path even for a row written
+    without going through the worker's write-time scrub hook."""
+    acme = two_tenants["acme"]
+    SECRET = "opaque-jira-server-pat-does-not-match-any-pattern-333444555"
+    await serve_app.state.cred_store.set(
+        "acme", "jira.token", SECRET, accessor="test"
+    )
+
+    scoped = serve_app.state.base_store.scoped("acme")
+    run_id = "run-get-run-redact"
+    doc_json = json.dumps(
+        {"nodes": [{"id": "check", "with": {"note": f"token {SECRET} here"}}]}
+    )
+    await scoped.create_run(
+        run_id=run_id, workflow_name="wf", doc_json=doc_json, trigger={}
+    )
+    await scoped.set_run_status(
+        run_id, "failed", reason=f"run failed: token {SECRET} rejected", epoch=0
+    )
+    seq = await scoped.begin_execution(
+        run_id=run_id, node_id="check", node_kind="action", epoch=0
+    )
+    await scoped.complete_execution(
+        run_id, seq, status="failed",
+        error=f"401 from jira: token {SECRET} rejected",
+        epoch=0,
+    )
+
+    async with _client(serve_app) as client:
+        resp = await client.get(f"/api/runs/{run_id}", headers=_auth(acme))
+        assert resp.status_code == 200, resp.text
+        assert SECRET not in resp.text
+        body = resp.json()
+        assert body["status_reason"]
+        assert "rejected" in body["status_reason"]
+        assert SECRET not in json.dumps(body["doc"])
+
+        # Consistency with /executions: same tenant, same secret.
+        exec_resp = await client.get(
+            f"/api/runs/{run_id}/executions", headers=_auth(acme)
+        )
+        assert exec_resp.status_code == 200, exec_resp.text
+        assert SECRET not in exec_resp.text
+
+    # A foreign tenant (globex) has no matching credential, so its own
+    # run's SECRET-shaped value is NOT scrubbed here — proves the
+    # redactor really is tenant-scoped, same as `/executions`.
+    globex = two_tenants["globex"]
+    globex_scoped = serve_app.state.base_store.scoped("globex")
+    g_run_id = "run-get-run-globex"
+    g_doc_json = json.dumps(
+        {"nodes": [{"id": "check", "with": {"note": f"token {SECRET} here"}}]}
+    )
+    await globex_scoped.create_run(
+        run_id=g_run_id, workflow_name="wf", doc_json=g_doc_json, trigger={}
+    )
+    await globex_scoped.set_run_status(
+        g_run_id, "failed", reason=f"run failed: token {SECRET} rejected", epoch=0
+    )
+
+    async with _client(serve_app) as client:
+        resp = await client.get(f"/api/runs/{g_run_id}", headers=_auth(globex))
+        assert resp.status_code == 200, resp.text
+        assert SECRET in resp.text
