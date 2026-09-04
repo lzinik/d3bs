@@ -27,7 +27,22 @@ runner = CliRunner()
 
 # See test_cli_daemon_web.py: force a wide, colorless terminal so --help
 # text is stable across CI's narrow/non-tty runner and a wide local one.
-_HELP_ENV = {"COLUMNS": "200", "NO_COLOR": "1", "TERM": "dumb"}
+_HELP_ENV = {"COLUMNS": "200", "NO_COLOR": "1", "TERM": "dumb", "TTY_COMPATIBLE": "0"}
+
+
+@pytest.fixture(autouse=True)
+def _no_forced_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Typer computes `rich_utils.FORCE_TERMINAL` ONCE at import time
+    (True when GITHUB_ACTIONS / FORCE_COLOR / PY_COLORS is set) and passes
+    it to rich as `force_terminal`. With `TERM=dumb` in _HELP_ENV, rich
+    then reports a fixed 80x25 size and ignores COLUMNS, so on a GitHub
+    runner the commands panel is rendered at 80 columns and long help
+    strings are cut — the per-invoke env above cannot undo an import-time
+    decision. Reset the flag so rich falls back to the (non-tty) runner
+    stream and honours COLUMNS everywhere."""
+    import typer.rich_utils
+
+    monkeypatch.setattr(typer.rich_utils, "FORCE_TERMINAL", None)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
