@@ -107,14 +107,19 @@ class RunDetail(RunSummary):
         # by construction, but scrub it anyway as belt-and-braces (same
         # presentation-layer pattern as `Execution.from_row`; stored
         # values stay raw). `status_reason` is scrubbed once, by
-        # `RunSummary.from_row` below.
+        # `RunSummary.from_row` below. `trigger` is caller-supplied
+        # (webhook body / trigger inputs), so unlike `doc` it can
+        # genuinely carry a raw credential — this read-path scrub is its
+        # only presentation-layer defense.
         doc = json.loads(row.doc_json)
+        trigger = row.trigger
         if redactor is not None:
             doc, _ = redactor.scrub_payload(doc)
+            trigger, _ = redactor.scrub_payload(trigger)
         summary = RunSummary.from_row(row, live=live, redactor=redactor).model_dump()
         return cls(
             **summary,
-            trigger=row.trigger,
+            trigger=trigger,
             doc=doc,
             counts=counts,
             waiting=[
