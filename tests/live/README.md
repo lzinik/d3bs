@@ -34,6 +34,7 @@ them structurally too, on top of the opt-in guards.
 | `test_export_gemini_harness.py` | Gemini CLI (`gemini`, or `npx @google/gemini-cli`) | `GEMINI_LIVE=1` + `GEMINI_API_KEY` (an AI Studio key — Google retired the OAuth Code Assist tier this CLI used) | A handful of Gemini API calls against the key's quota. |
 | `test_export_generic_harness.py` | A ~100-line hand-rolled MCP client loop (the actual deliverable being demonstrated: any MCP-capable harness can run an exported pack), driving `qwen2.5:3b` via a local Ollama server | Needs a local Ollama server at `localhost:11434` with `qwen2.5:3b` pulled — auto-skips (`@pytest.mark.requires_ollama`) when absent; no cloud secret | Free (local inference), but needs a machine with Ollama running — not runnable as-is on a bare GitHub-hosted runner. |
 | `test_ollama_driver.py` | `OpenAICompatDriver` directly against Ollama (no export/harness involved — the Phase-2 "a real non-Anthropic model, mechanics only" exit criterion) | Same as above: local Ollama + `qwen2.5:3b`, auto-skips when absent | Free, same runner caveat as above. |
+| `test_anthropic_messages.py` | `AnthropicMessagesDriver` directly against the real Anthropic Messages API (PR 3.4 / decision #11 — the generic loop's second HTTP provider; no SDK/OAuth involved, that's the Claude harness's job) — one recorder-tool turn, one native-tool (Read) turn | `ANTHROPIC_LIVE=1` + `ANTHROPIC_API_KEY` (or `D3BS_API_KEY`); `ANTHROPIC_LIVE_MODEL` overrides the default model | A handful of `claude-sonnet-5`-class API calls. |
 | `test_export_codex_harness.py` / `test_export_gemini_harness.py` / `test_export_claude_harness.py` all also need `gh` (or `$GITHUB_TOKEN`) to look up a merged PR and let the sidecar make one real, read-only GitHub API call. | | | |
 
 `GITHUB_TOKEN` (used by every non-Ollama leg to find a merged PR and let
@@ -51,9 +52,13 @@ CLAUDE_LIVE=1 pytest tests/live/test_export_claude_harness.py -q -s
 ollama pull qwen2.5:3b   # once
 pytest tests/live/test_ollama_driver.py tests/live/test_export_generic_harness.py -q -s
 
+# The Anthropic Messages driver leg (plain HTTP, no SDK/OAuth):
+ANTHROPIC_LIVE=1 ANTHROPIC_API_KEY=... pytest tests/live/test_anthropic_messages.py -q -s
+
 # Everything with a live var set (still individually skips whatever
 # it's missing a tool/key for):
-CLAUDE_LIVE=1 CODEX_LIVE=1 GEMINI_LIVE=1 GEMINI_API_KEY=... pytest tests/live -q -s
+CLAUDE_LIVE=1 CODEX_LIVE=1 GEMINI_LIVE=1 GEMINI_API_KEY=... ANTHROPIC_LIVE=1 \
+  pytest tests/live -q -s
 ```
 
 `-s` is worth keeping — these talk to real processes and real APIs, and
@@ -64,8 +69,11 @@ diagnose a leg that hangs or times out rather than cleanly failing.
 
 `workflow_dispatch` only, from the Actions tab, with an input selecting
 which leg(s) to run (`all`, or one of `claude`/`codex`/`gemini`/
-`generic`/`ollama`). Secrets (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`,
-`GITHUB_TOKEN`) are referenced by name from repository secrets; a leg
+`generic`/`ollama`/`anthropic-messages`). Secrets (`ANTHROPIC_API_KEY`,
+`GEMINI_API_KEY`, `GITHUB_TOKEN`) are referenced by name from
+repository secrets — `anthropic-messages` reuses the same
+`ANTHROPIC_API_KEY` secret the `codex` leg's default provider already
+references, no new secret needed; a leg
 whose secret isn't configured skips itself the same way it would
 locally — the workflow does not fail because a key is absent, only if a
 leg that DID get everything it needed still fails. The Ollama-backed

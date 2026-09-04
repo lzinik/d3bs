@@ -16,8 +16,7 @@ malformed document just logs `scheduler.schedule_skip` and does not
 stop the tick, exactly like the resume pass's `WorkflowEngineError`
 handling above it.
 
-Tick-drivable for tests (`await scheduler.tick()`), mirroring the
-followup scheduler's test seam.
+Tick-drivable for tests (`await scheduler.tick()`).
 """
 
 from __future__ import annotations

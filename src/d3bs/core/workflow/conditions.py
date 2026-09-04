@@ -14,6 +14,16 @@ Bare names (skip_if style) work unchanged.
 The compile cache is a bounded LRU (the legacy `_skip_if_cache` is
 unbounded — do not copy that).
 
+PR 3.3 / decision #4: `evaluate_condition` now tries the restricted,
+dependency-free grammar in `expr.py` FIRST — the ``$``-mandatory,
+no-arithmetic subset covers every shipped condition. Anything that
+grammar rejects (an unsugared bare ref, arithmetic, a method call, a
+Jinja test like ``is defined``, …) falls back to the Jinja machinery
+below, now DEPRECATED for one release: `D3BS_CONDITIONS_STRICT=1`
+turns that fallback into a load/evaluate-time error instead, and
+`check_condition_at_load` (used by `schema.py`) surfaces a warning at
+document-load time either way. See `docs/adr/0002-condition-language.md`.
+
 M1 hardening: conditions are untrusted-ish expressions over run data (a
 ``$trigger`` payload is caller-controlled) evaluated SYNCHRONOUSLY inside
 the drive loop, so three separate gaps mattered:
@@ -45,6 +55,8 @@ for whatever the checks below don't anticipate, not the primary defense
 
 from __future__ import annotations
 
+import logging
+import os
 import re
 from collections import OrderedDict
 from typing import Any
@@ -52,9 +64,19 @@ from typing import Any
 from jinja2 import StrictUndefined, TemplateError
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
+from ..log import log_event
+from . import expr as _expr
+
+_log = logging.getLogger(__name__)
+
 _SUGAR_RE = re.compile(r"\$(trigger|nodes|run)\b")
 
 _CACHE_MAX = 256
+
+#: env var: "1" makes the Jinja fallback an ERROR (at both load-time
+#: validation and evaluate-time) instead of a deprecation warning. Off by
+#: default this release — see docs/adr/0002-condition-language.md.
+_STRICT_ENV_VAR = "D3BS_CONDITIONS_STRICT"
 
 # ----------------------------------------------------------------------
 #  Binop guards (M1) — checked BEFORE the operation runs, never after.
@@ -190,14 +212,16 @@ def compile_condition(expr: str) -> Any:
     return compiled
 
 
-def evaluate_condition(
+def _evaluate_condition_jinja(
     expr: str,
     *,
     trigger: dict[str, Any],
     nodes: dict[str, Any],
     run: dict[str, Any],
 ) -> bool:
-    """Evaluate an edge condition against the run context. Native truthiness.
+    """The pre-PR-3.3 evaluator, kept verbatim as the deprecated fallback
+    (and as the oracle the differential property tests compare the
+    restricted grammar against — see ``test_props_conditions.py``).
 
     ``nodes`` must be total over every node id in the doc (the engine
     pre-populates ``{"status": "pending", "outputs": {}, "error": None}``)
@@ -221,5 +245,139 @@ def evaluate_condition(
 
 
 def cache_info() -> tuple[int, int]:
-    """(current size, max size) — exposed for the bounded-cache test."""
+    """(current size, max size) — exposed for the bounded-cache test.
+    Covers the Jinja compile cache only; the restricted-grammar parse
+    cache (``_restricted_cache``) is a separate, equally-bounded LRU with
+    no public introspection (nothing currently needs it)."""
     return len(_cache), _CACHE_MAX
+
+
+# ----------------------------------------------------------------------
+#  PR 3.3 — restricted grammar first, Jinja as a deprecated fallback.
+# ----------------------------------------------------------------------
+
+_MISSING = object()
+#: expr string -> parsed restricted AST, or ``None`` if `expr.parse`
+#: rejects it (a cached NEGATIVE result — still saves the retokenize on
+#: every subsequent evaluation of the same non-restricted condition).
+_restricted_cache: OrderedDict[str, _expr.Expr | None] = OrderedDict()
+
+#: distinct expression strings we've already logged a fallback warning
+#: for, so a hot edge re-evaluated thousands of times in one run logs
+#: once — bounded the same way the compile caches are (authored
+#: conditions are a small, fixed set per document; this just guards
+#: against a pathological number of distinct ones across many documents).
+_warned_fallback: OrderedDict[str, None] = OrderedDict()
+
+
+def _strict_mode() -> bool:
+    return os.environ.get(_STRICT_ENV_VAR) == "1"
+
+
+def _parse_restricted(expr: str) -> _expr.Expr | None:
+    cached = _restricted_cache.get(expr, _MISSING)
+    if cached is not _MISSING:
+        _restricted_cache.move_to_end(expr)
+        return cached  # type: ignore[return-value]
+    try:
+        ast = _expr.parse(expr)
+    except _expr.ExprError:
+        ast = None
+    _restricted_cache[expr] = ast
+    if len(_restricted_cache) > _CACHE_MAX:
+        _restricted_cache.popitem(last=False)
+    return ast
+
+
+def _warn_jinja_fallback(expr: str) -> None:
+    if expr in _warned_fallback:
+        return
+    _warned_fallback[expr] = None
+    if len(_warned_fallback) > _CACHE_MAX:
+        _warned_fallback.popitem(last=False)
+    log_event(
+        _log, logging.WARNING, "condition.jinja_fallback",
+        expr=expr,
+        detail=(
+            "condition uses the deprecated Jinja fallback; will be "
+            "rejected in v0.3 — rewrite using the restricted grammar "
+            f"({_STRICT_ENV_VAR}=1 rejects it now)"
+        ),
+    )
+
+
+def _suggest_rewrite(expr: str) -> str | None:
+    """Best-effort MECHANICAL rewrite suggestion for one common
+    Jinja-only shape: the two-arg ``default(x, true)`` form (treat falsy,
+    not just undefined, as missing) has no restricted-grammar
+    equivalent, but dropping the boolean flag is a safe, literal
+    mechanical edit in the common case where callers used it out of
+    habit rather than because they needed falsy-coercion specifically.
+    Returns ``None`` when no mechanical rewrite is known — most
+    Jinja-only shapes (arithmetic, method calls, ``is`` tests) have no
+    safe one."""
+    m = re.search(r"default\(([^,()]+),\s*true\s*\)", expr)
+    if m:
+        return expr[: m.start()] + f"default({m.group(1)})" + expr[m.end() :]
+    return None
+
+
+def evaluate_condition(
+    expr: str,
+    *,
+    trigger: dict[str, Any],
+    nodes: dict[str, Any],
+    run: dict[str, Any],
+) -> bool:
+    """Evaluate an edge condition against the run context. Native truthiness.
+
+    Tries the restricted grammar (`expr.py`) first — pure, bounded, never
+    raises for a well-formed AST. Falls back to the (deprecated) Jinja
+    sandbox below for anything the restricted grammar doesn't accept;
+    ``D3BS_CONDITIONS_STRICT=1`` turns that fallback into a `ConditionError`
+    instead of silently degrading to Jinja semantics.
+    """
+    ast = _parse_restricted(expr)
+    if ast is not None:
+        return _expr.evaluate(ast, {"trigger": trigger, "nodes": nodes, "run": run})
+    _warn_jinja_fallback(expr)
+    if _strict_mode():
+        raise ConditionError(
+            f"condition {expr!r} is not valid in the restricted grammar and "
+            f"{_STRICT_ENV_VAR}=1 rejects the deprecated Jinja fallback"
+        )
+    return _evaluate_condition_jinja(expr, trigger=trigger, nodes=nodes, run=run)
+
+
+def check_condition_at_load(expr: str) -> str | None:
+    """Document-load-time check (`schema.py`'s ``if:`` validation).
+
+    Returns ``None`` when ``expr`` already parses under the restricted
+    grammar (no warning needed). Otherwise it must still compile under
+    the Jinja fallback — `ConditionError` propagates when NEITHER
+    grammar accepts it (a genuinely broken condition, exactly as before
+    PR 3.3). When only Jinja accepts it: `D3BS_CONDITIONS_STRICT=1`
+    raises `ConditionError` at load time (fail fast, don't ship a
+    doomed-to-warn document); otherwise returns a deprecation-warning
+    message, with a mechanical rewrite suggestion appended when one
+    exists (see `_suggest_rewrite`).
+    """
+    if _parse_restricted(expr) is not None:
+        return None
+    compile_condition(expr)  # raises ConditionError if neither grammar accepts it
+    if _strict_mode():
+        raise ConditionError(
+            f"condition {expr!r} only parses via the deprecated Jinja "
+            f"fallback; {_STRICT_ENV_VAR}=1 rejects it at load time"
+        )
+    msg = (
+        f"condition {expr!r} uses the deprecated Jinja fallback and will "
+        "be rejected in v0.3; rewrite using the restricted grammar "
+        "($trigger/$nodes/$run refs, ==/!=/</<=/>/>=, in/not in, and/or/"
+        "not, and filters default/lower/upper/trim/length/int/string/"
+        "startswith/endswith/contains/matches)"
+    )
+    suggestion = _suggest_rewrite(expr)
+    if suggestion:
+        msg += f"; rewrite as: {suggestion!r}"
+    return msg

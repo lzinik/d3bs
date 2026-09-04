@@ -79,3 +79,33 @@ async def test_no_platform_env_unchanged(monkeypatch: pytest.MonkeyPatch) -> Non
 async def test_anthropic_guard_intact() -> None:
     with pytest.raises(RuntimeError, match="anthropic"):
         await _resolve({"llm.provider": "anthropic"})
+
+
+async def test_claude_code_alias_also_blocked() -> None:
+    """PR 3.4: 'claude-code' is the explicit name for the same SDK
+    harness 'anthropic' aliases — the hosted refusal must catch both
+    (CLAUDE_CODE_PROVIDER_ALIASES), not just the legacy string."""
+    with pytest.raises(RuntimeError, match="claude-code"):
+        await _resolve({"llm.provider": "claude-code"})
+
+
+async def test_anthropic_messages_byo_accepted() -> None:
+    """PR 3.4 item 4: anthropic-messages is generic HTTP like
+    openai-compatible — BYO tenants may select it, no process-global
+    key involved."""
+    config, managed = await _resolve({
+        "llm.provider": "anthropic-messages",
+        "llm.api_key": "fake-tenant-anthropic-key-0123456789",
+    })
+    assert managed is False
+    assert config.llm.provider == "anthropic-messages"
+    assert config.llm.api_key == "fake-tenant-anthropic-key-0123456789"
+
+
+async def test_anthropic_messages_without_creds_falls_back_to_openai_compatible() -> None:
+    """No tenant key/base_url at all -> the existing openai-compatible
+    default path, regardless of the stored llm.provider hint (matches
+    the pre-3.4 behaviour for a bare 'llm.provider' with no credential)."""
+    config, managed = await _resolve({"llm.provider": "anthropic-messages"})
+    assert managed is False
+    assert config.llm.provider == "openai-compatible"

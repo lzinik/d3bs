@@ -77,6 +77,17 @@ SLAs.
 - Quality of the implementer's reasoning
 - Anything related to context size or repo complexity
 
+**Two runtimes, until v0.3 (2026-09-04 review, decision #2 — legacy
+freeze):** the `tier1_typo` fixture drives both `test_tier1_typo.py`
+(the frozen legacy `solve_ticket` orchestrator, `@pytest.mark.legacy`)
+and `test_tier1_workflow_parity.py` (the graph engine's `ticket_to_mr`
+workflow — the supported path). The engine test does not invoke the
+legacy orchestrator at all; it checks the engine run against the same
+fixture's `expected.json`/`baselines/tier1_typo.json` that the legacy
+test uses, so both are graded against one source of truth. The legacy
+test and its `@pytest.mark.legacy` marker are deleted at v0.3 along with
+`core.pipeline` — see `docs/legacy-pipeline.md`.
+
 ### Tier 2 — Smoke (~10 min)
 
 | Dimension | Value |

@@ -1,9 +1,17 @@
 # Followup agents — babysitting MRs to merge
 
+> **📦 ARCHIVED (2026-09-04):** superseded by the shipped `ci_babysitter`
+> workflow and its durable timer/checkpoint primitives; the
+> `core/followup/` module this doc designed is deleted as part of the
+> legacy-pipeline freeze (Phase 3 decision 2 — see
+> [`platform-roadmap.md`](../platform-roadmap.md)). Kept for the
+> original problem analysis, not as a description of any code that
+> still exists.
+>
 > **Superseded (2026-08):** this design doc predates the graph-workflow
 > engine. Its use case shipped as the durable `ci_babysitter` workflow
 > (timer parks, checkpoint/resume, budgets) — see
-> [`platform-roadmap.md`](platform-roadmap.md) and `src/d3bs/workflows/`.
+> [`platform-roadmap.md`](../platform-roadmap.md) and `src/d3bs/workflows/`.
 > Kept for the original problem analysis.
 
 ## The problem

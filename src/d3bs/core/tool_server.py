@@ -16,6 +16,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from .. import __version__
+
 # Back-compat re-exports: tests and callers import these names from here.
 from .sandbox import Sandbox
 from .toolcore import (
@@ -184,7 +186,7 @@ def build_tool_server(
             tools.append(_TOOL_FACTORIES[name](capture, sandbox))
     for extra in extra_tools or []:
         tools.append(_make_session_tool(sdk, extra))
-    server = sdk.create_sdk_mcp_server(name="d3bs", version="0.1.0", tools=tools)
+    server = sdk.create_sdk_mcp_server(name="d3bs", version=__version__, tools=tools)
     return {"d3bs": server}, server
 
 

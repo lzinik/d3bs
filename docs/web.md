@@ -238,10 +238,11 @@ requests (the dogfood tradition):
   (fromDoc/toDoc mapping + canvas), `components/editor/inspector/*`
   (typed node forms + workflow settings), `CopilotPanel.tsx`, the
   agents pages under `app/app/agents/`.
-- Known v0 gaps, deliberately deferred: no run cancel/stop endpoint
-  (kill `d3bs web` or mark the row; runs stay resumable), no hot
-  connector reload (restart applies), single-user auth. (Trigger
-  inputs became schema-aware with the typed-inspector overhaul.)
+- Known v0 gaps, deliberately deferred: no hot connector reload
+  (restart applies), single-user auth (no RBAC — see "Auth" above).
+  (Trigger inputs became schema-aware with the typed-inspector
+  overhaul; run cancel shipped after this list was written — see
+  "Cancelling a run" above.)
 
 ## Addendum (2026-08-26): agents + AI authoring
 

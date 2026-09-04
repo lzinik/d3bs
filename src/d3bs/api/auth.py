@@ -100,10 +100,8 @@ async def _verify_serve_token(request: Request, token: str) -> Principal:
     if hit is not None and hit[1] > now:
         return hit[0]
 
-    from ..hosted.tenants import verify_token
-
-    pool = await request.app.state.base_store._pool()
-    verified = await verify_token(pool, token)
+    directory = request.app.state.tenant_directory
+    verified = await directory.verify_token(token)
     if verified is None:
         # A stale cache entry for a token that just failed verification
         # (revoked between requests, in-process) must not resurrect a

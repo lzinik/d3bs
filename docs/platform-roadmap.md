@@ -1,13 +1,46 @@
 # d3bs — graph workflow platform: architecture & roadmap
 
 > **Status:** direction approved 2026-08-24. Supersedes
-> [`cloud-saas-roadmap.md`](cloud-saas-roadmap.md) (June 2026) — that doc's
-> premise ("we own the model, Bedrock under our account, no user AI keys") is
-> **reversed** here; its multi-tenancy mechanics remain valid and are imported
-> by Phase 5.
+> [`archive/cloud-saas-roadmap.md`](archive/cloud-saas-roadmap.md) (June 2026,
+> archived 2026-09-04) — that doc's premise ("we own the model, Bedrock under
+> our account, no user AI keys") is **reversed** here; its multi-tenancy
+> mechanics remain valid and are imported by Phase 5.
 > **Audience:** maintainers.
 > **Companion:** [`ARCHITECTURE.md`](../ARCHITECTURE.md) describes the current
-> (v0.1) single-pipeline engine that this plan generalizes.
+> (v0.1) single-pipeline engine that this plan generalizes. See
+> [`adr/0001-delivery-mode.md`](adr/0001-delivery-mode.md) for the
+> 2026-09-04 decision that hosted (Phase 5, below) ships as a private
+> beta, not a GA-equal delivery mode.
+
+## Status (2026-09-04)
+
+Every roadmap phase below (§11) shipped code — Phase 5, "Later", and "AI
+authoring" already carry an inline ✅ in that table; Phases 0-4 predate
+that convention but are equally shipped. This table is the "what
+actually landed, and under what name" cross-reference against the
+sections below — see
+[`CHANGELOG.md`](../CHANGELOG.md) for the full feature list per PR.
+
+| Roadmap section | Status | Landed as (PRs) |
+| --- | --- | --- |
+| §11 Phase 0 — restart housekeeping | shipped | this doc's own Phase 0 row names "PR #2" + "dependabot #3" directly |
+| §11 Phase 1 — schema + engine core | shipped | durable graph engine, checkpoint/resume, timer/watch — see §3-§5 above and `ARCHITECTURE.md` |
+| §11 Phase 2 — driver neutrality | shipped | generic driver + `ClaudeSdkDriver` adapter behind the `Driver` interface, no-vendor-SDK-in-core CI check |
+| §11 Phase 3 — export v1 (neutral pack) | shipped | `d3bs-runtime` sidecar, runbook + agent cards + MCP config (Claude Code + generic driver verified live); Codex/Gemini registration bugs found and fixed, both verified live (d3bs #43, web #27) — see `docs/export.md`'s harness matrix |
+| §11 Phase 4 — web v0 | shipped | dashboard, run monitor, workflow CRUD, React Flow visual editor — see `docs/web.md` |
+| §11 Phase 5 — hosted multi-tenant | shipped, **private beta** (see [`adr/0001-delivery-mode.md`](adr/0001-delivery-mode.md)) | Postgres backend, per-tenant creds/webhooks, human/approval nodes, cron triggers, named tokens, workflow revisions (d3bs #78-#85, web #35) |
+| §11 "Later" — options, not pillars | partial | managed-inference billing v1 shipped (d3bs #42); RAG v1, pgvector with lexical fallback, shipped (d3bs #41); more Layer-2 export renderers (Codex, Gemini) shipped (d3bs #43, web #27) |
+| §11 "AI authoring" — post-roadmap pillar | shipped | builder v1 (describe → plan → generate → repair) + canvas copilot + AI-drafted agent instructions (roughly d3bs #27-#40, web #13-#20 — see `CHANGELOG.md`'s Added section for the full list) |
+| Security & durability remediation (not on this roadmap; see `tasks/todo.md`) | shipped | Phase 0-2 review remediation, d3bs #45-#70, web #31/#33 — host-RCE closure, secrets/trust boundaries, owner-epoch fencing, durable cancel |
+| Operational fundamentals (ditto) | shipped | Phase 4 review remediation, d3bs #71-#77, web #34 — supply chain, release workflow, observability, quality ratchet |
+| New capability (ditto) | shipped | Phase 5 review remediation, d3bs #78-#85, web #35 — human nodes, cron, generic actions, revisions, tokens, sidecar graph-awareness |
+| Legacy pipeline (§10, `core/followup/` row) | **being frozen now, deleted at v0.3** (Phase 3 decision 2) | `core/followup/` deletion + `d3bs legacy` CLI group — PR 3.1, not yet merged as of this doc's last edit |
+| Condition language (§3, "same sandboxed-Jinja expression discipline") | **being replaced** (Phase 3 decision 4) | in-house restricted AST, Jinja accepted one release behind a deprecation warning — PR 3.3, not yet merged; ADR [`0002`](adr/0002-condition-language.md) |
+| Executor / driver convergence (§5) | **ADR only, no code change** (Phase 3 decisions 3 & 5) | in-house interpreter and generic-loop reference runtime both kept as-is; ADRs [`0003`](adr/0003-driver-convergence.md) / [`0004`](adr/0004-hosted-executor.md) name the trigger for a future switch — PR 3.4 / PR 3.5, not yet merged |
+
+"Dropped" does not appear above because nothing on this roadmap has been
+dropped — Phase 3's decisions (see the ADR log) freeze or replace pieces
+of the *legacy* pre-platform pipeline, not the platform roadmap itself.
 
 ---
 

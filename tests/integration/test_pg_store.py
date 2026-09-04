@@ -249,3 +249,18 @@ async def test_claim_due_schedules_scoped_store_only_sees_own_tenant(
     root_claimed = await root.claim_due_schedules(now=far_future, limit=10)
     assert [r.workflow_name for r in root_claimed] == ["wf"]
     assert root_claimed[0].tenant_id == "acme"
+
+
+async def test_postgres_store_implements_workflow_store(pg_store) -> None:  # type: ignore[no-untyped-def]
+    """PR 3.5: ``@runtime_checkable`` structural checks (method names
+    only — real signature checking is mypy's job) that
+    ``PostgresWorkflowStore`` satisfies ``WorkflowStore`` AND the new
+    ``TenantDirectory``/``ClaimableStore`` Protocols api/*.py now uses
+    instead of a raw pool (see ``core/workflow/store_protocol.py``'s
+    module docstring and ``test_workflow_import_clean.
+    py::test_api_no_asyncpg_or_pool_tokens``)."""
+    from d3bs.core.workflow.store_protocol import ClaimableStore, TenantDirectory, WorkflowStore
+
+    assert isinstance(pg_store, WorkflowStore)
+    assert isinstance(pg_store, TenantDirectory)
+    assert isinstance(pg_store, ClaimableStore)

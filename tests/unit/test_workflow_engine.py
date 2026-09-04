@@ -2043,7 +2043,80 @@ async def test_plain_with_args_unaffected_by_secret_resolution() -> None:
     assert calls == [{"branch": "d3bs/T-1", "plain": "hello"}]
 
 
-def test_bind_ref_regex_mirrors_secret_ref_and_env_pattern() -> None:
+def _secrets_doc(with_: dict[str, Any], secrets: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "workflow": "secrets_block",
+        "secrets": secrets,
+        "nodes": [{"id": "a", "type": "action", "action": "x.a", "with": with_}],
+        "edges": [{"from": "a", "to": "done"}],
+        "limits": _limits(),
+    }
+
+
+async def test_secrets_block_name_resolves_via_declared_secret_key() -> None:
+    """`$secrets.NAME` (PR 3.3 / decision #4) resolves through the SAME
+    bind-time resolver path `${secret:KEY}` uses — the action sees the
+    RESOLVED value, keyed off the doc's own secrets: declaration."""
+
+    async def resolver(kind: str, key: str) -> str:
+        assert kind == "secret" and key == "gitlab_token"
+        return FAKE_SECRET
+
+    engine, store, registry, _, _ = _engine(secret_resolver=resolver)
+    calls = _register_recorder(registry, "x.a")
+    doc = load_workflow_doc(
+        _secrets_doc(
+            {"token": "$secrets.GITLAB_TOKEN"},
+            {"GITLAB_TOKEN": {"secret": "gitlab_token"}},
+        )
+    )
+    run_id, handle = await _run(engine, doc.model_dump(by_alias=True))
+    assert handle.status == "done"
+    assert calls == [{"token": FAKE_SECRET}]
+
+
+async def test_secrets_block_name_resolves_via_declared_env_var() -> None:
+    async def resolver(kind: str, key: str) -> str:
+        assert kind == "env" and key == "API_HOST"
+        return "example.com"
+
+    engine, store, registry, _, _ = _engine(secret_resolver=resolver)
+    calls = _register_recorder(registry, "x.a")
+    doc = load_workflow_doc(
+        _secrets_doc(
+            {"host": "$secrets.API_HOST"},
+            {"API_HOST": {"env": "API_HOST"}},
+        )
+    )
+    run_id, handle = await _run(engine, doc.model_dump(by_alias=True))
+    assert handle.status == "done"
+    assert calls == [{"host": "example.com"}]
+
+
+async def test_secrets_block_value_never_reaches_doc_json_or_outputs() -> None:
+    async def resolver(kind: str, key: str) -> str:
+        return FAKE_SECRET
+
+    engine, store, registry, _, _ = _engine(secret_resolver=resolver)
+    _register_recorder(registry, "x.a", result={"echoed": "ok"})
+    doc = load_workflow_doc(
+        _secrets_doc({"token": "$secrets.GITLAB_TOKEN"}, {"GITLAB_TOKEN": {"secret": "gitlab_token"}})
+    )
+    run_id, handle = await _run(engine, doc.model_dump(by_alias=True))
+    assert handle.status == "done"
+
+    row = await store.get_run(run_id)
+    assert FAKE_SECRET not in row.doc_json
+    assert "$secrets.GITLAB_TOKEN" in row.doc_json
+
+    execs = await store.list_executions(run_id)
+    assert execs, "expected at least one execution row"
+    for e in execs:
+        assert FAKE_SECRET not in str(e.outputs)
+        assert FAKE_SECRET not in str(e.error or "")
+
+
+async def test_bind_ref_regex_mirrors_secret_ref_and_env_pattern() -> None:
     """Kept in sync (per _BIND_REF_RE's docstring) with the two source
     patterns it mirrors: any string either matches, this one matches
     too, with the SAME captured key/name/default."""
