@@ -24,6 +24,7 @@ import io
 import os
 import tempfile
 import zipfile
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -293,6 +294,7 @@ async def get_workflow(request: Request, name: str) -> dict[str, Any]:
             "warnings": warnings,
             "webhook_url": webhook_url,
             "rev": stored.rev,
+            "schedule": await _schedule_json(request, name),
         }
     if name in BUILTIN_WORKFLOWS:
         doc = load_workflow(name)
@@ -304,6 +306,7 @@ async def get_workflow(request: Request, name: str) -> dict[str, Any]:
             "layout": None,
             "warnings": [],
             "rev": None,
+            "schedule": None,
         }
     raise HTTPException(status_code=404, detail=f"unknown workflow {name!r}")
 
@@ -359,6 +362,21 @@ async def _validate_for_store(
     return doc, warnings
 
 
+async def _schedule_json(request: Request, name: str) -> dict[str, Any] | None:
+    """``schedule`` field for ``GET /api/workflows/{name}`` — None unless
+    ``name`` has a synced ``schedule`` trigger binding."""
+    sched = await _store(request).get_schedule(name)
+    if sched is None:
+        return None
+    return {
+        "cron": sched.cron,
+        "timezone": sched.timezone,
+        "next_fire_at": sched.next_fire_at.isoformat() if sched.next_fire_at else None,
+        "last_fired_at": sched.last_fired_at.isoformat() if sched.last_fired_at else None,
+        "last_run_id": sched.last_run_id,
+    }
+
+
 @router.put("/workflows/{name}")
 async def put_workflow(
     request: Request, name: str, body: PutWorkflowRequest
@@ -373,9 +391,31 @@ async def put_workflow(
     rev = await _store(request).put_workflow(
         name, body.yaml, layout=body.layout, created_by=principal.key_id, message=body.message
     )
+    # PR 5.2: mode-agnostic (unlike webhook binding below, which is
+    # serve-only raw SQL) — `_store(request)` is already the right
+    # store for either mode (SQLite in web mode, tenant-scoped Postgres
+    # in serve mode), and `sync_schedule`/`delete_schedule` are full
+    # Protocol methods on both backends.
+    await _sync_schedule(request, name, doc)
     if _serve_mode(request):
         await _sync_webhook_binding(request, name, doc)
     return {"name": name, "warnings": warnings, "rev": rev}
+
+
+async def _sync_schedule(request: Request, name: str, doc: WorkflowDoc) -> None:
+    """Keep the ``workflow_schedules`` projection consistent with the
+    stored doc — sync when the trigger is ``schedule``, delete any
+    stale binding otherwise (a doc edited away from ``schedule`` must
+    not keep firing)."""
+    store = _store(request)
+    if doc.trigger.type == "schedule":
+        assert doc.trigger.cron is not None  # schema.py guarantees this
+        await store.sync_schedule(
+            name, cron=doc.trigger.cron, timezone=doc.trigger.timezone,
+            now=datetime.now(UTC),
+        )
+    else:
+        await store.delete_schedule(name)
 
 
 async def _sync_webhook_binding(request: Request, name: str, doc: WorkflowDoc) -> None:

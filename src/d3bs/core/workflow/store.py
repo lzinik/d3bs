@@ -49,8 +49,15 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 _log = logging.getLogger(__name__)
+
+# PR 5.2: `sync_schedule`/`claim_due_schedules` compute `next_fire_at`
+# from the cron expression themselves (never trust a caller-supplied
+# value) — no cycle: cron.py imports neither this module nor
+# store_protocol.
+from .cron import CronError, next_after, parse_cron  # noqa: E402
 
 # StaleOwnerError lives on the engine (a WorkflowEngineError subclass —
 # see engine.py's docstring for why); the store raises it, the engine
@@ -76,6 +83,7 @@ from .store_protocol import (  # noqa: E402
     RevisionRow,
     RunRow,
     RunStatus,
+    ScheduleRow,
     StoreClosedError,
     WorkflowRow,
     parse_dt,
@@ -90,6 +98,7 @@ __all__ = [
     "RevisionRow",
     "RunRow",
     "RunStatus",
+    "ScheduleRow",
     "SqliteWorkflowStore",
     "StoreClosedError",
     "WorkflowRow",
@@ -97,19 +106,13 @@ __all__ = [
     "default_db_path",
 ]
 
-#: NUMBERING NOTE (PR 5.5, temporary — resolve at rebase per this PR's
-#: brief): the plan pre-assigns this migration slot 9, reserving 8 for
-#: PR 5.2's cron-trigger schedule DDL (nominal merge order: 5.2 before
-#: 5.5). At the time this was authored, origin/main's latest landed
-#: SQLite version was still 7 (5.2 had not merged into this branch) —
-#: per the repo's "whichever PR merges later renumbers" rule for
-#: concurrent worktree agents (see ``_apply_migration_v7``'s hosted
-#: sibling, ``hosted/migrations/_0007_drop_edge_fires_json.py``, for
-#: the same situation worked out in practice), this migration claims
-#: the next CONTIGUOUS slot, 8, so this branch's own migration chain
-#: and test suite stay green in isolation. If 5.2 lands first at actual
-#: merge time, this file (or 5.2's) must be renumbered.
-_SCHEMA_VERSION = 8
+#: v8 = PR 5.5's workflow document revisions (`workflows.rev` +
+#: `workflow_revisions`); v9 = PR 5.2's `schedule` trigger binding
+#: (`workflow_schedules`) — renumbered from a nominally-earlier slot
+#: to 9 at rebase, since 5.5 merged into origin/main first (this
+#: repo's "whichever PR merges later renumbers" rule for concurrent
+#: worktree agents).
+_SCHEMA_VERSION = 9
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS workflow_runs (
@@ -224,6 +227,25 @@ CREATE TABLE IF NOT EXISTS edge_fires (
     epoch              INTEGER NOT NULL,
     PRIMARY KEY (run_id, from_execution_seq, edge_index)
 );
+
+-- v9/5.2: the `schedule` trigger's binding — one row per workflow
+-- (single-tenant here; the hosted Postgres backend keys on
+-- (tenant_id, workflow_name) instead — see _0009_workflow_schedules).
+-- `next_fire_at` is the sole scheduling signal the WakeScheduler's
+-- schedule pass polls (`claim_due_schedules`); `enabled` is reserved
+-- for a future pause/resume toggle (always 1 today).
+CREATE TABLE IF NOT EXISTS workflow_schedules (
+    workflow_name   TEXT PRIMARY KEY,
+    cron            TEXT NOT NULL,
+    timezone        TEXT NOT NULL,
+    next_fire_at    TEXT,
+    last_fired_at   TEXT,
+    last_run_id     TEXT,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    updated_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wf_schedules_next_fire
+    ON workflow_schedules (next_fire_at) WHERE next_fire_at IS NOT NULL;
 """
 
 _MIGRATION_V2 = """
@@ -275,6 +297,26 @@ CREATE TABLE IF NOT EXISTS edge_fires (
     epoch              INTEGER NOT NULL,
     PRIMARY KEY (run_id, from_execution_seq, edge_index)
 );
+"""
+
+
+_MIGRATION_V9 = """
+-- v9/5.2: the `schedule` trigger's binding — see `_SCHEMA` above for
+-- the column-by-column rationale (identical DDL; this is the
+-- migrated-database path for an EXISTING database that predates PR
+-- 5.2).
+CREATE TABLE IF NOT EXISTS workflow_schedules (
+    workflow_name   TEXT PRIMARY KEY,
+    cron            TEXT NOT NULL,
+    timezone        TEXT NOT NULL,
+    next_fire_at    TEXT,
+    last_fired_at   TEXT,
+    last_run_id     TEXT,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    updated_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wf_schedules_next_fire
+    ON workflow_schedules (next_fire_at) WHERE next_fire_at IS NOT NULL;
 """
 
 
@@ -421,6 +463,11 @@ def _apply_migration_v8(conn: sqlite3.Connection) -> None:
     )
 
 
+def _apply_migration_v9(conn: sqlite3.Connection) -> None:
+    """v9/5.2: the `schedule` trigger binding table — see `_MIGRATION_V9`."""
+    conn.executescript(_MIGRATION_V9)
+
+
 #: Applied in order, starting from ``version + 1``, to bring an
 #: existing database up to ``_SCHEMA_VERSION`` — see
 #: ``SqliteWorkflowStore._migrate``. A NEW schema change always adds a
@@ -442,6 +489,7 @@ _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     6: _apply_migration_v6,
     7: _apply_migration_v7,
     8: _apply_migration_v8,
+    9: _apply_migration_v9,
 }
 
 
@@ -537,6 +585,19 @@ def _revisions_keep() -> int:
     except ValueError:
         n = 200
     return max(1, n)
+
+
+def _schedule_from_row(row: sqlite3.Row) -> ScheduleRow:
+    return ScheduleRow(
+        workflow_name=row["workflow_name"],
+        cron=row["cron"],
+        timezone=row["timezone"],
+        next_fire_at=_dt(row["next_fire_at"]),
+        last_fired_at=_dt(row["last_fired_at"]),
+        last_run_id=row["last_run_id"],
+        enabled=bool(row["enabled"]),
+        updated_at=datetime.fromisoformat(row["updated_at"]),
+    )
 
 
 def _check_epoch(conn: sqlite3.Connection, run_id: str, epoch: int) -> None:
@@ -1530,8 +1591,61 @@ class SqliteWorkflowStore:
         connection — see ``_ensure_conn``)."""
 
         def _do() -> bool:
+            conn = self._ensure_conn()
+            cur = conn.execute("DELETE FROM workflows WHERE name = ?", (name,))
+            # PR 5.2: a deleted workflow's schedule binding, if any, must
+            # not keep firing into a doc that no longer exists.
+            conn.execute("DELETE FROM workflow_schedules WHERE workflow_name = ?", (name,))
+            return cur.rowcount > 0
+
+        return await self._run_locked(_do)
+
+    # ------------------------------------------------------------------
+    #  Schedule trigger bindings (web CRUD, schema v8, PR 5.2)
+    # ------------------------------------------------------------------
+
+    async def sync_schedule(
+        self, name: str, *, cron: str, timezone: str, now: datetime
+    ) -> ScheduleRow:
+        def _do() -> ScheduleRow:
+            conn = self._ensure_conn()
+            now_iso = now.isoformat()
+            # Always computed — used only when the row is new or its
+            # cron/timezone actually changed (the CASE below keeps the
+            # existing value otherwise); raises CronError/ZoneInfo's own
+            # error for a malformed cron/timezone (schema.py already
+            # validated both at document-load time, so this is a
+            # belt-and-braces guard, not the primary check).
+            next_fire = next_after(parse_cron(cron), now, ZoneInfo(timezone))
+            conn.execute(
+                "INSERT INTO workflow_schedules"
+                " (workflow_name, cron, timezone, next_fire_at, enabled, updated_at)"
+                " VALUES (?, ?, ?, ?, 1, ?)"
+                " ON CONFLICT(workflow_name) DO UPDATE SET"
+                "   cron = excluded.cron,"
+                "   timezone = excluded.timezone,"
+                "   next_fire_at = CASE"
+                "     WHEN workflow_schedules.cron = excluded.cron"
+                "      AND workflow_schedules.timezone = excluded.timezone"
+                "     THEN workflow_schedules.next_fire_at"
+                "     ELSE excluded.next_fire_at"
+                "   END,"
+                "   enabled = 1,"
+                "   updated_at = excluded.updated_at",
+                (name, cron, timezone, next_fire.isoformat(), now_iso),
+            )
+            row = conn.execute(
+                "SELECT * FROM workflow_schedules WHERE workflow_name = ?", (name,)
+            ).fetchone()
+            assert row is not None
+            return _schedule_from_row(row)
+
+        return await self._run_locked(_do)
+
+    async def delete_schedule(self, name: str) -> bool:
+        def _do() -> bool:
             cur = self._ensure_conn().execute(
-                "DELETE FROM workflows WHERE name = ?", (name,)
+                "DELETE FROM workflow_schedules WHERE workflow_name = ?", (name,)
             )
             return cur.rowcount > 0
 
@@ -1571,6 +1685,76 @@ class SqliteWorkflowStore:
             return _revision_from_row(row, with_yaml=True) if row is not None else None
 
         return await self._run_locked(_do)
+
+    async def get_schedule(self, name: str) -> ScheduleRow | None:
+        def _do() -> ScheduleRow | None:
+            row = (
+                self._ensure_conn()
+                .execute("SELECT * FROM workflow_schedules WHERE workflow_name = ?", (name,))
+                .fetchone()
+            )
+            return _schedule_from_row(row) if row is not None else None
+
+        return await self._run_locked(_do)
+
+    async def list_schedules(self) -> list[ScheduleRow]:
+        def _do() -> list[ScheduleRow]:
+            rows = (
+                self._ensure_conn()
+                .execute("SELECT * FROM workflow_schedules ORDER BY workflow_name ASC")
+                .fetchall()
+            )
+            return [_schedule_from_row(r) for r in rows]
+
+        return await self._run_locked(_do)
+
+    async def claim_due_schedules(self, *, now: datetime, limit: int) -> list[ScheduleRow]:
+        def _do() -> list[ScheduleRow]:
+            conn = self._ensure_conn()
+            now_iso = now.isoformat()
+            due = conn.execute(
+                "SELECT * FROM workflow_schedules WHERE enabled = 1"
+                " AND next_fire_at IS NOT NULL AND next_fire_at <= ?"
+                " ORDER BY next_fire_at ASC LIMIT ?",
+                (now_iso, limit),
+            ).fetchall()
+            claimed: list[ScheduleRow] = []
+            for row in due:
+                try:
+                    new_next = next_after(
+                        parse_cron(row["cron"]), now, ZoneInfo(row["timezone"])
+                    )
+                except CronError:
+                    # A stored cron that no longer parses (shouldn't
+                    # happen — schema.py validates at PUT time — but
+                    # never let one bad row wedge the whole claim pass).
+                    continue
+                cur = conn.execute(
+                    "UPDATE workflow_schedules SET next_fire_at = ?, last_fired_at = ?,"
+                    " updated_at = ? WHERE workflow_name = ? AND next_fire_at = ?",
+                    (new_next.isoformat(), now_iso, now_iso, row["workflow_name"], row["next_fire_at"]),
+                )
+                if cur.rowcount == 0:
+                    continue  # lost the CAS race (defensive; single-lock SQLite never actually does)
+                updated = conn.execute(
+                    "SELECT * FROM workflow_schedules WHERE workflow_name = ?",
+                    (row["workflow_name"],),
+                ).fetchone()
+                assert updated is not None
+                claimed.append(_schedule_from_row(updated))
+            return claimed
+
+        return await self._run_locked(_do)
+
+    async def mark_schedule_run(self, name: str, run_id: str) -> None:
+        def _do() -> None:
+            self._ensure_conn().execute(
+                "UPDATE workflow_schedules SET last_run_id = ?, updated_at = ?"
+                " WHERE workflow_name = ?",
+                (run_id, _now(), name),
+            )
+
+        await self._run_locked(_do)
 
     # ------------------------------------------------------------------
     #  Stored agents (web CRUD, schema v3)

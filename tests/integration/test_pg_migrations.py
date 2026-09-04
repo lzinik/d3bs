@@ -253,6 +253,11 @@ async def test_fresh_db_gets_baseline_and_latest_version(pg_dsn: str) -> None:
             " WHERE table_name = 'workflow_runs' AND column_name = 'edge_fires_json'"
         )
         assert col is None
+        # 0008's table (the `schedule` trigger binding, PR 5.2) exists.
+        assert (
+            await pool.fetchval("SELECT to_regclass('public.workflow_schedules')")
+            == "workflow_schedules"
+        )
     finally:
         await pool.close()
 

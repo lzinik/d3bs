@@ -38,7 +38,7 @@ import logging
 import os
 import secrets as pysecrets
 import socket
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..api.events import EventBus, RunEventHandler, current_run_id, current_tenant_id
@@ -46,9 +46,12 @@ from ..core import telemetry
 from ..core.config import resolve_master_keys, resolve_tenant_max_concurrent_runs
 from ..core.log import log_event, register_known_secrets
 from ..core.secret_scrubber import SecretRedactor
+from ..core.workflow.schema import WorkflowValidationError, load_workflow_yaml_text
+from ..core.workflow.store_protocol import ScheduleRow
 from ..core.workflow.work_queue import QueueEvent
 from ..tenant_runtime import build_tenant_runtime
-from .dispatch import DispatchError, dispatch_event
+from .billing import BillingService
+from .dispatch import DispatchError, create_leased_run, dispatch_event
 from .lease import (
     DEFAULT_GRACE,
     DEFAULT_LEASE,
@@ -471,13 +474,90 @@ class HostedWorker:
             )
             for claimed in runs:
                 asyncio.create_task(self._drive_resume(claimed))
+            free -= len(runs)
+        # PR 5.2: `schedule` trigger fires — respecting whatever capacity
+        # events/runs claiming above left. Claiming a due schedule
+        # atomically advances its `next_fire_at` (the store's CAS) EVEN
+        # IF this worker then declines to actually create a run (no
+        # capacity this tick, admission refused) — so a schedule never
+        # double-fires and never catches up in a storm; an unclaimed
+        # due schedule (free==0) just waits for a later tick, its
+        # `next_fire_at` untouched.
+        schedules_fired = 0
+        if free:
+            due_schedules = await self._store.claim_due_schedules(
+                now=datetime.now(UTC), limit=free
+            )
+            for sched in due_schedules:
+                if await self._fire_schedule(sched):
+                    schedules_fired += 1
         with contextlib.suppress(Exception):
             deferred = await count_tenant_cap_deferrals(
                 self._pool, default_max_concurrent_runs=default_cap
             )
             if deferred:
                 telemetry.counter("d3bs_tenant_cap_deferrals_total").add(deferred)
-        return {"reaped": len(reaped), "events": len(events), "runs": len(runs)}
+        return {
+            "reaped": len(reaped), "events": len(events), "runs": len(runs),
+            "schedules": schedules_fired,
+        }
+
+    async def _fire_schedule(self, sched: ScheduleRow) -> bool:
+        """Resolve + admit + start ONE claimed due schedule.
+
+        The new run is created 'parked'-and-claimable (``start_parked=
+        True``, no lease stamped) rather than driven immediately — it
+        joins the pool ``claim_due_runs`` picks up (this tick's later
+        pass, or a future one), the same as any other webhook- or
+        API-triggered run. Returns True iff a run was actually started
+        (for the `schedules` tick counter) — a missing/invalid document
+        or a refused admission just logs and returns False; the
+        schedule itself is NOT disabled (`enabled` stays true) so it
+        fires again at its next scheduled time.
+        """
+        assert self._cred_store is not None
+        scoped = self._store.scoped(sched.tenant_id)
+        stored = await scoped.get_workflow(sched.workflow_name)
+        if stored is None:
+            log_event(
+                _log, logging.WARNING, "worker.schedule_skip",
+                tenant_id=sched.tenant_id, workflow=sched.workflow_name,
+                error="workflow no longer stored",
+            )
+            return False
+        try:
+            doc = load_workflow_yaml_text(stored.yaml)
+        except WorkflowValidationError as exc:
+            log_event(
+                _log, logging.WARNING, "worker.schedule_skip",
+                tenant_id=sched.tenant_id, workflow=sched.workflow_name, error=str(exc),
+            )
+            return False
+        if doc.trigger.type != "schedule":
+            log_event(
+                _log, logging.WARNING, "worker.schedule_skip",
+                tenant_id=sched.tenant_id, workflow=sched.workflow_name,
+                error="trigger is no longer type: schedule",
+            )
+            return False
+        billing = BillingService(self._pool)
+        detail = await billing.managed_admission_error(self._cred_store, sched.tenant_id)
+        if detail is not None:
+            log_event(
+                _log, logging.INFO, "worker.schedule_deferred",
+                tenant_id=sched.tenant_id, workflow=sched.workflow_name, detail=detail,
+            )
+            return False
+        run_id = await create_leased_run(
+            scoped, doc, doc.trigger.defaults(), start_parked=True
+        )
+        await scoped.mark_schedule_run(sched.workflow_name, run_id)
+        telemetry.counter("d3bs_schedule_fires_total").add(1, tenant_id=sched.tenant_id)
+        log_event(
+            _log, logging.INFO, "worker.schedule_fired",
+            tenant_id=sched.tenant_id, workflow=sched.workflow_name, run_id=run_id,
+        )
+        return True
 
     async def _heartbeat_forever(self) -> None:
         """H9: fail-stop instead of dying silently. A transient DB error

@@ -22,6 +22,7 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -411,6 +412,14 @@ class TriggerSpec(BaseModel):
     covered by ``map`` — statically checked, so a webhook can never hit
     the engine's missing-inputs error at delivery time. A webhook-bound
     workflow remains manually triggerable.
+    ``schedule`` (Phase 5, PR 5.2): fired on a cron schedule —
+    ``cron`` (a standard 5-field expression, see ``core.workflow.cron``)
+    is required and must parse; ``timezone`` (default ``"UTC"``) must
+    name a real IANA zone. A schedule trigger has no delivery payload,
+    so EVERY input must carry a default — ``"!required"`` is rejected
+    (there is no caller to supply it) — and ``provider``/``events``/
+    ``map`` are forbidden, same as ``manual``. A scheduled workflow
+    remains manually triggerable too.
 
     ``inputs`` maps run-input names to default values; the sentinel
     value ``"!required"`` marks an input the caller must supply.
@@ -418,21 +427,50 @@ class TriggerSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["manual", "webhook"] = "manual"
+    type: Literal["manual", "webhook", "schedule"] = "manual"
     provider: str | None = None
     events: list[str] = Field(default_factory=list)
     map: dict[str, Any] = Field(default_factory=dict)
     inputs: dict[str, Any] = Field(default_factory=dict)
+    #: schedule trigger only — a standard 5-field cron expression.
+    cron: str | None = None
+    #: schedule trigger only — an IANA zone name the cron fields are
+    #: interpreted in. Harmless (unused) default for manual/webhook.
+    timezone: str = "UTC"
 
     @model_validator(mode="after")
     def _validate_webhook_binding(self) -> TriggerSpec:
-        if self.type != "webhook":
-            if self.provider or self.events or self.map:
+        if self.timezone != "UTC" or self.type == "schedule":
+            try:
+                ZoneInfo(self.timezone)
+            except (ZoneInfoNotFoundError, ValueError) as exc:
+                raise ValueError(f"unknown timezone {self.timezone!r}: {exc}") from exc
+        if self.type != "webhook" and (self.provider or self.events or self.map):
+            raise ValueError(
+                "provider/events/map are only valid with trigger type 'webhook'"
+            )
+        if self.type != "schedule":
+            if self.cron is not None:
+                raise ValueError("cron: is only valid with trigger type 'schedule'")
+            if self.type == "manual":
+                return self
+        if self.type == "schedule":
+            if not self.cron:
+                raise ValueError("schedule trigger requires cron:")
+            from .cron import CronError, parse_cron
+
+            try:
+                parse_cron(self.cron)
+            except CronError as exc:
+                raise ValueError(f"cron: {exc}") from exc
+            required = self.required_inputs()
+            if required:
                 raise ValueError(
-                    "provider/events/map are only valid with trigger type "
-                    "'webhook'"
+                    "schedule trigger inputs must all have defaults (no "
+                    f"'!required' — there is no caller to supply one): {required}"
                 )
             return self
+        # webhook
         if not self.provider:
             raise ValueError("webhook trigger requires provider:")
         from .trigger_map import TriggerMapError, is_payload_ref, validate_payload_ref

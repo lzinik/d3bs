@@ -159,9 +159,25 @@ edges:
   `$(cmd)`, `${VAR}`) are not references. Agent `inputs` keys are the
   Jinja2 variables of the agent's prompt template.
 - **Triggers:** `manual` (caller supplies `inputs`; `"!required"` marks
-  mandatory ones) or `webhook` (provider + events + a `map` of
+  mandatory ones), `webhook` (provider + events + a `map` of
   `$payload.<path>` extractions; every required input must be mapped —
-  statically checked).
+  statically checked), or `schedule` (PR 5.2: a standard 5-field
+  `cron` expression + `timezone`, in-house-parsed —
+  `core/workflow/cron.py`, no `croniter` dependency. A schedule has no
+  delivery payload, so every input must carry a default — `"!required"`
+  is rejected at load time, unlike the other two trigger types. The
+  binding is a store row (`workflow_schedules`, one per workflow;
+  `sync_schedule`/`claim_due_schedules`/`mark_schedule_run` on the
+  `WorkflowStore` Protocol — the SAME surface both backends implement,
+  unlike webhook bindings, which are hosted-only). Firing: `d3bs
+  workflow watch` / `d3bs web`'s in-process `WakeScheduler` claims due
+  schedules after its resume pass; hosted's `HostedWorker.tick` claims
+  them after its run-claim pass, respecting remaining capacity. Both
+  paths share the misfire policy: claiming a due schedule atomically
+  advances its `next_fire_at` from the CURRENT time (not from the
+  missed occurrence), so an outage never produces a catch-up storm —
+  a schedule fires at most once per claim, however late that claim is).
+  Every trigger type remains manually triggerable.
 - **Validation** (`load_workflow_doc`): duplicate/reserved ids, endpoint
   resolution, condition compilation, at-least-one-terminal-edge, and full
   reachability from `start`.
@@ -222,6 +238,12 @@ checkpoints:
   `refresh_run_wake`/`list_due` never wake the run for it — only an
   actual decision (or another open timer/human-with-timeout elsewhere
   in the graph) does.
+- **Schedule-fired runs are ordinary runs** (PR 5.2) — a claimed
+  `schedule` trigger creates a fresh run through the same `start_run`
+  path any other trigger uses (`doc.trigger.defaults()` as its inputs,
+  since a schedule input can never be `"!required"`); nothing in the
+  engine itself knows a run came from a cron fire rather than a manual
+  or webhook one.
 - **Limits are hard** — `max_node_executions` / `max_duration` /
   `max_llm_calls` (agent-backed attempts only); breach terminates the run
   `escalated` with reason `limit_breached:<which>`. `max_llm_calls` bounds

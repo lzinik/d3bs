@@ -203,6 +203,11 @@ def compile_graph(ir: WorkflowGraphArgs) -> tuple[dict[str, Any], list[str]]:
             trigger["events"] = list(ir.trigger_events)
         if ir.trigger_map:
             trigger["map"] = dict(ir.trigger_map)
+    elif ir.trigger_type == "schedule":
+        if ir.trigger_cron:
+            trigger["cron"] = ir.trigger_cron
+        if ir.trigger_timezone:
+            trigger["timezone"] = ir.trigger_timezone
     if ir.trigger_inputs:
         trigger["inputs"] = dict(ir.trigger_inputs)
 
@@ -428,7 +433,11 @@ d3bs workflows are durable graphs:
 - `trigger_inputs` maps input name -> "!required" (caller must supply)
   or a default value. Webhook triggers also need `trigger_provider`,
   `trigger_events`, and `trigger_map` (input -> $payload.<path>)
-  covering every required input."""
+  covering every required input.
+- Scheduled runs: `trigger_type schedule` + `trigger_cron` (a standard
+  5-field cron expression, e.g. "0 9 * * mon-fri") — all inputs need
+  defaults (no "!required": a schedule has no caller to supply one).
+  `trigger_timezone` is optional (default UTC)."""
 
 
 def _agents_catalog_text(ctx: BuilderContext) -> str:
@@ -505,6 +514,7 @@ record_workflow_graph tool. Call the tool exactly once and stop.""",
   timeout_seconds?, edge_mode?, outputs?}]
 - edges: [{from, to, if?, max_fires?}] — reach a terminal sentinel
 - trigger_type/trigger_provider/trigger_events/trigger_inputs/trigger_map
+  /trigger_cron/trigger_timezone
 - limits may be omitted (safe defaults are applied)"""
     )
     if plan:

@@ -280,6 +280,49 @@ def test_unknown_webhook_provider() -> None:
     assert any("bitbucket" in e and "github" in e for e in errors)
 
 
+def test_schedule_trigger_compiles_and_validates() -> None:
+    """PR 5.2: `trigger_type: schedule` + `trigger_cron`/`trigger_timezone`
+    compile into a schema-valid `trigger:` block (every input must
+    default — no `!required`, matching a schedule's no-payload
+    contract)."""
+    ir = _ir(
+        trigger_type="schedule",
+        trigger_cron="0 9 * * mon-fri",
+        trigger_timezone="America/New_York",
+        trigger_inputs={"repo_path": "acme/web", "mr_id": "1"},
+    )
+    doc, _ = compile_graph(ir)
+    assert doc["trigger"] == {
+        "type": "schedule",
+        "cron": "0 9 * * mon-fri",
+        "timezone": "America/New_York",
+        "inputs": {"repo_path": "acme/web", "mr_id": "1"},
+    }
+    errors, structured = validate_generated(doc, CTX)
+    assert errors == [] and structured == []
+
+
+def test_schedule_trigger_bad_cron_surfaces_as_error() -> None:
+    ir = _ir(trigger_type="schedule", trigger_cron="not a cron")
+    doc, _ = compile_graph(ir)
+    errors, structured = validate_generated(doc, CTX)
+    assert errors  # invalid — the repair-loop's cue to try again
+    msgs = [s["msg"] for s in structured]
+    assert any("cron" in m.lower() for m in msgs)
+
+
+def test_schedule_trigger_required_input_surfaces_as_error() -> None:
+    """A schedule has no caller — `!required` is invalid, and this is
+    caught by the SAME `load_workflow_doc` call `validate_generated`
+    already makes, not a separate builder-only check."""
+    ir = _ir(trigger_type="schedule", trigger_cron="0 9 * * *")
+    doc, _ = compile_graph(ir)  # _ir()'s default trigger_inputs has '!required' entries
+    errors, structured = validate_generated(doc, CTX)
+    assert errors
+    msgs = [s["msg"] for s in structured]
+    assert any("required" in m.lower() for m in msgs)
+
+
 # ---------------------------------------------------------------------------
 #  needs_setup
 # ---------------------------------------------------------------------------

@@ -195,6 +195,27 @@ class AgentRow:
     tenant_id: str = DEFAULT_TENANT
 
 
+@dataclass
+class ScheduleRow:
+    """A stored ``schedule`` trigger binding (PR 5.2) — the projection
+    ``api/workflows.py``'s PUT keeps in sync with a workflow document's
+    ``trigger: {type: schedule, ...}`` block, one row per (tenant,
+    workflow). ``next_fire_at``/``last_fired_at``/``last_run_id`` are
+    maintained by :meth:`WorkflowStore.claim_due_schedules` /
+    :meth:`WorkflowStore.mark_schedule_run` — never written directly by
+    ``sync_schedule`` past the initial computation."""
+
+    workflow_name: str
+    cron: str
+    timezone: str
+    next_fire_at: datetime | None
+    last_fired_at: datetime | None
+    last_run_id: str | None
+    enabled: bool
+    updated_at: datetime
+    tenant_id: str = DEFAULT_TENANT
+
+
 @dataclass(frozen=True)
 class EdgeFire:
     """One edge that fired out of a specific completed node execution.
@@ -512,7 +533,7 @@ class WorkflowStore(Protocol):
     async def delete_workflow(self, name: str) -> bool:
         """Deletes the document AND cascades its entire revision
         history (foreign key, both backends — see the ``workflow_revisions``
-        table)."""
+        table) AND its schedule binding, if any (PR 5.2)."""
         ...
     async def list_revisions(
         self, name: str, *, limit: int = 50, offset: int = 0
@@ -523,6 +544,46 @@ class WorkflowStore(Protocol):
     async def get_revision(self, name: str, rev: int) -> RevisionRow | None:
         """One revision, WITH its ``yaml`` body; ``None`` if ``name``/``rev``
         does not exist."""
+        ...
+
+    # -- schedule trigger bindings (PR 5.2) -----------------------------
+    async def sync_schedule(
+        self, name: str, *, cron: str, timezone: str, now: datetime
+    ) -> ScheduleRow:
+        """Upsert the schedule binding for workflow ``name``.
+
+        Re-syncing with an IDENTICAL ``cron``/``timezone`` (the common
+        case — every PUT of an unchanged document) keeps the existing
+        ``next_fire_at`` untouched; a genuinely new binding, or one
+        whose ``cron``/``timezone`` changed, recomputes it fresh from
+        ``next_after(parse_cron(cron), now, tz)``. Atomic — no
+        read-then-write race even under concurrent PUTs of the same
+        workflow.
+        """
+        ...
+    async def delete_schedule(self, name: str) -> bool: ...
+    async def get_schedule(self, name: str) -> ScheduleRow | None: ...
+    async def list_schedules(self) -> list[ScheduleRow]: ...
+    async def claim_due_schedules(self, *, now: datetime, limit: int) -> list[ScheduleRow]:
+        """Claim up to ``limit`` due, enabled schedules: read due rows,
+        then per row a CAS ``UPDATE ... SET next_fire_at =
+        next_after(cron, now, tz), last_fired_at = now WHERE ... AND
+        next_fire_at = <value just read>`` — the winner's row updates
+        (it fires), a loser (another concurrent claimer already moved
+        it on) sees 0 rows and is silently dropped from the result.
+        Misfire policy: however late a schedule is claimed, it fires
+        ONCE and reschedules from ``now`` (not from its original
+        ``next_fire_at``) — no catch-up storm after downtime. On the
+        unscoped (root) hosted store this returns due rows across
+        EVERY tenant, each carrying its own ``tenant_id`` — the
+        worker's claim loop, mirroring ``hosted/lease.py``'s
+        ``claim_due_runs``. A scoped store limits the scan to its own
+        tenant."""
+        ...
+    async def mark_schedule_run(self, name: str, run_id: str) -> None:
+        """Record the run a claimed schedule just started — informational
+        only (``GET /api/workflows/{name}``'s ``schedule.last_run_id``),
+        never epoch-fenced (this is not a run-keyed write)."""
         ...
 
     # -- stored agents (web CRUD; shadow builtins by name) -------------

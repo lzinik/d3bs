@@ -182,3 +182,70 @@ async def test_create_run_start_parked_and_leased_in_one_insert(pg_store) -> Non
 
     claimed = await claim_due_runs(pool, owner="someone-else", limit=5)
     assert "parked-leased" not in {c.run_id for c in claimed}
+
+
+async def test_claim_due_schedules_concurrent_claimers_exactly_one_wins(
+    pg_store,  # type: ignore[no-untyped-def]
+) -> None:
+    """PR 5.2's claim CAS (`UPDATE ... WHERE next_fire_at = <value
+    read> RETURNING`) under REAL concurrency: many tasks racing
+    `claim_due_schedules` against the SAME due row must have exactly
+    one winner — the others' CAS matches 0 rows and they come back
+    empty, never raising, never double-claiming."""
+    from datetime import timedelta
+
+    now = datetime.now(UTC)
+    await pg_store.sync_schedule("wf", cron="*/5 * * * *", timezone="UTC", now=now)
+    far_future = now + timedelta(hours=1)
+
+    results = await asyncio.gather(
+        *[pg_store.claim_due_schedules(now=far_future, limit=10) for _ in range(10)]
+    )
+    winners = [r for r in results if r]
+    assert len(winners) == 1
+    assert winners[0][0].workflow_name == "wf"
+    total_claimed = sum(len(r) for r in results)
+    assert total_claimed == 1  # exactly one claim across all 10 racers
+
+    # the schedule really did advance — a later claim at the same
+    # instant finds nothing due.
+    assert await pg_store.claim_due_schedules(now=far_future, limit=10) == []
+
+
+async def test_claim_due_schedules_scoped_store_only_sees_own_tenant(
+    pg_dsn: str,  # type: ignore[no-untyped-def]
+) -> None:
+    from datetime import timedelta
+
+    from d3bs.hosted.store import PostgresWorkflowStore
+    from d3bs.hosted.tenants import create_tenant
+
+    root = PostgresWorkflowStore(pg_dsn)
+    await root.init()
+    pool = await root._pool()
+    await create_tenant(pool, "acme")
+    await create_tenant(pool, "globex")
+
+    now = datetime.now(UTC)
+    await root.scoped("acme").sync_schedule(
+        "wf", cron="*/5 * * * *", timezone="UTC", now=now
+    )
+    await root.scoped("globex").sync_schedule(
+        "wf", cron="*/5 * * * *", timezone="UTC", now=now
+    )
+    far_future = now + timedelta(hours=1)
+
+    globex_claimed = await root.scoped("globex").claim_due_schedules(
+        now=far_future, limit=10
+    )
+    assert [r.workflow_name for r in globex_claimed] == ["wf"]
+    assert globex_claimed[0].tenant_id == "globex"
+
+    # acme's row is untouched by globex's scoped claim.
+    acme_row = await root.scoped("acme").get_schedule("wf")
+    assert acme_row is not None and acme_row.last_fired_at is None
+
+    # the unscoped root store still sees (and can claim) acme's row.
+    root_claimed = await root.claim_due_schedules(now=far_future, limit=10)
+    assert [r.workflow_name for r in root_claimed] == ["wf"]
+    assert root_claimed[0].tenant_id == "acme"
