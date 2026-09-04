@@ -277,3 +277,68 @@ async def test_read_path_redacts_non_pattern_tenant_token(
         # globex has no credential matching SECRET, so it isn't scrubbed
         # here — proves the redactor really is tenant-scoped, not global.
         assert SECRET in resp.json()["executions"][0]["error"]
+
+
+async def test_workflow_revisions_hosted(
+    serve_app: Any, two_tenants: dict[str, str]
+) -> None:
+    """PR 5.5, serve mode against real Postgres: PUT stamps
+    ``created_by`` from the tenant's key id, list/get/restore work, and
+    a tenant's revision history is invisible to (and unrestorable by)
+    every other tenant — the same ``scoped()`` isolation every other
+    workflow-document endpoint already has."""
+    acme, globex = two_tenants["acme"], two_tenants["globex"]
+    async with _client(serve_app) as client:
+        resp = await client.put(
+            "/api/workflows/pr_triage",
+            headers=_auth(acme),
+            json={"yaml": WF_YAML, "message": "acme v1"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["rev"] == 1
+
+        v2 = WF_YAML.replace("acme/web", "acme/web2")
+        resp = await client.put(
+            "/api/workflows/pr_triage", headers=_auth(acme), json={"yaml": v2}
+        )
+        assert resp.status_code == 200 and resp.json()["rev"] == 2
+
+        listed = (
+            await client.get("/api/workflows/pr_triage/revisions", headers=_auth(acme))
+        ).json()["revisions"]
+        assert [r["rev"] for r in listed] == [2, 1]
+        assert listed[1]["message"] == "acme v1"
+        assert listed[1]["created_by"] is not None  # the tenant's key_id, not None
+
+        one = (
+            await client.get(
+                "/api/workflows/pr_triage/revisions/1", headers=_auth(acme)
+            )
+        ).json()
+        assert "acme/web" in one["yaml"] and "acme/web2" not in one["yaml"]
+
+        # a foreign tenant sees none of it: unknown workflow -> 404
+        assert (
+            await client.get(
+                "/api/workflows/pr_triage/revisions", headers=_auth(globex)
+            )
+        ).status_code == 404
+        assert (
+            await client.get(
+                "/api/workflows/pr_triage/revisions/1", headers=_auth(globex)
+            )
+        ).status_code == 404
+        assert (
+            await client.post(
+                "/api/workflows/pr_triage/revisions/1/restore", headers=_auth(globex)
+            )
+        ).status_code == 404
+
+        resp = await client.post(
+            "/api/workflows/pr_triage/revisions/1/restore", headers=_auth(acme)
+        )
+        assert resp.status_code == 201 and resp.json()["rev"] == 3
+        got = (
+            await client.get("/api/workflows/pr_triage", headers=_auth(acme))
+        ).json()
+        assert "acme/web2" not in got["yaml"] and got["rev"] == 3

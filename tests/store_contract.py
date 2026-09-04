@@ -396,6 +396,94 @@ class StoreContractMixin:
         assert await store.delete_workflow("wf") is False
         assert await store.put_workflow_layout("ghost", {}) is False
 
+    # -- PR 5.5: workflow document revisions ---------------------------
+
+    async def test_put_workflow_returns_rev_and_appends_only_on_yaml_change(
+        self, store: WorkflowStore
+    ) -> None:
+        # first put -> rev 1
+        rev = await store.put_workflow("wf", "workflow: wf\n", created_by="alice", message="init")
+        assert rev == 1
+        row = await store.get_workflow("wf")
+        assert row is not None and row.rev == 1
+
+        # changed yaml -> rev 2
+        rev = await store.put_workflow(
+            "wf", "workflow: wf  # v2\n", created_by="bob", message="tweak"
+        )
+        assert rev == 2
+        row = await store.get_workflow("wf")
+        assert row is not None and row.rev == 2
+
+        # same yaml re-PUT -> no new revision, rev unchanged
+        rev = await store.put_workflow("wf", "workflow: wf  # v2\n", created_by="carol")
+        assert rev == 2
+
+        # layout-only save (put_workflow_layout, not put_workflow) -> unchanged
+        assert await store.put_workflow_layout("wf", {"a": {"x": 1, "y": 1}})
+        row = await store.get_workflow("wf")
+        assert row is not None and row.rev == 2
+
+        # put_workflow with the SAME yaml but a new layout is still a
+        # yaml no-op -> no new revision either
+        rev = await store.put_workflow("wf", "workflow: wf  # v2\n", layout={"a": {"x": 2, "y": 2}})
+        assert rev == 2
+
+        revisions = await store.list_revisions("wf")
+        assert [r.rev for r in revisions] == [2, 1]  # newest first
+        assert revisions[0].created_by == "bob"
+        assert revisions[0].message == "tweak"
+        assert revisions[0].yaml is None  # list view omits the body
+        assert revisions[0].size_bytes > 0
+        assert revisions[1].created_by == "alice"
+        assert revisions[1].message == "init"
+
+    async def test_list_revisions_offset_and_limit(self, store: WorkflowStore) -> None:
+        for i in range(1, 6):
+            await store.put_workflow("wf", f"workflow: wf  # {i}\n")
+        assert [r.rev for r in await store.list_revisions("wf")] == [5, 4, 3, 2, 1]
+        assert [r.rev for r in await store.list_revisions("wf", limit=2)] == [5, 4]
+        assert [r.rev for r in await store.list_revisions("wf", limit=2, offset=2)] == [3, 2]
+        assert await store.list_revisions("ghost") == []
+
+    async def test_get_revision_round_trips_yaml(self, store: WorkflowStore) -> None:
+        await store.put_workflow("wf", "workflow: wf\n", created_by="alice", message="init")
+        await store.put_workflow("wf", "workflow: wf  # v2\n", created_by="bob")
+
+        got = await store.get_revision("wf", 1)
+        assert got is not None
+        assert got.yaml == "workflow: wf\n"
+        assert got.created_by == "alice"
+        assert got.message == "init"
+
+        got2 = await store.get_revision("wf", 2)
+        assert got2 is not None and got2.yaml == "workflow: wf  # v2\n"
+
+        assert await store.get_revision("wf", 99) is None
+        assert await store.get_revision("ghost", 1) is None
+
+    async def test_revisions_prune_to_retention_env(
+        self, store: WorkflowStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("D3BS_WORKFLOW_REVISIONS_KEEP", "2")
+        for i in range(1, 6):
+            await store.put_workflow("wf", f"workflow: wf  # {i}\n")
+        revisions = await store.list_revisions("wf", limit=10)
+        assert [r.rev for r in revisions] == [5, 4]
+        # the current row's own rev is untouched by pruning history
+        row = await store.get_workflow("wf")
+        assert row is not None and row.rev == 5
+
+    async def test_delete_workflow_cascades_revisions(self, store: WorkflowStore) -> None:
+        await store.put_workflow("wf", "workflow: wf\n")
+        await store.put_workflow("wf", "workflow: wf  # v2\n")
+        assert await store.list_revisions("wf") != []
+
+        assert await store.delete_workflow("wf") is True
+        assert await store.list_revisions("wf") == []
+        assert await store.get_revision("wf", 1) is None
+        assert await store.get_revision("wf", 2) is None
+
     async def test_agents_crud_round_trip(self, store: WorkflowStore) -> None:
         from d3bs.core.workflow.store_protocol import AgentRow
 

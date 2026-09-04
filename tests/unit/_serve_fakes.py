@@ -25,6 +25,7 @@ from d3bs.core.workflow.store_protocol import (
     DEFAULT_TENANT,
     AgentRow,
     ExecRow,
+    RevisionRow,
     RunRow,
     WorkflowRow,
 )
@@ -45,6 +46,8 @@ class _Backing:
     runs: dict[str, RunRow] = field(default_factory=dict)
     executions: dict[str, list[ExecRow]] = field(default_factory=dict)
     workflows: dict[tuple[str, str], WorkflowRow] = field(default_factory=dict)
+    #: (tenant_id, name) -> revisions, oldest first (PR 5.5).
+    workflow_revisions: dict[tuple[str, str], list[RevisionRow]] = field(default_factory=dict)
     agents: dict[tuple[str, str], AgentRow] = field(default_factory=dict)
     leased: set[str] = field(default_factory=set)
     resume_requests: dict[str, bool] = field(default_factory=dict)
@@ -186,12 +189,22 @@ class FakeStore:
 
     # -- workflow documents -----------------------------------------
     async def put_workflow(
-        self, name: str, yaml: str, *, layout: dict[str, Any] | None = None
-    ) -> None:
+        self,
+        name: str,
+        yaml: str,
+        *,
+        layout: dict[str, Any] | None = None,
+        created_by: str | None = None,
+        message: str | None = None,
+    ) -> int:
         tenant = self._tenant or DEFAULT_TENANT
         key = (tenant, name)
         existing = self._b.workflows.get(key)
         ts = now()
+        changed = existing is None or existing.yaml != yaml
+        rev = (existing.rev + 1) if (existing is not None and changed) else (
+            existing.rev if existing is not None else 1
+        )
         self._b.workflows[key] = WorkflowRow(
             name=name,
             yaml=yaml,
@@ -199,7 +212,21 @@ class FakeStore:
             created_at=existing.created_at if existing else ts,
             updated_at=ts,
             tenant_id=tenant,
+            rev=rev,
         )
+        if changed:
+            self._b.workflow_revisions.setdefault(key, []).append(
+                RevisionRow(
+                    name=name,
+                    rev=rev,
+                    created_at=ts,
+                    created_by=created_by,
+                    message=message,
+                    size_bytes=len(yaml.encode()),
+                    yaml=yaml,
+                )
+            )
+        return rev
 
     async def get_workflow(self, name: str) -> WorkflowRow | None:
         return self._b.workflows.get((self._tenant or DEFAULT_TENANT, name))
@@ -208,7 +235,30 @@ class FakeStore:
         return [w for (t, _n), w in self._b.workflows.items() if self._mine(t)]
 
     async def delete_workflow(self, name: str) -> bool:
-        return self._b.workflows.pop((self._tenant or DEFAULT_TENANT, name), None) is not None
+        key = (self._tenant or DEFAULT_TENANT, name)
+        self._b.workflow_revisions.pop(key, None)
+        return self._b.workflows.pop(key, None) is not None
+
+    async def list_revisions(
+        self, name: str, *, limit: int = 50, offset: int = 0
+    ) -> list[RevisionRow]:
+        key = (self._tenant or DEFAULT_TENANT, name)
+        newest_first = list(reversed(self._b.workflow_revisions.get(key, [])))
+        page = newest_first[offset : offset + limit]
+        return [
+            RevisionRow(
+                name=r.name, rev=r.rev, created_at=r.created_at,
+                created_by=r.created_by, message=r.message, size_bytes=r.size_bytes,
+            )
+            for r in page
+        ]
+
+    async def get_revision(self, name: str, rev: int) -> RevisionRow | None:
+        key = (self._tenant or DEFAULT_TENANT, name)
+        for r in self._b.workflow_revisions.get(key, []):
+            if r.rev == rev:
+                return r
+        return None
 
     async def put_workflow_layout(self, name: str, layout: dict[str, Any]) -> bool:
         row = self._b.workflows.get((self._tenant or DEFAULT_TENANT, name))

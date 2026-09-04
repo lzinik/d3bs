@@ -51,6 +51,7 @@ from . import (
     _0005_tenant_limits,
     _0006_claim_cap_index,
     _0007_drop_edge_fires_json,
+    _0008_workflow_revisions,
 )
 
 Up = Callable[[asyncpg.Connection], Awaitable[None]]
@@ -77,7 +78,10 @@ class Migration:
 #: no-op either way. Each of 0002-0006 is a worked example of "fold a
 #: landed PR's additive schema.py lines into their own numbered
 #: migration"; 0007 is the "drop a column" worked example (see its own
-#: module docstring); the next one to land gets 0008.
+#: module docstring); 0008 (workflow_revisions) is the "new table +
+#: backfill of pre-existing rows" worked example (see its own module
+#: docstring, including a numbering caveat around PR "5.2"); the next
+#: one to land gets 0009.
 MIGRATIONS: list[Migration] = [
     Migration(version=1, name=_0001_baseline.NAME, up=_0001_baseline.up),
     Migration(version=2, name=_0002_key_rotation.NAME, up=_0002_key_rotation.up),
@@ -93,6 +97,11 @@ MIGRATIONS: list[Migration] = [
         version=7,
         name=_0007_drop_edge_fires_json.NAME,
         up=_0007_drop_edge_fires_json.up,
+    ),
+    Migration(
+        version=8,
+        name=_0008_workflow_revisions.NAME,
+        up=_0008_workflow_revisions.up,
     ),
 ]
 

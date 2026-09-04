@@ -166,6 +166,107 @@ def test_status_listing_and_detail(tmp_path: Path, fake_runtime: ActionRegistry)
     assert missing.exit_code == 1
 
 
+def _valid_workflow_yaml(name: str, marker: str) -> str:
+    """A schema-valid document (unlike `store_contract.py`'s bare
+    ``workflow: <name>\\n`` fixtures) — `restore` re-validates through
+    `load_workflow_doc`, so these tests need something that actually
+    passes."""
+    return textwrap.dedent(f"""\
+        workflow: {name}
+        description: {marker}
+        nodes:
+          - id: ping
+            type: action
+            action: x.a
+        edges:
+          - from: ping
+            to: done
+        limits:
+          max_node_executions: 10
+          max_duration: 1h
+          max_llm_calls: 5
+        """)
+
+
+def _seed_workflow_db(db: Path, name: str = "wf") -> None:
+    """Seed a SQLite workflow store with two revisions of ``name``,
+    offline — there is no CLI `put` command, so this goes straight to
+    the store the same way the web API's PUT would."""
+    import asyncio
+
+    from d3bs.core.workflow.store import WorkflowStore
+
+    async def _do() -> None:
+        store = WorkflowStore(db)
+        await store.put_workflow(
+            name, _valid_workflow_yaml(name, "v1"), created_by="alice", message="init"
+        )
+        await store.put_workflow(name, _valid_workflow_yaml(name, "v2"), created_by="bob")
+        await store.close()
+
+    asyncio.run(_do())
+
+
+def test_workflow_revisions_list_show_restore(tmp_path: Path) -> None:
+    db = tmp_path / "wf.db"
+    _seed_workflow_db(db)
+
+    listing = runner.invoke(app, ["workflow", "revisions", "wf", "--db", str(db)])
+    assert listing.exit_code == 0
+    lines = [line for line in listing.output.splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert "rev    2" in lines[0] and "bob" in lines[0]
+    assert "rev    1" in lines[1] and "alice" in lines[1]
+
+    show = runner.invoke(app, ["workflow", "revision-show", "wf", "1", "--db", str(db)])
+    assert show.exit_code == 0
+    assert "workflow: wf" in show.output and "description: v1" in show.output
+
+    missing = runner.invoke(app, ["workflow", "revision-show", "wf", "99", "--db", str(db)])
+    assert missing.exit_code == 1
+
+    restore = runner.invoke(app, ["workflow", "restore", "wf", "1", "--db", str(db)])
+    assert restore.exit_code == 0
+    assert "restored wf to rev 1 (new rev 3)" in restore.output
+
+    listing2 = runner.invoke(app, ["workflow", "revisions", "wf", "--db", str(db)])
+    lines2 = [line for line in listing2.output.splitlines() if line.strip()]
+    assert len(lines2) == 3
+    assert "restore of rev 1" in lines2[0]
+
+
+def test_workflow_revisions_unknown_workflow_exits_1(tmp_path: Path) -> None:
+    db = tmp_path / "wf.db"
+    result = runner.invoke(app, ["workflow", "revisions", "ghost", "--db", str(db)])
+    assert result.exit_code == 1
+
+
+def test_workflow_restore_invalid_revision_exits_1(tmp_path: Path) -> None:
+    """A revision whose yaml no longer parses is refused and nothing
+    is written — same contract as the web API's restore 422."""
+    import asyncio
+
+    from d3bs.core.workflow.store import WorkflowStore
+
+    db = tmp_path / "wf.db"
+    _seed_workflow_db(db)
+
+    async def _corrupt() -> None:
+        store = WorkflowStore(db)
+        await store._raw_execute(
+            "INSERT INTO workflow_revisions"
+            " (name, rev, yaml, created_at, created_by, message)"
+            " VALUES ('wf', 99, 'not: [valid', datetime('now'), 'test', NULL)"
+        )
+        await store.close()
+
+    asyncio.run(_corrupt())
+
+    result = runner.invoke(app, ["workflow", "restore", "wf", "99", "--db", str(db)])
+    assert result.exit_code == 1
+    assert "no longer validates" in result.output
+
+
 def test_resume_unknown_run_exits_1(tmp_path: Path, fake_runtime: ActionRegistry) -> None:
     result = runner.invoke(app, ["workflow", "resume", "nope", "--db", str(tmp_path / "wf.db")])
     assert result.exit_code == 1

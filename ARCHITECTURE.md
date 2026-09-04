@@ -470,7 +470,14 @@ The invariants, in one place (the legacy doc details their origin):
   anchored** to node ids/edge indices/fields, which the editor renders as
   canvas badges), layout sidecar (canvas positions live next to, never
   inside, the document), template gallery, export download, manual
-  trigger.
+  trigger. **Revisions** (PR 5.5): a PUT that actually changes the
+  stored YAML appends a numbered, immutable revision (`workflows.rev` +
+  a `workflow_revisions` row — author, timestamp, optional message);
+  `GET .../revisions` lists them, `GET .../revisions/{rev}` reads one,
+  `POST .../revisions/{rev}/restore` re-validates and re-saves an old
+  one through PUT's own validation path, and history is pruned to
+  `D3BS_WORKFLOW_REVISIONS_KEEP` (default 200) per workflow and
+  cascade-deleted with it.
 - **Agents:** `/api/agents` CRUD — merged builtin+stored listing,
   customize-a-builtin (shadow row; DELETE reverts), derived template
   parameters, tool/handler/action catalogs for the editor UIs.

@@ -257,6 +257,48 @@ async def test_fresh_db_gets_baseline_and_latest_version(pg_dsn: str) -> None:
         await pool.close()
 
 
+async def test_0008_backfills_existing_workflow_revisions(pg_dsn: str) -> None:
+    """PR 5.5: a workflow document saved BEFORE this PR (the
+    pre-framework `workflows` table shape — no `rev` column, no
+    `workflow_revisions` table at all yet) backfills a synthetic rev-1
+    history row when migration 0008 runs — `workflows.rev` and
+    `workflow_revisions` both end up populated for data that predates
+    the migration, not just newly-saved documents (see that migration's
+    own module docstring)."""
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(_PRE_FRAMEWORK_DDL)
+        await conn.execute(
+            "INSERT INTO tenants (tenant_id, display_name, webhook_token)"
+            " VALUES ('acme', 'Acme', 'wt-1')"
+        )
+        await conn.execute(
+            "INSERT INTO workflows (tenant_id, name, yaml, created_at, updated_at)"
+            " VALUES ('acme', 'wf', $1, now(), now())",
+            "workflow: wf\n",
+        )
+    finally:
+        await conn.close()
+
+    pool = await create_pool(pg_dsn)
+    try:
+        await init_pg(pool)  # bootstraps to v1, then migrates 2..latest (incl. 0008)
+        rev = await pool.fetchval(
+            "SELECT rev FROM workflows WHERE tenant_id = 'acme' AND name = 'wf'"
+        )
+        assert rev == 1
+        row = await pool.fetchrow(
+            "SELECT * FROM workflow_revisions"
+            " WHERE tenant_id = 'acme' AND name = 'wf' AND rev = 1"
+        )
+        assert row is not None
+        assert row["created_by"] == "migration"
+        assert row["yaml"] == "workflow: wf\n"
+        assert row["message"] is None
+    finally:
+        await pool.close()
+
+
 async def test_pre_framework_db_bootstraps_to_v1_then_migrates_forward(pg_dsn: str) -> None:
     """A database shaped like the OLD idempotent-apply model — no
     `schema_migrations`, but `tenants` (and friends) already exist —

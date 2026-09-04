@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -37,6 +38,7 @@ from ..core.workflow.store_protocol import (
     ExecStatus,
     JournalRow,
     NodeKind,
+    RevisionRow,
     RunRow,
     RunStatus,
     WorkflowRow,
@@ -115,7 +117,33 @@ def _workflow_from_record(r: asyncpg.Record) -> WorkflowRow:
         created_at=r["created_at"],
         updated_at=r["updated_at"],
         tenant_id=r["tenant_id"],
+        rev=int(r["rev"]),
     )
+
+
+def _revision_from_record(r: asyncpg.Record, *, with_yaml: bool = False) -> RevisionRow:
+    return RevisionRow(
+        name=r["name"],
+        rev=r["rev"],
+        created_at=r["created_at"],
+        created_by=r["created_by"],
+        message=r["message"],
+        size_bytes=int(r["size_bytes"]),
+        yaml=r["yaml"] if with_yaml else None,
+    )
+
+
+def _revisions_keep() -> int:
+    """``D3BS_WORKFLOW_REVISIONS_KEEP`` (default 200, floor 1) — read
+    fresh on every call, mirroring ``core.workflow.store``'s copy (each
+    backend keeps its own — see that module's docstring on why ``_now``
+    is duplicated the same way)."""
+    raw = os.environ.get("D3BS_WORKFLOW_REVISIONS_KEEP", "200")
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 200
+    return max(1, n)
 
 
 def _agent_from_record(r: asyncpg.Record) -> AgentRow:
@@ -903,23 +931,79 @@ class PostgresWorkflowStore:
     # -- workflow documents (web CRUD) ---------------------------------
 
     async def put_workflow(
-        self, name: str, yaml: str, *, layout: dict[str, Any] | None = None
-    ) -> None:
+        self,
+        name: str,
+        yaml: str,
+        *,
+        layout: dict[str, Any] | None = None,
+        created_by: str | None = None,
+        message: str | None = None,
+    ) -> int:
+        """Upsert; returns the resulting current rev. See
+        ``WorkflowStore.put_workflow`` for the revision-append/prune
+        contract this implements."""
         pool = await self._pool()
         now = _now()
-        await pool.execute(
-            "INSERT INTO workflows (tenant_id, name, yaml, layout_json, created_at,"
-            " updated_at) VALUES ($1, $2, $3, $4, $5, $5)"
-            " ON CONFLICT (tenant_id, name) DO UPDATE SET"
-            "  yaml = excluded.yaml,"
-            "  layout_json = COALESCE(excluded.layout_json, workflows.layout_json),"
-            "  updated_at = excluded.updated_at",
-            self._write_tenant(),
+        tenant = self._write_tenant()
+        layout_json = json.dumps(layout) if layout is not None else None
+        existing = await pool.fetchrow(
+            "SELECT yaml, rev FROM workflows WHERE tenant_id = $1 AND name = $2",
+            tenant,
             name,
-            yaml,
-            json.dumps(layout) if layout is not None else None,
-            now,
         )
+        if existing is None:
+            rev = 1
+            await pool.execute(
+                "INSERT INTO workflows"
+                " (tenant_id, name, yaml, layout_json, rev, created_at, updated_at)"
+                " VALUES ($1, $2, $3, $4, $5, $6, $6)",
+                tenant,
+                name,
+                yaml,
+                layout_json,
+                rev,
+                now,
+            )
+            changed = True
+        else:
+            changed = existing["yaml"] != yaml
+            rev = int(existing["rev"]) + 1 if changed else int(existing["rev"])
+            await pool.execute(
+                "UPDATE workflows SET yaml = $3,"
+                " layout_json = COALESCE($4, layout_json),"
+                " rev = $5, updated_at = $6"
+                " WHERE tenant_id = $1 AND name = $2",
+                tenant,
+                name,
+                yaml,
+                layout_json,
+                rev,
+                now,
+            )
+        if changed:
+            await pool.execute(
+                "INSERT INTO workflow_revisions"
+                " (tenant_id, name, rev, yaml, created_at, created_by, message)"
+                " VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                tenant,
+                name,
+                rev,
+                yaml,
+                now,
+                created_by,
+                message,
+            )
+            keep = _revisions_keep()
+            await pool.execute(
+                "DELETE FROM workflow_revisions WHERE tenant_id = $1 AND name = $2"
+                " AND rev NOT IN ("
+                "  SELECT rev FROM workflow_revisions WHERE tenant_id = $1 AND name = $2"
+                "  ORDER BY rev DESC LIMIT $3)",
+                tenant,
+                name,
+                keep,
+            )
+        return rev
 
     async def put_workflow_layout(self, name: str, layout: dict[str, Any]) -> bool:
         pool = await self._pool()
@@ -951,6 +1035,8 @@ class PostgresWorkflowStore:
         return [_workflow_from_record(r) for r in rows]
 
     async def delete_workflow(self, name: str) -> bool:
+        """Cascades to ``workflow_revisions`` via its
+        ``(tenant_id, name)`` FK's ``ON DELETE CASCADE``."""
         pool = await self._pool()
         row = await pool.fetchval(
             "DELETE FROM workflows WHERE tenant_id = $1 AND name = $2 RETURNING name",
@@ -958,6 +1044,34 @@ class PostgresWorkflowStore:
             name,
         )
         return row is not None
+
+    async def list_revisions(
+        self, name: str, *, limit: int = 50, offset: int = 0
+    ) -> list[RevisionRow]:
+        pool = await self._pool()
+        rows = await pool.fetch(
+            "SELECT name, rev, created_at, created_by, message,"
+            " octet_length(yaml) AS size_bytes"
+            " FROM workflow_revisions WHERE tenant_id = $1 AND name = $2"
+            " ORDER BY rev DESC LIMIT $3 OFFSET $4",
+            self._write_tenant(),
+            name,
+            limit,
+            offset,
+        )
+        return [_revision_from_record(r) for r in rows]
+
+    async def get_revision(self, name: str, rev: int) -> RevisionRow | None:
+        pool = await self._pool()
+        row = await pool.fetchrow(
+            "SELECT name, rev, yaml, created_at, created_by, message,"
+            " octet_length(yaml) AS size_bytes"
+            " FROM workflow_revisions WHERE tenant_id = $1 AND name = $2 AND rev = $3",
+            self._write_tenant(),
+            name,
+            rev,
+        )
+        return _revision_from_record(row, with_yaml=True) if row is not None else None
 
     # -- stored agents (web CRUD; shadow builtins by name) -------------
 
