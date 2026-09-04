@@ -179,7 +179,11 @@ def test_notice_prints_exactly_once_from_every_entry_point(
     # invocation fail fast and deterministically without touching the
     # network, the OS keyring, or a sandbox — while still proving the
     # notice fired exactly once ahead of the failure.
-    import d3bs.cli as cli_mod
+    # solve/comments/pipelines/run/agent-run/daemon-start all live in
+    # `d3bs.cli.legacy` (PR 3.2 split `cli.py` into a package) and look
+    # up `resolve_config` in THAT module's globals, not the package
+    # root's — patch it there.
+    import d3bs.cli.legacy as cli_mod
 
     monkeypatch.setattr(cli_mod, "resolve_config", _raise_config_error)
     result = runner.invoke(app, invocation)
@@ -190,7 +194,11 @@ def test_notice_prints_exactly_once_from_every_entry_point(
 def test_daemon_start_and_legacy_daemon_start_notice_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import d3bs.cli as cli_mod
+    # solve/comments/pipelines/run/agent-run/daemon-start all live in
+    # `d3bs.cli.legacy` (PR 3.2 split `cli.py` into a package) and look
+    # up `resolve_config` in THAT module's globals, not the package
+    # root's — patch it there.
+    import d3bs.cli.legacy as cli_mod
 
     monkeypatch.setattr(cli_mod, "resolve_config", _raise_config_error)
     for invocation in (["daemon", "start"], ["legacy", "daemon", "start"]):

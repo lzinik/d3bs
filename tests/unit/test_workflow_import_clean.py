@@ -221,7 +221,9 @@ def test_no_module_level_sdk_import_in_entry_chain() -> None:
 
     root = Path(d3bs.__file__).parent
     modules = [
-        root / "cli.py",
+        # PR 3.2 split the former single `cli.py` into a package — scan
+        # every module in it, not a single hardcoded file.
+        *sorted((root / "cli").glob("*.py")),
         root / "workflow_runtime.py",
         root / "orchestrator.py",
         root / "agent_runner.py",
