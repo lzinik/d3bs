@@ -44,6 +44,7 @@ from typing import Any
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 
+from ..core import telemetry
 from ..core.log import log_event
 from ..core.webhooks.gitlab_handler import GitLabTokenError, verify_gitlab_token
 from ..core.webhooks.jira_handler import JiraSignatureError, verify_jira_signature
@@ -119,6 +120,10 @@ class _TokenRateLimiter:
         self._failures.pop(token, None)
 
 
+def _count(provider: str, outcome: str) -> None:
+    telemetry.counter("d3bs_webhook_deliveries_total").add(1, provider=provider, outcome=outcome)
+
+
 def _rate_limiter(app: FastAPI) -> _TokenRateLimiter:
     limiter = getattr(app.state, "webhook_rate_limiter", None)
     if limiter is None:
@@ -182,12 +187,15 @@ async def receive_webhook(
     request: Request, provider: str, tenant_token: str
 ) -> dict[str, Any]:
     if provider not in PROVIDERS:
+        _count("unknown", "unknown_provider")
         raise HTTPException(status_code=404, detail="unknown provider")
     if request.app.state.mode != "serve":
+        _count(provider, "not_hosted")
         raise HTTPException(status_code=404, detail="webhooks require hosted mode")
 
     limiter = _rate_limiter(request.app)
     if limiter.is_limited(tenant_token):
+        _count(provider, "rate_limited")
         raise HTTPException(
             status_code=429, detail="too many failed signature attempts"
         )
@@ -196,6 +204,7 @@ async def receive_webhook(
     directory = request.app.state.tenant_directory
     lookup = await directory.get_tenant_by_webhook_token(tenant_token)
     if lookup is None or lookup.status != "active":
+        _count(provider, "unknown_tenant")
         raise HTTPException(status_code=404, detail="unknown endpoint")
     tenant_id: str = lookup.tenant_id
 
@@ -208,6 +217,7 @@ async def receive_webhook(
     )
     if not secret:
         limiter.record_failure(tenant_token)
+        _count(provider, "no_secret")
         raise HTTPException(
             status_code=401, detail="no webhook secret configured for this provider"
         )
@@ -219,6 +229,7 @@ async def receive_webhook(
         _verify(provider, request.headers, raw, secret)
     except HTTPException:
         limiter.record_failure(tenant_token)
+        _count(provider, "bad_signature")
         raise
 
     # Verified — this is the one credential-access row this route
@@ -233,10 +244,15 @@ async def receive_webhook(
         if not isinstance(body, dict):
             raise ValueError("payload must be an object")
     except ValueError as exc:
+        _count(provider, "invalid_json")
         raise HTTPException(status_code=400, detail="invalid JSON payload") from exc
 
     if provider == "jira":
-        _check_jira_freshness(body)
+        try:
+            _check_jira_freshness(body)
+        except HTTPException:
+            _count(provider, "stale")
+            raise
 
     # 4. Idempotency key: sha256(raw body), not the unsigned delivery
     #    header (M6). The header is kept as advisory metadata only.
@@ -251,6 +267,7 @@ async def receive_webhook(
     ]
     if not matched:
         # 2xx so providers don't disable the hook on unbound events.
+        _count(provider, "no_binding")
         return {"status": "no_binding", "event_type": event_type}
 
     queued: list[str] = []
@@ -282,5 +299,7 @@ async def receive_webhook(
         duplicates=len(duplicates),
     )
     if not queued:
+        _count(provider, "duplicate")
         raise HTTPException(status_code=409, detail="duplicate delivery")
+    _count(provider, "queued")
     return {"status": "queued", "workflows": queued, "duplicates": duplicates}

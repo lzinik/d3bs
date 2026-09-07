@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -14,10 +15,42 @@ from fastapi import FastAPI
 from httpx import ASGITransport
 
 from d3bs.api import webhooks_tenant
+from d3bs.core import telemetry
 from d3bs.core.workflow.store_protocol import TenantLookup, WebhookBinding
 from d3bs.core.workflow.work_queue import QueueEvent
 
 SECRET = "fake-webhook-secret-0123456789"
+
+
+@pytest.fixture(autouse=True)
+def _clean_telemetry() -> Iterator[None]:
+    telemetry.reset_for_test()
+    yield
+    telemetry.reset_for_test()
+
+
+class _FakeMetricsBackend:
+    def __init__(self) -> None:
+        self.counters: list[tuple[str, float, dict[str, str]]] = []
+
+    def counter_add(self, name: str, amount: float, labels: dict[str, str]) -> None:
+        self.counters.append((name, amount, dict(labels)))
+
+    def histogram_record(self, *a: Any, **k: Any) -> None:
+        pass
+
+    def gauge_set(self, *a: Any, **k: Any) -> None:
+        pass
+
+    def render(self) -> tuple[bytes, str]:
+        return b"", "text/plain"
+
+
+@pytest.fixture
+def metrics() -> _FakeMetricsBackend:
+    fake = _FakeMetricsBackend()
+    telemetry.set_test_metrics_backend(fake)
+    return fake
 
 
 class FakeCredStore:
@@ -343,3 +376,106 @@ async def test_jira_missing_timestamp_not_rejected(app: FastAPI) -> None:
             "/webhooks/jira/wt-acme", content=raw, headers=headers
         )
     assert resp.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+#  d3bs_webhook_deliveries_total metric
+# ---------------------------------------------------------------------------
+
+
+def _deliveries(metrics: _FakeMetricsBackend) -> list[tuple[str, float, dict[str, str]]]:
+    return [c for c in metrics.counters if c[0] == "d3bs_webhook_deliveries_total"]
+
+
+async def test_metric_queued_on_success(
+    app: FastAPI, metrics: _FakeMetricsBackend
+) -> None:
+    raw, headers = _signed(BODY)
+    async with _client(app) as client:
+        resp = await client.post(
+            "/webhooks/github/wt-acme", content=raw, headers=headers
+        )
+    assert resp.status_code == 200, resp.text
+    assert (
+        "d3bs_webhook_deliveries_total", 1,
+        {"provider": "github", "outcome": "queued"},
+    ) in metrics.counters
+    assert len(_deliveries(metrics)) == 1
+
+
+async def test_metric_bad_signature(
+    app: FastAPI, metrics: _FakeMetricsBackend
+) -> None:
+    raw, headers = _signed(BODY, secret="the-wrong-secret-0123456789")  # gitleaks:allow
+    async with _client(app) as client:
+        resp = await client.post(
+            "/webhooks/github/wt-acme", content=raw, headers=headers
+        )
+    assert resp.status_code == 401
+    assert (
+        "d3bs_webhook_deliveries_total", 1,
+        {"provider": "github", "outcome": "bad_signature"},
+    ) in metrics.counters
+    assert len(_deliveries(metrics)) == 1
+
+
+async def test_metric_unknown_provider_uses_bounded_label(
+    app: FastAPI, metrics: _FakeMetricsBackend
+) -> None:
+    raw, headers = _signed(BODY)
+    async with _client(app) as client:
+        resp = await client.post(
+            "/webhooks/nope/wt-acme", content=raw, headers=headers
+        )
+    assert resp.status_code == 404
+    assert (
+        "d3bs_webhook_deliveries_total", 1,
+        {"provider": "unknown", "outcome": "unknown_provider"},
+    ) in metrics.counters
+    assert all(c[2].get("provider") != "nope" for c in _deliveries(metrics))
+    assert len(_deliveries(metrics)) == 1
+
+
+async def test_metric_duplicate(
+    app: FastAPI, metrics: _FakeMetricsBackend
+) -> None:
+    raw, headers = _signed(BODY)
+    async with _client(app) as client:
+        first = await client.post(
+            "/webhooks/github/wt-acme", content=raw, headers=headers
+        )
+        second = await client.post(
+            "/webhooks/github/wt-acme", content=raw, headers=headers
+        )
+    assert first.status_code == 200
+    assert second.status_code == 409
+    assert (
+        "d3bs_webhook_deliveries_total", 1,
+        {"provider": "github", "outcome": "queued"},
+    ) in metrics.counters
+    assert (
+        "d3bs_webhook_deliveries_total", 1,
+        {"provider": "github", "outcome": "duplicate"},
+    ) in metrics.counters
+    assert len(_deliveries(metrics)) == 2
+
+
+async def test_metric_jira_stale(
+    app: FastAPI, metrics: _FakeMetricsBackend
+) -> None:
+    body = {
+        "webhookEvent": "jira:issue_updated",
+        "timestamp": int((time.time() - 1000) * 1000),  # ~16min old > 300s default
+        "issue": {"key": "X-1", "fields": {"labels": []}},
+    }
+    raw, headers = _signed_jira(body)
+    async with _client(app) as client:
+        resp = await client.post(
+            "/webhooks/jira/wt-acme", content=raw, headers=headers
+        )
+    assert resp.status_code == 400
+    assert (
+        "d3bs_webhook_deliveries_total", 1,
+        {"provider": "jira", "outcome": "stale"},
+    ) in metrics.counters
+    assert len(_deliveries(metrics)) == 1
