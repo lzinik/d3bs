@@ -420,9 +420,28 @@ async def stream_events(request: Request, run_id: str) -> StreamingResponse:
                     # M15: a synthetic reconnect snapshot from
                     # hosted.notify.NotifyRelay — render it the same way
                     # as the connect-time snapshot above.
-                    yield _frame("snapshot", payload["snapshot"], event_id=frame_id)
+                    #
+                    # M8: the relay builds that snapshot off the base,
+                    # unscoped store with no redactor of its own — it
+                    # has no request and so no tenant — so scrub it
+                    # here, on the request path, with the same
+                    # tenant-scoped redactor the connect-time snapshot
+                    # used. Without this a single /events stream ships a
+                    # scrubbed first frame and then a raw reconnect
+                    # frame. Re-resolved per snapshot frame rather than
+                    # reusing `redactor` above: an SSE stream outlives
+                    # the 30s redactor cache, so a credential stored
+                    # mid-stream would otherwise never be picked up.
+                    # `scrub_payload` returns a copy — the payload dict
+                    # is shared with every other subscriber's queue and
+                    # must not be mutated.
+                    relayed = payload["snapshot"]
+                    snap_redactor = await _redactor_for(request)
+                    if snap_redactor is not None:
+                        relayed, _ = snap_redactor.scrub_payload(relayed)
+                    yield _frame("snapshot", relayed, event_id=frame_id)
                     if payload.get("terminal"):
-                        status = payload["snapshot"]["run"]["status"]
+                        status = relayed["run"]["status"]
                         yield _frame(
                             "done", {"run_id": run_id, "status": status}, event_id=frame_id
                         )

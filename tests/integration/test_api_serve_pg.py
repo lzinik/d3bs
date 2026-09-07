@@ -4,11 +4,13 @@ intent rows."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
 import pytest
 
+from d3bs.api.events import SNAPSHOT_EVENT
 from d3bs.hosted import tenants as hosted_tenants
 
 from .conftest import _auth, _client
@@ -278,6 +280,98 @@ async def test_read_path_redacts_non_pattern_tenant_token(
         # globex has no credential matching SECRET, so it isn't scrubbed
         # here — proves the redactor really is tenant-scoped, not global.
         assert SECRET in resp.json()["executions"][0]["error"]
+
+
+async def test_relay_reconnect_snapshot_redacts_tenant_credential(
+    serve_app: Any, two_tenants: dict[str, str]
+) -> None:
+    """M8 + M15: the relay's LISTEN-reconnect snapshot must be scrubbed
+    too, not just the connect-time one.
+
+    ``NotifyRelay._emit_reconnect_snapshots`` (hosted/notify.py) builds
+    its snapshot off the base, unscoped store with no redactor — it has
+    no request, so it has no tenant. ``stream_events`` therefore
+    re-scrubs every relayed snapshot with the request's own
+    tenant-scoped redactor before yielding it; without that, one
+    ``/events`` stream would ship a scrubbed first frame and then a raw
+    reconnect frame carrying the same execution error.
+    """
+    acme = two_tenants["acme"]
+    SECRET = "opaque-relay-replay-pat-matches-no-pattern-000333444"
+    await serve_app.state.cred_store.set(
+        "acme", "jira.token", SECRET, accessor="test"
+    )
+
+    # Seed a run + failed execution directly on the scoped store, as in
+    # `test_read_path_redacts_non_pattern_tenant_token`: nothing has
+    # scrubbed this error at write time.
+    scoped = serve_app.state.base_store.scoped("acme")
+    run_id = "run-relay-replay-redact"
+    await scoped.create_run(
+        run_id=run_id, workflow_name="wf", doc_json="{}", trigger={}
+    )
+    seq = await scoped.begin_execution(
+        run_id=run_id, node_id="check", node_kind="action", epoch=0
+    )
+    await scoped.complete_execution(
+        run_id, seq, status="failed",
+        error=f"401 from jira: token {SECRET} rejected",
+        epoch=0,
+    )
+    # The RUN row stays non-terminal for the whole test: that keeps the
+    # connect-time snapshot from ending the stream before the relayed
+    # one arrives, and it keeps the generator's heartbeat status
+    # re-check from firing. The stream is ended below by a
+    # `workflow.complete` payload instead, exactly as a real worker's
+    # NOTIFY would end it.
+    bus = serve_app.state.bus
+    relay = serve_app.state.relay  # the one create_app wired up
+
+    async with _client(serve_app) as client:
+        request = asyncio.create_task(
+            client.get(f"/api/runs/{run_id}/events", headers=_auth(acme))
+        )
+        try:
+            # `stream_events` subscribes before it builds its snapshot,
+            # so a live run id means the connect-time frame is either
+            # out or queued behind nothing.
+            for _ in range(200):
+                if run_id in bus.live_run_ids():
+                    break
+                await asyncio.sleep(0.05)
+            assert run_id in bus.live_run_ids()
+
+            # A second subscriber sees the raw payload the relay
+            # publishes — the same dict `stream_events` receives.
+            spy = bus.subscribe(run_id)
+            try:
+                await relay._emit_reconnect_snapshots()
+                bus.publish(
+                    run_id,
+                    {"event": "workflow.complete", "run_id": run_id, "status": "failed"},
+                )
+                resp = await asyncio.wait_for(request, 20)
+                raw = await asyncio.wait_for(spy.get(), 5)
+            finally:
+                bus.unsubscribe(run_id, spy)
+        finally:
+            request.cancel()
+
+    assert resp.status_code == 200, resp.text
+    body = resp.text
+    # The relayed frame really did arrive (the connect-time one carries
+    # `"replay": false`) ...
+    assert '"replay": true' in body
+    # ... and no frame on this stream carries the credential.
+    assert SECRET not in body
+    assert "401" in body  # scrubbed, not dropped
+
+    # The relay itself still publishes the unscrubbed snapshot, and
+    # `stream_events` must not have mutated that shared dict in place —
+    # it fans out to every subscriber of this run.
+    assert raw["event"] == SNAPSHOT_EVENT
+    assert raw["snapshot"]["replay"] is True
+    assert SECRET in raw["snapshot"]["executions"][0]["error"]
 
 
 async def test_list_runs_redacts_tenant_credential(
