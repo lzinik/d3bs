@@ -25,9 +25,11 @@ import asyncio
 import logging
 import time
 
+import asyncpg
 import pytest
 
 import d3bs.hosted.store as store_module
+from d3bs.hosted.pg import close_connection
 from d3bs.hosted.store import PostgresWorkflowStore
 
 pytestmark = pytest.mark.requires_postgres
@@ -59,7 +61,7 @@ async def test_close_returns_even_when_a_pool_holder_is_leaked(
         for h in pool._holders
     )
 
-    with caplog.at_level(logging.WARNING, logger="d3bs.hosted.store"):
+    with caplog.at_level(logging.WARNING, logger="d3bs.hosted"):
         start = time.monotonic()
         # Outer `wait_for`: if `store.close()` regresses back to hanging,
         # this makes the TEST fail fast instead of hanging the whole suite.
@@ -70,7 +72,7 @@ async def test_close_returns_even_when_a_pool_holder_is_leaked(
     assert elapsed < 5.0
     assert store._holder._pool is None
     assert any(
-        r.name == "d3bs.hosted.store" and "terminating the pool" in r.getMessage()
+        r.name == "d3bs.hosted.pg" and "terminating the pool" in r.getMessage()
         for r in caplog.records
     )
 
@@ -83,14 +85,15 @@ async def test_close_is_prompt_when_nothing_is_leaked(
     pool = await store._pool()
     assert await pool.fetchval("SELECT 1") == 1
 
-    with caplog.at_level(logging.WARNING, logger="d3bs.hosted.store"):
+    with caplog.at_level(logging.WARNING, logger="d3bs.hosted"):
         start = time.monotonic()
         await store.close()
         elapsed = time.monotonic() - start
 
     assert elapsed < 2.0
     assert not any(
-        r.name == "d3bs.hosted.store" and r.levelno >= logging.WARNING for r in caplog.records
+        r.name.startswith("d3bs.hosted") and r.levelno >= logging.WARNING
+        for r in caplog.records
     )
 
 
@@ -120,7 +123,7 @@ async def test_close_gives_up_on_a_lock_a_wedged_creation_holds(
     squat = asyncio.create_task(squatter())
     await started.wait()
     try:
-        with caplog.at_level(logging.WARNING, logger="d3bs.hosted.store"):
+        with caplog.at_level(logging.WARNING, logger="d3bs.hosted"):
             start = time.monotonic()
             # Outer wait_for: a regression fails the test instead of
             # hanging the suite.
@@ -167,3 +170,34 @@ async def test_creation_finishing_after_a_close_does_not_publish_its_pool(
     with pytest.raises(RuntimeError, match="closed while its pool was being created"):
         await asyncio.wait_for(getter, 10.0)
     assert store._holder._pool is None
+
+
+async def test_close_connection_swallows_a_stalled_close(
+    pg_dsn: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``close_connection`` must return even when the graceful close hangs.
+
+    asyncpg's ``Connection.close(timeout=...)`` aborts the connection when
+    its own timeout fires but then re-raises, and every caller of this
+    helper is on a shutdown or reconnect path where that exception has
+    nowhere useful to go.
+    """
+    conn = await asyncpg.connect(pg_dsn)
+
+    async def never_finishes(*_args: object, **_kwargs: object) -> None:
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(type(conn), "close", never_finishes)
+    with caplog.at_level(logging.WARNING, logger="d3bs.hosted"):
+        start = time.monotonic()
+        # No outer wait_for guard here on purpose: if the helper stopped
+        # swallowing, this raises rather than hanging.
+        await asyncio.wait_for(close_connection(conn, timeout=0.5), 5.0)
+        elapsed = time.monotonic() - start
+
+    assert 0.4 <= elapsed < 5.0
+    assert conn.is_closed()
+    assert any(
+        r.name == "d3bs.hosted.pg" and "aborted instead" in r.getMessage()
+        for r in caplog.records
+    )

@@ -120,6 +120,66 @@ async def create_pool(dsn: str, *, min_size: int = 1, max_size: int = 10) -> asy
     return await asyncpg.create_pool(dsn, min_size=min_size, max_size=max_size)
 
 
+#: Bound on any graceful asyncpg close. A graceful close waits for
+#: in-flight work to finish, and asyncpg 0.31 has a case where that wait
+#: never ends: `PoolConnectionHolder.release()` early-returns on
+#: `is_closed()`, and the `connection_lost` "closing" branch skips
+#: `Connection._cleanup()`, so a connection killed mid-operation (a
+#: `pg_terminate_backend`, a network drop) can leave a holder in use
+#: forever and `Pool.close()` waiting on it forever. Seen as a
+#: fail-stopped worker that logged "Pool.close() is taking over 60
+#: seconds" and never exited (H9; phase5_exit returncode=None, 2 of 10
+#: runs). 10s is generous for work that is legitimately still draining at
+#: shutdown while keeping shutdown itself prompt.
+POOL_CLOSE_TIMEOUT_SECONDS: float = 10.0
+
+
+async def close_pool(pool: asyncpg.Pool, *, timeout: float = POOL_CLOSE_TIMEOUT_SECONDS) -> None:
+    """Close a pool gracefully, or terminate it if that stalls.
+
+    Always returns: never let a shutdown path block on the wait
+    described at ``POOL_CLOSE_TIMEOUT_SECONDS``. asyncpg's own
+    ``Pool.close()`` docstring recommends exactly this ``wait_for``.
+    """
+    try:
+        await asyncio.wait_for(pool.close(), timeout)
+    except TimeoutError:
+        _log.warning(
+            "Pool.close() did not complete within %.1fs; terminating the pool."
+            " At least one connection was never released to its holder — see"
+            " POOL_CLOSE_TIMEOUT_SECONDS.",
+            timeout,
+        )
+        # asyncpg's cancelled close() already calls terminate() itself, but
+        # call it again defensively: terminate() is idempotent once the pool
+        # is closed, and we never want to rely on an implementation detail of
+        # a library we don't own.
+        pool.terminate()
+
+
+async def close_connection(
+    conn: asyncpg.Connection, *, timeout: float = POOL_CLOSE_TIMEOUT_SECONDS
+) -> None:
+    """Close one connection gracefully, or abort it if that stalls.
+
+    ``Connection.close()`` takes a timeout of its own, but do not rely on
+    it: it only starts once asyncpg has awaited any in-flight
+    cancellation waiters, and those awaits are themselves unbounded. Bound
+    the whole call instead — asyncpg aborts the connection when the close
+    is cancelled, so the fallback below is belt-and-braces.
+    """
+    try:
+        await asyncio.wait_for(conn.close(), timeout)
+    except TimeoutError:
+        _log.warning(
+            "Connection.close() did not complete within %.1fs; the connection"
+            " was aborted instead.",
+            timeout,
+        )
+        # asyncpg aborted it on the way out; this only re-runs its cleanup.
+        conn.terminate()
+
+
 async def _acquire_schema_lock(conn: asyncpg.Connection, *, timeout: float = 30.0) -> None:
     """Non-blocking, polled acquisition — see module docstring."""
     deadline = time.monotonic() + timeout
