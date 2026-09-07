@@ -111,9 +111,11 @@ async def list_runs(
         limit=limit, offset=offset, status=status, workflow=workflow
     )
     await _load_liveness(request, [r.run_id for r in rows if r.status == "running"])
+    redactor = await _redactor_for(request)
     return {
         "runs": [
-            RunSummary.from_row(r, live=_is_live(request, r.run_id)) for r in rows
+            RunSummary.from_row(r, live=_is_live(request, r.run_id), redactor=redactor)
+            for r in rows
         ]
     }
 
@@ -126,11 +128,12 @@ async def get_run(request: Request, run_id: str) -> RunDetail:
     store = _store(request)
     counts = await store.counts(run_id)
     waiting = await store.waiting_inputs(run_id) if run.status == "parked" else []
+    redactor = await _redactor_for(request)
     return RunDetail.from_row_detail(
         run,
         live=_is_live(request, run_id),
         counts=counts,
-        redactor=request.app.state.redactor,
+        redactor=redactor,
         waiting=waiting,
     )
 

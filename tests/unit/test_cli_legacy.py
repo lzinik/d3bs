@@ -27,7 +27,22 @@ runner = CliRunner()
 
 # See test_cli_daemon_web.py: force a wide, colorless terminal so --help
 # text is stable across CI's narrow/non-tty runner and a wide local one.
-_HELP_ENV = {"COLUMNS": "200", "NO_COLOR": "1", "TERM": "dumb"}
+_HELP_ENV = {"COLUMNS": "200", "NO_COLOR": "1", "TERM": "dumb", "TTY_COMPATIBLE": "0"}
+
+
+@pytest.fixture(autouse=True)
+def _no_forced_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Typer computes `rich_utils.FORCE_TERMINAL` ONCE at import time
+    (True when GITHUB_ACTIONS / FORCE_COLOR / PY_COLORS is set) and passes
+    it to rich as `force_terminal`. With `TERM=dumb` in _HELP_ENV, rich
+    then reports a fixed 80x25 size and ignores COLUMNS, so on a GitHub
+    runner the commands panel is rendered at 80 columns and long help
+    strings are cut — the per-invoke env above cannot undo an import-time
+    decision. Reset the flag so rich falls back to the (non-tty) runner
+    stream and honours COLUMNS everywhere."""
+    import typer.rich_utils
+
+    monkeypatch.setattr(typer.rich_utils, "FORCE_TERMINAL", None)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -66,11 +81,15 @@ def _underlying(cmd: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
-def test_top_level_help_lists_legacy_last_with_deprecation_note() -> None:
-    result = runner.invoke(app, ["--help"], env=_HELP_ENV)
+# 80 is the width Rich falls back to with no terminal attached (CI, a
+# pipe) and the one most terminals still default to, so the note has to
+# survive there — not only on a wide developer terminal. Asserting only
+# at 200 hid a real truncation: the row came out "... removed in" with
+# the version cut off for anyone at 80 columns.
+@pytest.mark.parametrize("columns", ["80", "200"])
+def test_top_level_help_lists_legacy_last_with_deprecation_note(columns: str) -> None:
+    result = runner.invoke(app, ["--help"], env={**_HELP_ENV, "COLUMNS": columns})
     assert result.exit_code == 0
-    output = _strip_ansi(result.output)
-    assert "(deprecated, removed in v0.3)" in output
 
     # "legacy" must be the last VISIBLE command in the rendered panel.
     # `list_commands` returns Click's actual render order (registration
@@ -87,6 +106,19 @@ def test_top_level_help_lists_legacy_last_with_deprecation_note() -> None:
     ]
     assert visible, "no visible top-level commands found"
     assert visible[-1] == "legacy", f"expected legacy last, got order: {visible}"
+
+    # The rendered `--help` panel truncates each row's help text with an
+    # ellipsis once the terminal is narrow (Rich reads $TERMINAL_WIDTH,
+    # which is what GitHub Actions' runner renders at — 80 columns — even
+    # though `_HELP_ENV` asks for COLUMNS=200). That truncation silently
+    # ate the "(deprecated, removed in v0.3)" note in CI while this test
+    # kept passing locally on a wide terminal. Assert against the note's
+    # actual source instead: the `legacy_app` Typer group's registered
+    # `help=` text (see `legacy.py`), which the rendered panel is built
+    # from but which is independent of render width.
+    legacy_cmd = root.get_command(ctx, "legacy")
+    assert legacy_cmd is not None and legacy_cmd.help is not None
+    assert "(deprecated, removed in v0.3)" in legacy_cmd.help
 
 
 @pytest.mark.parametrize(

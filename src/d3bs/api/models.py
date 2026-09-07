@@ -31,12 +31,20 @@ class RunSummary(BaseModel):
     llm_managed: bool = False
 
     @classmethod
-    def from_row(cls, row: RunRow, *, live: bool) -> RunSummary:
+    def from_row(
+        cls, row: RunRow, *, live: bool, redactor: Any | None = None
+    ) -> RunSummary:
+        # M8 belt-and-braces: the one read-path scrub point for
+        # `status_reason`, shared by `list_runs`, `from_row_detail` and
+        # `build_snapshot` (each passes its `_redactor_for` result).
+        status_reason = row.status_reason
+        if redactor is not None and status_reason is not None:
+            status_reason = redactor.scrub(status_reason).text
         return cls(
             run_id=row.run_id,
             workflow_name=row.workflow_name,
             status=row.status,
-            status_reason=row.status_reason,
+            status_reason=status_reason,
             wake_at=row.wake_at,
             created_at=row.created_at,
             updated_at=row.updated_at,
@@ -96,20 +104,22 @@ class RunDetail(RunSummary):
         # H5: `doc` is the stored TEMPLATE — ${secret:KEY}/${VAR}
         # references, never resolved values (the engine resolves those
         # per action leaf at bind time and never persists them). Safe
-        # by construction, but scrub it and `status_reason` anyway as
-        # belt-and-braces (same presentation-layer pattern as
-        # `Execution.from_row`; stored values stay raw).
+        # by construction, but scrub it anyway as belt-and-braces (same
+        # presentation-layer pattern as `Execution.from_row`; stored
+        # values stay raw). `status_reason` is scrubbed once, by
+        # `RunSummary.from_row` below. `trigger` is caller-supplied
+        # (webhook body / trigger inputs), so unlike `doc` it can
+        # genuinely carry a raw credential — this read-path scrub is its
+        # only presentation-layer defense.
         doc = json.loads(row.doc_json)
-        status_reason = row.status_reason
+        trigger = row.trigger
         if redactor is not None:
             doc, _ = redactor.scrub_payload(doc)
-            if status_reason is not None:
-                status_reason = redactor.scrub(status_reason).text
-        summary = RunSummary.from_row(row, live=live).model_dump()
-        summary["status_reason"] = status_reason
+            trigger, _ = redactor.scrub_payload(trigger)
+        summary = RunSummary.from_row(row, live=live, redactor=redactor).model_dump()
         return cls(
             **summary,
-            trigger=row.trigger,
+            trigger=trigger,
             doc=doc,
             counts=counts,
             waiting=[

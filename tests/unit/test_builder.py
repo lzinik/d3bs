@@ -10,10 +10,12 @@ import pytest
 
 from d3bs.core.builder import (
     BuilderContext,
+    BuilderError,
     BuilderService,
     compile_graph,
     doc_to_yaml,
     needs_setup,
+    recorder_parameter_summary,
     validate_generated,
 )
 from d3bs.core.pipeline import StageResult
@@ -433,6 +435,123 @@ async def test_generate_exhaustion_degrades_gracefully() -> None:
     assert len(runner.prompts) == 3
     assert result["yaml"].startswith("workflow:")  # best-effort doc still lands
     assert any(s["node_id"] == "a" for s in result["errors_structured"])
+
+
+@pytest.mark.anyio
+async def test_generate_empty_recorder_round_counts_as_repair_round() -> None:
+    runner = ScriptedBuilderRunner([{}, _ir_dump()])
+    service = await _service(runner)
+    result = await service.generate("watch my PR", plan=None)
+    assert result["ok"] is True
+    assert result["repair_rounds"] == 1
+    assert len(runner.prompts) == 2
+    assert "did not call record_workflow_graph with the required shape" in runner.prompts[1]
+    assert "Call record_workflow_graph exactly once with these parameters:" in runner.prompts[1]
+    assert "nodes (list)" in runner.prompts[1]
+    assert "edges (list)" in runner.prompts[1]
+    assert '"to": "done"' in runner.prompts[1]
+    assert "did not call" not in runner.prompts[0]
+    assert result["token_usage"]["input_tokens"] == 200
+
+
+@pytest.mark.anyio
+async def test_generate_invalid_recorder_outputs_count_as_repair_round() -> None:
+    runner = ScriptedBuilderRunner([{"name": "x_wf"}, _ir_dump()])
+    service = await _service(runner)
+    result = await service.generate("watch my PR", plan=None)
+    assert result["ok"] is True
+    assert result["repair_rounds"] == 1
+    assert "failed validation" in runner.prompts[1]
+    assert "nodes" in runner.prompts[1]
+
+
+@pytest.mark.anyio
+async def test_generate_all_empty_rounds_raise_after_budget() -> None:
+    runner = ScriptedBuilderRunner([{}, {}, {}])
+    service = await _service(runner)
+    with pytest.raises(BuilderError):
+        await service.generate("watch my PR", plan=None)
+    assert len(runner.prompts) == 3
+    assert "did not call record_workflow_graph" in runner.prompts[1]
+    assert "did not call record_workflow_graph" in runner.prompts[2]
+
+
+@pytest.mark.anyio
+async def test_generate_empty_round_after_invalid_doc_keeps_best_doc() -> None:
+    bad = _ir_dump(
+        nodes=[{"id": "a", "kind": "agent", "agent": "ghost_agent"}],
+        edges=[{"from": "a", "to": "done"}],
+    )
+    runner = ScriptedBuilderRunner([bad, {}, {}])
+    service = await _service(runner)
+    result = await service.generate("watch my PR", plan=None)
+    assert result["ok"] is False
+    assert result["repair_rounds"] == 3
+    assert result["yaml"].startswith("workflow:")
+    assert any(s["node_id"] == "a" for s in result["errors_structured"])
+    assert "ghost_agent" in runner.prompts[2]
+    assert "did not call record_workflow_graph" in runner.prompts[2]
+
+
+class _FailingRunner:
+    """StageRunner fake: always reports a driver/transport failure."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def __call__(self, stage: Any, spec: Any, inputs: Any, sandbox: Any) -> StageResult:
+        self.calls += 1
+        return StageResult(status="failed", outputs={}, error="boom", token_usage=None)
+
+
+@pytest.mark.anyio
+async def test_generate_driver_failure_still_raises_immediately() -> None:
+    runner = _FailingRunner()
+
+    async def ctx() -> BuilderContext:
+        return CTX
+
+    service = BuilderService(runner, ctx)
+    with pytest.raises(BuilderError, match="boom"):
+        await service.generate("watch my PR", plan=None)
+    assert runner.calls == 1
+
+
+@pytest.mark.anyio
+async def test_plan_empty_recorder_round_retries_with_feedback() -> None:
+    plan_out = {
+        "summary": "Watch the PR",
+        "trigger_type": "manual",
+        "trigger_provider": "",
+        "steps": [
+            {"description": "check CI", "kind": "action", "agent": "", "action": "repo.check_mr"}
+        ],
+        "assumptions": ["poll every 15m"],
+        "clarifying_questions": [],
+    }
+    runner = ScriptedBuilderRunner([{}, plan_out])
+    service = await _service(runner)
+    plan = await service.plan("watch my PR")
+    assert plan["plan"]["steps"][0]["action"] == "repo.check_mr"
+    assert len(runner.prompts) == 2
+    assert "did not call record_workflow_plan with the required shape" in runner.prompts[1]
+    assert "steps (list)" in runner.prompts[1]
+    assert plan["token_usage"]["input_tokens"] == 200
+
+
+@pytest.mark.anyio
+async def test_plan_all_empty_rounds_raise_after_budget() -> None:
+    runner = ScriptedBuilderRunner([{}, {}, {}])
+    service = await _service(runner)
+    with pytest.raises(BuilderError):
+        await service.plan("watch my PR")
+    assert len(runner.prompts) == 3
+
+
+def test_recorder_parameter_summary_matches_shallow_schema() -> None:
+    summary = recorder_parameter_summary(BUILDER_GRAPH_TOOL_NAME)
+    assert summary.startswith("name (str)")
+    assert "nodes (list), edges (list), limits (dict)" in summary
 
 
 @pytest.mark.anyio
