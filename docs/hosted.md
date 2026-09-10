@@ -632,9 +632,16 @@ mode.
   for a tenant on Anthropic's own API, not just a workaround. Workaround
   for a tenant that specifically wants the SDK harness: a dedicated
   worker process per tenant.
-- Serve-mode API scrubbing is pattern-only; per-tenant known-literal
-  scrubbing happens where events originate (the worker, which resolves
-  the credentials — PR5).
+- Serve-mode scrubbing is two-layer and neither layer is total. The
+  worker scrubs at write time with the tenant's known literals (the
+  primary defense — it resolves the credentials), and the API read path
+  re-scrubs with a short-lived per-tenant known-literal redactor built
+  from the credential store (`api/runs.py::_redactor_for`), covering
+  `/runs`, `/runs/{id}`, `/executions`, `/channels` and both SSE snapshot
+  frames. What is NOT covered: a third-party secret the platform never
+  stored is matched by regex only, and SSE *log* frames rely on the
+  write-time scrub alone (re-scrubbing every log frame per subscriber was
+  judged too costly for the hot path).
 - The double-driver window is now fenced by owner-epoch, not merely
   narrowed: a worker stalled longer than lease+grace is reaped and its
   run reclaimed by another worker's `resume()` (a fresh `acquire_run`
