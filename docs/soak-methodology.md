@@ -444,8 +444,8 @@ improvement) signal this tier exists to catch.
 
 ### CI wiring
 
-`.github/workflows/nightly.yml` runs two additive jobs (never gates PR
-CI): `builder-eval-qwen` starts a digest-pinned `ollama/ollama` container,
+`.github/workflows/weekly.yml` runs one additive job (never gates PR CI):
+`builder-eval-qwen` starts a digest-pinned `ollama/ollama` container,
 pulls `qwen2.5:3b`, and runs the harness against
 `tests/eval/baselines/qwen2.5-3b.json` — on a **4-prompt subset**
 (`--only ...`, concurrency 1, 600 s per prompt) because the CPU-only
@@ -453,9 +453,19 @@ runner is ~5-6x slower than a workstation and the full set no longer
 fits the job (on 2026-09-04, pre-#95, 15/20 prompts hit the 180 s cap
 and the step took 28 min). Treat that job as a wiring smoke test; the
 model's score is measured locally over all 20 prompts with
-`make eval-builder`. `builder-eval-hosted` runs the
-same harness against a hosted OpenAI-compatible endpoint IF the
-`D3BS_EVAL_BASE_URL`/`D3BS_EVAL_MODEL` repository variables and the
-`D3BS_EVAL_API_KEY` secret are configured, and otherwise skips itself
-with a `::notice::` — it never fails the nightly run just because no
-hosted credential exists yet.
+`make eval-builder`.
+
+Read its `--fail-under-baseline` honestly: the committed floor for this
+model is `0.0`, so `score >= floor` holds for any score and the gate
+cannot fail on model quality. What fails it is the wiring breaking —
+Ollama not starting, the pull failing, the driver or recorder tools
+erroring, no report written.
+
+It moved from nightly to weekly on 2026-09-10: it was 15-21 min of a
+~23 min nightly and the wiring it proves is slow-moving. A companion
+`builder-eval-hosted` job used to run the same harness against a hosted
+OpenAI-compatible endpoint, gated on repository variables and a secret;
+it was removed on the same date after skipping every run since it was
+added, because no hosted endpoint was ever configured. Point
+`make eval-builder` at a hosted endpoint with `EVAL_BASE_URL`/
+`EVAL_MODEL` to get the same measurement on demand.
