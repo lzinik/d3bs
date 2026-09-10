@@ -1,0 +1,112 @@
+name: weekly
+
+# The expensive checks that do not need to run every night.
+#
+# Split out of nightly.yml (2026-09-10 nightly audit): the qwen builder eval
+# was 15-21 minutes of a ~23 minute nightly, roughly two thirds of the whole
+# run, and its committed baseline floor is 0.0 — `score >= floor` is true for
+# any score, so it cannot fail on model quality. What it genuinely proves is
+# that the wiring still works end to end: a real Ollama server, the
+# openai-compatible driver, the recorder tools and the report writer. That is
+# worth checking, but it is slow-moving integration, not a daily signal, so it
+# runs weekly instead of nightly and keeps its full 4-prompt subset rather
+# than being thinned to one prompt.
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+# One weekly run at a time; queue a manual dispatch behind a scheduled run
+# rather than cancelling it (same posture as nightly.yml).
+concurrency:
+  group: weekly-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  builder-eval-qwen:
+    name: builder eval (qwen2.5:3b via Ollama)
+    runs-on: ubuntu-latest
+    # PR 5.4 / plan §3 item 8: the builder eval harness
+    # (scripts/builder_eval.py, tests/eval/) against a real local model.
+    # This runner is CPU-only and ~5-6x slower than a dev workstation: on
+    # 2026-09-04 the full 20-prompt set took 27m46s and 15 prompts hit the
+    # 180 s per-prompt cap, i.e. the job measured the runner, not the model.
+    # With BuilderService now spending its whole 3-round repair budget
+    # (d3bs #95) a full run would exceed an hour, so this leg runs a
+    # 4-prompt subset (`--only`, ids from the canonical prompts file) at
+    # concurrency 1 with a 600 s per-prompt cap: worst case 40 min of
+    # eval plus ~1.5 min of setup. It is a wiring smoke test (driver,
+    # recorder tools, Ollama). Read `--fail-under-baseline` honestly: the
+    # committed floor for this model is 0.0, so `score >= floor` holds for
+    # any score and the gate cannot fail on quality — what fails it is the
+    # wiring breaking (Ollama not starting, the pull failing, the driver or
+    # recorder tools erroring, no report written). The model's real score is
+    # measured locally over all 20 prompts (`make eval-builder`), see
+    # docs/soak-methodology.md.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.11.23"
+          python-version: "3.12"
+
+      - name: Sync deps (dev extra, locked)
+        run: uv sync --frozen --extra dev
+
+      - name: Start Ollama (digest-pinned image; no unpinned `curl | sh`)
+        # Supply chain (Phase 4.1 / H13, M20 decision #18): the image is
+        # pinned by digest, not by the mutable `latest` tag. Digest
+        # resolved from tag `ollama/ollama:latest` via `docker buildx
+        # imagetools inspect ollama/ollama:latest` on 2026-09-04 (the
+        # multi-arch index digest, which resolves to this runner's
+        # linux/amd64 manifest automatically) — re-resolve and update the
+        # pin + this comment together when bumping the model image.
+        run: |
+          docker run -d --name ollama -p 11434:11434 \
+            ollama/ollama@sha256:32931b46719f673c05fdbaa81ccb26da18ea4a1c57590a754874ab28ba269eb2
+
+      - name: Wait for Ollama to accept connections
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:11434/api/tags >/dev/null; then
+              echo "Ollama is up"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Ollama never came up" >&2
+          docker logs ollama || true
+          exit 1
+
+      - name: Pull qwen2.5:3b
+        run: docker exec ollama ollama pull qwen2.5:3b
+
+      - name: Run the builder eval against qwen2.5:3b
+        env:
+          # Ollama is loopback HTTP on this runner — the same opt-in the
+          # generic driver's egress policy needs locally (core/urlpolicy.py);
+          # see docs/soak-methodology.md's builder-eval tier / tests/live's
+          # Ollama leg for the same pattern.
+          D3BS_EGRESS_ALLOW_HTTP: "1"
+          D3BS_EGRESS_ALLOW_HOSTS: "127.0.0.1"
+        run: |
+          uv run python scripts/builder_eval.py \
+            --base-url http://127.0.0.1:11434/v1 --api-key ollama --model qwen2.5:3b \
+            --only fanout_notify_and_link,context_rag_search,nonexistent_service,underspecified_notify_me \
+            --max-concurrency 1 --timeout-seconds 600 \
+            --baseline tests/eval/baselines/qwen2.5-3b.json --fail-under-baseline \
+            --out builder-eval-qwen.json
+
+      - name: Upload eval report artifact
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: builder-eval-qwen-${{ github.sha }}
+          path: builder-eval-qwen.json
+          retention-days: 14

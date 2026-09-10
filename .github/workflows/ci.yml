@@ -220,6 +220,28 @@ jobs:
           uv run coverage combine
           uv run coverage report
 
+      - name: Build the browsable coverage report
+        # Nightly used to run this whole unit+integration suite a second time
+        # purely to produce these files. That job was removed once this leg
+        # started measuring integration coverage too (2026-09-03): the data
+        # already exists here, so render it here instead of paying for a
+        # duplicate run every night.
+        if: always()
+        run: |
+          uv run coverage html
+          uv run coverage xml
+
+      - name: Upload coverage artifact
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: coverage-${{ github.sha }}
+          path: |
+            .coverage
+            coverage.xml
+            htmlcov/
+          retention-days: 14
+
   # ─────────────────────────────────────────────────────────────────────────
   #  No-SDK leg — the vendor-neutrality gate: engine, workflow CLI, and the
   #  guarded test suite must work without the optional claude-agent-sdk.

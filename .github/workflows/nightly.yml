@@ -35,13 +35,34 @@ jobs:
       - name: Verify Docker is available on the runner
         run: docker --version && docker info | head -20
 
+      - name: Build the sandbox image the tests require
+        # `tests/phase0/test_docker_sandbox.py` skips its ENTIRE module unless
+        # `d3bs-sandbox:latest` exists locally (see its `pytestmark` list). PR
+        # CI builds this same Dockerfile, but tags it `d3bs-sandbox:ci` and
+        # only smoke-tests the image contents; images do not carry between
+        # jobs or workflows, so this job has to build its own copy under the
+        # tag the tests actually look for.
+        run: docker build -f Dockerfile.sandbox -t d3bs-sandbox:latest .
+
       - name: Run phase0 Docker integration tests
         # These mount real volumes, exec into a real container, and exercise
         # the 1:1 path-mapping invariant. Skipped in PR CI because they're
         # slow (~30-90s) and Docker-bound, but absolutely critical to catch
         # regressions in the load-bearing sandbox path.
+        #
+        # `-rs` prints a reason for every skip, and the guard below turns a
+        # silently-skipped sandbox suite into a failure. Without the build
+        # step above all 13 sandbox tests skipped every night while this job
+        # reported success, having actually run only the 10 sub-5ms hook unit
+        # tests that PR CI already runs three times over.
         run: |
-          uv run pytest tests/phase0/ -q --tb=short --durations=10
+          set -euo pipefail
+          uv run pytest tests/phase0/ -q --tb=short -rs --durations=10 \
+            | tee phase0-report.txt
+          if grep -qE '^SKIPPED .*test_docker_sandbox' phase0-report.txt; then
+            echo "::error::sandbox suite skipped instead of running; is d3bs-sandbox:latest missing? See the -rs reasons above."
+            exit 1
+          fi
         # Fail the workflow on regression — this is the load-bearing test.
         # We don't continue-on-error here.
 
@@ -53,75 +74,6 @@ jobs:
       #   env:
       #     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       #   run: uv run pytest tests/phase0/test_sandbox_spike_e2e.py -q
-
-  pytest-coverage:
-    name: pytest with coverage
-    runs-on: ubuntu-latest
-    # Postgres so this job can run tests/integration/ too (PR 2.7 / M22) —
-    # unit-only coverage never sees hosted/* at all (tests/unit is
-    # structurally forbidden from importing d3bs.hosted), so a unit-only
-    # number understates the real picture and can't move the fail-under
-    # floor ci.yml's postgres leg enforces.
-    services:
-      postgres:
-        image: pgvector/pgvector:pg17
-        env:
-          POSTGRES_PASSWORD: d3bs
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      D3BS_TEST_POSTGRES_DSN: postgresql://postgres:d3bs@localhost:5432/postgres
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
-        with:
-          version: "0.11.23"
-          python-version: "3.12"
-
-      - name: Sync deps (dev + claude + postgres extras, locked)
-        run: uv sync --frozen --extra dev --extra claude --extra postgres
-
-      - name: Enable coverage for subprocesses
-        # See ci.yml's postgres leg for why: `d3bs worker` child
-        # processes need this to report at all.
-        run: |
-          SITE_PACKAGES=$(uv run python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
-          echo "import coverage; coverage.process_startup()" > "$SITE_PACKAGES/coverage_subprocess.pth"
-          echo "COVERAGE_PROCESS_START=$GITHUB_WORKSPACE/pyproject.toml" >> "$GITHUB_ENV"
-
-      - name: Run tests with coverage
-        # Run the same two suites PR CI runs (unit + postgres integration),
-        # combined, so this is a daily snapshot of the SAME number ci.yml's
-        # postgres leg gates on.
-        run: |
-          uv run coverage run -m pytest tests/unit/ tests/phase0/test_hook_unit.py -q
-          uv run coverage run -m pytest tests/integration/ -q
-          echo "coverage fragments before combine: $(ls -la .coverage.* 2>/dev/null | wc -l)"
-          uv run coverage combine
-          # --skip-covered/--sort=cover shape the daily-snapshot VIEW;
-          # the enforcement floor comes from pyproject.toml's
-          # [tool.coverage.report] fail_under regardless.
-          uv run coverage report --skip-covered --sort=cover
-          uv run coverage html
-          uv run coverage xml
-
-      - name: Upload coverage artifact
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: coverage-${{ github.sha }}
-          path: |
-            .coverage
-            coverage.xml
-            htmlcov/
-          retention-days: 14
 
   soak-tier1:
     name: soak Tier 1 (mock providers)
@@ -186,87 +138,6 @@ jobs:
 
       - name: Run the exit harness
         run: uv run python scripts/phase5_exit.py
-
-  builder-eval-qwen:
-    name: builder eval (qwen2.5:3b via Ollama)
-    runs-on: ubuntu-latest
-    # PR 5.4 / plan §3 item 8: the builder eval harness
-    # (scripts/builder_eval.py, tests/eval/) against a real local model.
-    # This runner is CPU-only and ~5-6x slower than a dev workstation: on
-    # 2026-09-04 the full 20-prompt set took 27m46s and 15 prompts hit the
-    # 180 s per-prompt cap, i.e. the job measured the runner, not the model.
-    # With BuilderService now spending its whole 3-round repair budget
-    # (d3bs #95) a full run would exceed an hour, so this leg runs a
-    # 4-prompt subset (`--only`, ids from the canonical prompts file) at
-    # concurrency 1 with a 600 s per-prompt cap: worst case 40 min of
-    # eval plus ~1.5 min of setup. It is a wiring smoke test (driver,
-    # recorder tools, Ollama) gated on the committed floor; the model's
-    # real score is measured locally over all 20 prompts (`make
-    # eval-builder`), see docs/soak-methodology.md.
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
-        with:
-          version: "0.11.23"
-          python-version: "3.12"
-
-      - name: Sync deps (dev extra, locked)
-        run: uv sync --frozen --extra dev
-
-      - name: Start Ollama (digest-pinned image; no unpinned `curl | sh`)
-        # Supply chain (Phase 4.1 / H13, M20 decision #18): the image is
-        # pinned by digest, not by the mutable `latest` tag. Digest
-        # resolved from tag `ollama/ollama:latest` via `docker buildx
-        # imagetools inspect ollama/ollama:latest` on 2026-09-04 (the
-        # multi-arch index digest, which resolves to this runner's
-        # linux/amd64 manifest automatically) — re-resolve and update the
-        # pin + this comment together when bumping the model image.
-        run: |
-          docker run -d --name ollama -p 11434:11434 \
-            ollama/ollama@sha256:32931b46719f673c05fdbaa81ccb26da18ea4a1c57590a754874ab28ba269eb2
-
-      - name: Wait for Ollama to accept connections
-        run: |
-          for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:11434/api/tags >/dev/null; then
-              echo "Ollama is up"
-              exit 0
-            fi
-            sleep 2
-          done
-          echo "Ollama never came up" >&2
-          docker logs ollama || true
-          exit 1
-
-      - name: Pull qwen2.5:3b
-        run: docker exec ollama ollama pull qwen2.5:3b
-
-      - name: Run the builder eval against qwen2.5:3b
-        env:
-          # Ollama is loopback HTTP on this runner — the same opt-in the
-          # generic driver's egress policy needs locally (core/urlpolicy.py);
-          # see docs/soak-methodology.md's builder-eval tier / tests/live's
-          # Ollama leg for the same pattern.
-          D3BS_EGRESS_ALLOW_HTTP: "1"
-          D3BS_EGRESS_ALLOW_HOSTS: "127.0.0.1"
-        run: |
-          uv run python scripts/builder_eval.py \
-            --base-url http://127.0.0.1:11434/v1 --api-key ollama --model qwen2.5:3b \
-            --only fanout_notify_and_link,context_rag_search,nonexistent_service,underspecified_notify_me \
-            --max-concurrency 1 --timeout-seconds 600 \
-            --baseline tests/eval/baselines/qwen2.5-3b.json --fail-under-baseline \
-            --out builder-eval-qwen.json
-
-      - name: Upload eval report artifact
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: builder-eval-qwen-${{ github.sha }}
-          path: builder-eval-qwen.json
-          retention-days: 14
 
   builder-eval-hosted:
     name: builder eval (hosted model, optional)
