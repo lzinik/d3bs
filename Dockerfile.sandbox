@@ -80,10 +80,10 @@ RUN apt-get update -qq \
         python3-venv \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m pip install --break-system-packages --no-cache-dir \
-        "pip==26.2.1" \
+        "pip==26.3.1" \
         "ruff==0.16.6" \
         "pytest==9.1.1" \
-        "uv==0.12.9"
+        "uv==0.13.14"
 
 # ---------- Node.js toolchain (LTS) + common test runners
 # We install npm packages globally so `npm test` / `eslint` / `jest` resolve
@@ -118,7 +118,7 @@ RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key -o /tmp
     # bundled node-tar/brace-expansion/ip-address versions are known and
     # reproducible; .trivyignore.yaml's justifications name this exact
     # version's vendored CVEs.
-    && npm install -g npm@12.0.2 \
+    && npm install -g npm@12.2.3 \
     # typescript pinned to the 5.x (pure-JS) line: typescript >=7 bundles a
     # Go-compiled tsc whose embedded Go stdlib accumulates CVEs we cannot
     # patch (only Microsoft rebuilding typescript can). Repos that need TS7
