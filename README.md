@@ -1,13 +1,25 @@
 # d3bs
 
 > Stateful graph workflows for AI dev automation — build cyclical multi-agent
-> graphs in a visual editor, run them durably, bring any model (or none).
+> graphs, run them durably, bring any model (or none).
 
 [![ci](https://github.com/lzinik/d3bs/actions/workflows/ci.yml/badge.svg)](https://github.com/lzinik/d3bs/actions/workflows/ci.yml)
 [![security](https://github.com/lzinik/d3bs/actions/workflows/security.yml/badge.svg)](https://github.com/lzinik/d3bs/actions/workflows/security.yml)
 ![python](https://img.shields.io/badge/python-3.12%2B-blue)
-![license](https://img.shields.io/badge/license-proprietary-lightgrey)
-![hosted](https://img.shields.io/badge/hosted%20mode-private%20beta-orange)
+![license](https://img.shields.io/badge/license-Apache--2.0-blue)
+
+![The visual workflow editor: a cyclical agent graph on a React Flow canvas with a typed node inspector](docs/media/editor.png)
+
+<p>
+  <img src="docs/media/templates.png" alt="The new-workflow dialog: start blank, describe it for the AI builder, or pick a template" width="49%">
+  <img src="docs/media/agents.png" alt="The Agents section: built-in agents with customize and revert, and a live instruction editor" width="49%">
+</p>
+
+> **About the screenshots.** They come from the d3bs web UI, which is a
+> separate front-end repository that is not public yet. Everything in
+> this repository is driven through the CLI and the REST API (see
+> [`docs/web.md`](docs/web.md)); `d3bs web` serves that API with the
+> engine and scheduler in-process and does not bundle the UI.
 
 ---
 
@@ -27,27 +39,28 @@ crashed process resumes exactly where it stopped.
   **your own AI harness** — Claude Code, Codex, Gemini CLI, or any
   MCP-capable client — with the `d3bs-runtime` sidecar doing the
   deterministic side effects. No d3bs API key involved.
-- **Visual editor.** `d3bs web` serves a control plane with a React Flow
-  graph editor — typed per-node inspectors, budget/trigger editors, and
-  validation errors anchored on the canvas — plus an **Agents** section
-  (customize any builtin with one-click revert, or create your own; the
-  instruction editor detects template parameters live), a run monitor
-  with live event streams, a template gallery, and connector management.
+- **Control plane API.** `d3bs web` serves a REST + SSE API with the
+  engine and wake scheduler in-process: workflow CRUD, run triggering,
+  live run event streams, agent customization, AI-assisted workflow
+  authoring, connector management and export packs. The web UI shown in
+  the screenshots is a client of this API and lives in a separate repo
+  (not public yet); the CLI is the other client.
 - **AI-assisted authoring.** Describe a workflow in English and the
   builder plans it (you approve the plan), generates the graph, and
   repairs it against validation; a **canvas copilot** chat edits the live
   graph ("route failures to escalated") and answers questions about it;
   agent instructions draft with AI. All of it runs on whatever model you
-  configured — including local ones.
+  configured — including local ones. These are API features, surfaced in
+  the web UI.
 - **Connects to your tools.** Jira, GitHub, and GitLab providers; webhook
   triggers map provider payloads into workflow inputs.
-- **Self-hosted, with hosted in private beta.** Single-user on SQLite
-  (`d3bs web`) is the primary, recommended path. Multi-tenant on
+- **Self-hosted first; hosted mode is experimental.** Single-user on
+  SQLite (`d3bs web`) is the primary, recommended path. Multi-tenant on
   Postgres (`d3bs serve` + `d3bs worker`) — per-tenant API keys,
   encrypted credentials, webhook ingress, usage metering, a context
-  store — exists and is CI-tested, but is offered as a private beta to
-  trusted tenants until task-per-run compute isolation lands; see
-  "Delivery modes" below.
+  store — is implemented and CI-tested and you can run it yourself, but
+  it is experimental: no one operates it as a service, and per-run
+  compute isolation is still process-level. See "Delivery modes" below.
 
 The design spine is **LLM decides, orchestrator acts**: agents return
 Pydantic-validated structured data via recorder tools; deterministic Python
@@ -73,29 +86,27 @@ for the deployment-shaped detail on the two server modes.
 | --- | --- | --- | --- |
 | **Self-host web** (`d3bs web`) | Your machine/infra, one process, SQLite | Your key, or any OpenAI-compatible endpoint | **Primary, recommended.** |
 | **Export packs** | Your own AI harness (Claude Code, Codex, Gemini CLI, any MCP client) + the `d3bs-runtime` sidecar | None — your existing AI seat | Shipped; see [`docs/export.md`](docs/export.md). |
-| **Hosted** (`d3bs serve` + `d3bs worker`) | d3bs-operated or self-run Postgres multi-tenant cluster | BYO key per tenant | **Private beta** — trusted tenants only, until task-per-run isolation exists; see [`docs/hosted.md`](docs/hosted.md). |
+| **Hosted** (`d3bs serve` + `d3bs worker`) | A Postgres multi-tenant cluster you run yourself | BYO key per tenant | **Experimental** — implemented and CI-tested, not operated as a service; per-run compute isolation is still process-level. See [`docs/hosted.md`](docs/hosted.md). |
 | **CLI, headless** | Either server mode, or a bare `d3bs workflow run` against local SQLite | Same as the mode it talks to | Shipped; no browser required for any of the above. |
 
 Self-host and export packs need no d3bs-side credentials at all beyond
 whatever LLM/provider keys the workflow itself uses. Hosted is real,
-CI-tested code — the private-beta label is about who it's offered to
-(trusted tenants, not self-serve sign-up) while per-run compute
-isolation is still process-level rather than task-per-run; see the ADR
-for the exact constraints.
+CI-tested code that anyone can self-run, but it is experimental: it is not
+offered as a service, and per-run compute isolation is still process-level
+rather than task-per-run; see the ADR for the exact constraints.
 
 ---
 
 ## Quick start
 
 ```bash
-# 1. Install (private repo — needs SSH access to lzinik/d3bs), pinned to
-#    the latest tagged release rather than a moving HEAD:
-pipx install "d3bs[claude] @ git+ssh://git@github.com/lzinik/d3bs@v0.1.0"
+# 1. Install, pinned to the tagged release
+pipx install "d3bs[claude] @ git+https://github.com/lzinik/d3bs@v0.2.0"
 
 # 2. One-shot bootstrap: prereq checks + auth + optional sandbox build
 d3bs init
 
-# 3. Start the control plane and open the editor
+# 3. Start the control plane (REST + SSE API, engine + scheduler in-process)
 d3bs web
 # → http://127.0.0.1:8787  (prints the API token on first run only;
 #   after that, use --show-token or read ~/.local/state/d3bs/web_token.
@@ -103,23 +114,12 @@ d3bs web
 #   that one: `d3bs token create <label>` — see docs/web.md.)
 ```
 
-> `v0.1.0` predates the platform pivot (see `CHANGELOG.md`'s
-> `[0.1.0-pre]` section) — pin to the latest tag once one exists.
-> Once a `v0.2.0`-or-later release is cut, its GitHub Release page
-> carries a prebuilt wheel + SBOM + provenance attestation, and
-> `pipx install` can point at that instead — no SSH key needed, just
-> `gh` and repo read access:
-> ```bash
-> gh release download v0.2.0 -R lzinik/d3bs -p '*.whl'
-> pipx install "./d3bs-0.2.0-py3-none-any.whl[claude]"
-> ```
-> See [`docs/releasing.md`](docs/releasing.md) for how releases are cut
-> and verified.
+The GitHub Release page for v0.2.0 also carries a wheel, an SBOM and a
+provenance attestation ([`docs/releasing.md`](docs/releasing.md)).
 
-From the web app: create a workflow from the template gallery, **describe
-it and let the builder generate it**, or start from scratch; edit the
-graph visually (or via the copilot chat), trigger a run, and watch the
-live event stream. The same workflows run headless:
+`d3bs web` serves the API only; the visual editor is a separate front-end
+repo that is not public yet, so drive workflows from the CLI or the REST API
+([`docs/web.md`](docs/web.md)):
 
 ```bash
 d3bs workflow list
@@ -140,7 +140,7 @@ entries, existing image tag) are detected and skipped.
 | Command | Purpose |
 |---|---|
 | `d3bs init` | One-shot bootstrap: prereq checks, auth login, optional sandbox build. |
-| `d3bs web` | Serve the web API + editor (engine + scheduler in-process, SQLite, single writer). |
+| `d3bs web` | Serve the web REST + SSE API (engine + scheduler in-process, SQLite, single writer). |
 | `d3bs serve` | Hosted-mode API server (Postgres, multi-tenant; pair with workers). |
 | `d3bs worker` | Hosted-mode execution worker (leases, heartbeats, crash reaping). |
 | `d3bs workflow list` | List built-in + stored workflows. |
@@ -155,7 +155,7 @@ entries, existing image tag) are detected and skipped.
 | `d3bs tenant webhook-url <tenant>` | Print a tenant's webhook ingress URL. |
 | `d3bs auth login/status/logout` | Manage provider credentials in the OS keyring. |
 | `d3bs config-check` | Validate configuration without running anything. |
-| `d3bs agents` | List built-in agents (the web app's Agents section lists AND edits them; agent nodes in graph workflows reference these). |
+| `d3bs agents` | List built-in agents (the API and web UI can also edit them; agent nodes in graph workflows reference these). |
 | `d3bs cache status/clean` | Inspect and reclaim the clone/profile/context caches. |
 
 ### Legacy pipeline (deprecated, removed in v0.3)
@@ -167,7 +167,7 @@ frozen and lives under `d3bs legacy ...` — see
 
 All commands accept `--config <path>` to point at a YAML and `-v/--verbose`
 for DEBUG logs. Use `d3bs <cmd> --help` for the full flag set. The agent
-editor and the AI builder/copilot are web-app surfaces (no CLI) — see
+editor and the AI builder/copilot are API/web-UI surfaces (no CLI) — see
 [`docs/web.md`](docs/web.md).
 
 ---
@@ -193,7 +193,7 @@ Three config tiers, evaluated in this order:
   `ANTHROPIC_API_KEY` to call Anthropic's own API over plain HTTP with no
   SDK/OAuth involved.
 - **To touch Jira / GitHub / GitLab:** that provider's credential — a
-  *connector*, configurable in the web app or via `d3bs auth login`.
+  *connector*, configurable through the API or via `d3bs auth login`.
 - **Hosted mode:** a Postgres DSN (`--db-url` or `D3BS_DATABASE_URL`);
   tenants bring their own per-tenant credentials via the API.
 
@@ -318,7 +318,7 @@ the Configuration table above).
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — platform system design, durable-execution model, security boundary.
 - [`docs/adr/README.md`](docs/adr/README.md) — architecture decision records: the log of significant, hard-to-reverse decisions and why.
 - [`docs/platform-roadmap.md`](docs/platform-roadmap.md) — the platform definition + phased roadmap, with a current status table.
-- [`docs/web.md`](docs/web.md) — the `d3bs web` control plane.
+- [`docs/web.md`](docs/web.md) — the `d3bs web` control plane (REST + SSE API).
 - [`docs/hosted.md`](docs/hosted.md) — hosted multi-tenant mode: tenancy, credentials, workers, metering.
 - [`docs/export.md`](docs/export.md) — export packs: run workflows in your own AI harness.
 - [`docs/sandbox-decision.md`](docs/sandbox-decision.md) — hosted sandbox architecture decision.
@@ -335,7 +335,7 @@ the Configuration table above).
 ## Development
 
 ```bash
-git clone git@github.com:lzinik/d3bs.git
+git clone https://github.com/lzinik/d3bs.git
 cd d3bs
 uv sync --extra dev --extra claude   # uv.lock is the supply-chain anchor;
                                       # CI installs the same way with --frozen
@@ -354,6 +354,19 @@ conventions, pre-commit, PR checklist).
 
 ---
 
+## Project status
+
+- Solo project by Luciano Zinik, built April-September 2026 (first commit 2026-04-24).
+- Roughly 46k lines of source and 48k lines of tests.
+- Designed, specified and reviewed by the author; implementation was done
+  largely through AI coding agents under a spec -> implement -> independent-review loop.
+- The engineering decisions are in [`docs/adr/`](docs/adr/README.md),
+  [`docs/threat-model.md`](docs/threat-model.md) and [`ARCHITECTURE.md`](ARCHITECTURE.md).
+- The legacy ticket-to-MR pipeline is frozen (see [`docs/legacy-pipeline.md`](docs/legacy-pipeline.md)).
+- The web UI is a separate repository that is not public yet.
+
+---
+
 ## License
 
-Proprietary. All rights reserved. See [`LICENSE`](LICENSE).
+Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).

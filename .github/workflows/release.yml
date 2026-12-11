@@ -8,8 +8,9 @@ name: release
 # body is the matching CHANGELOG.md section (the job fails if that
 # section doesn't exist — see docs/releasing.md for the cut checklist).
 #
-# No PyPI publish: this is a private repo. `docs/releasing.md` documents
-# `pipx install`/`gh release download` off the release wheel instead.
+# Not published to PyPI yet. `docs/releasing.md` documents
+# `pipx install`/`gh release download` off the release wheel (or the git
+# tag) instead.
 #
 # `workflow_dispatch` re-runs the build/audit/SBOM/attest steps as a dry
 # run (useful right after editing this file, without waiting for a real

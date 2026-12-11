@@ -11,6 +11,10 @@ d3bs web                       # FastAPI backend + engine + scheduler (:8787)
 pnpm dev                       # the d3bs-web Next.js app (:3000)
 ```
 
+> The `d3bs-web` front end is a separate repository that is not public
+> yet. Everything below that describes an HTTP endpoint works against
+> `d3bs web` alone, with `curl` or the CLI.
+
 Open http://localhost:3000/app, paste the API token — `d3bs web` prints
 it the first time it generates one; after that it only prints the token
 *file* path (`~/.local/state/d3bs/web_token`, 0600), and you re-run with

@@ -76,11 +76,11 @@ reports the installed package version. Pin the next install to a tag,
 don't float `HEAD`:
 
 ```bash
-# From a GitHub Release (once v0.2.0 or later exists — no SSH needed):
+# From a GitHub Release (v0.2.0 or later):
 gh release download v0.2.0 -R lzinik/d3bs -p '*.whl'
 pipx install --force "./d3bs-0.2.0-py3-none-any.whl[claude]"
-# or, with SSH access:
-pipx install --force "d3bs[claude] @ git+ssh://git@github.com/lzinik/d3bs@v0.2.0"
+# or straight from the git tag:
+pipx install --force "d3bs[claude] @ git+https://github.com/lzinik/d3bs@v0.2.0"
 ```
 
 Read the `CHANGELOG.md` section for the version you're moving to for

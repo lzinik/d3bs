@@ -6,6 +6,18 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-11
+
+This section groups everything landed since the `v0.1.0`
+tag: the graph-workflow platform pivot (durable engine, hosted
+multi-tenant mode, AI builder + copilot, semantic RAG, managed billing)
+and the Phase 0-2 security/durability remediation from
+the 2026-09-02 internal security review (not published). The platform
+work is detailed feature-by-feature under Added/Fixed/Changed/Removed
+below (unchanged from how it read under `[Unreleased]` before this cut);
+the remediation work — not documented anywhere until now — is summarised
+here by area, with PR numbers linking to the review's finding IDs.
+
 ### Deprecated
 
 - **The legacy fixed ticket→MR pipeline is frozen and will be removed
@@ -23,19 +35,6 @@ project adheres to [Semantic Versioning](https://semver.org/).
   frozen. See [`docs/legacy-pipeline.md`](docs/legacy-pipeline.md) for
   the migration path to graph workflows (the built-in `ticket_to_mr`
   workflow is the direct replacement).
-
-## [0.2.0] — UNRELEASED
-
-**Not yet tagged** — see [`docs/releasing.md`](docs/releasing.md) for the
-cut checklist. This section groups everything landed since the `v0.1.0`
-tag: the graph-workflow platform pivot (durable engine, hosted
-multi-tenant mode, AI builder + copilot, semantic RAG, managed billing)
-and the Phase 0-2 security/durability remediation from
-[`tasks/review-2026-09-02.md`](tasks/review-2026-09-02.md). The platform
-work is detailed feature-by-feature under Added/Fixed/Changed/Removed
-below (unchanged from how it read under `[Unreleased]` before this cut);
-the remediation work — not documented anywhere until now — is summarised
-here by area, with PR numbers linking to the review's finding IDs.
 
 ### Security (Phase 0-1 remediation)
 
@@ -447,6 +446,9 @@ here by area, with PR numbers linking to the review's finding IDs.
 
 ### Changed
 
+- **Relicensed from proprietary to Apache-2.0, and the repository is now
+  public.** `LICENSE` is the Apache-2.0 text, a `NOTICE` file is added,
+  and `pyproject.toml` declares `license = "Apache-2.0"`.
 - **`claude-agent-sdk` is now the optional `d3bs[claude]` extra.**
   The engine, `d3bs workflow`, and the generic driver run without it;
   `d3bs solve` / `agent run` / daemon raise a clear install hint when

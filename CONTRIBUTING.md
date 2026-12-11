@@ -249,7 +249,7 @@ only the maintainer tags releases.
   read more than written; `# why X` saves the next contributor (or
   d3bs itself) from rediscovering the constraint.
 - **Prompts must render under `StrictUndefined`.** Use
-  `{{ optional_var | default(false) }}` — see `tasks/lessons.md` L8.
+  `{{ optional_var | default(false) }}`.
 - **No untrimmed secrets in logs.** The `scrub_secrets` PostToolUse
   hook handles known token shapes; if you add a new provider, add
   detectors in `src/d3bs/core/secret_scrubber.py`.

@@ -67,7 +67,7 @@ Thumbs.db
 # Scratch / logs — keep the repo signal-to-noise high
 # ---------------------------------------------------------------------------
 *.log
-tasks/scratch/
+tasks/
 
 # Claude Code worktree directories — transient, never commit them.
 .claude/

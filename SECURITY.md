@@ -1,8 +1,8 @@
 # Security Policy
 
-d3bs spans two repositories: this one (`lzinik/d3bs` — the engine, CLI,
-API, and hosted service) and `lzinik/d3bs-web` (the Next.js control-plane
-frontend). This policy covers both.
+This policy covers this repository (`lzinik/d3bs` — the engine, CLI, API
+and hosted mode). The web front end lives in a separate repository that
+is not public yet.
 
 See [`docs/threat-model.md`](docs/threat-model.md) for the assets, trust
 boundaries, and attacker set this project defends against today, and what
@@ -16,6 +16,7 @@ branch: security fixes land on `main` and are released as the next tag.
 | Version | Supported |
 |---|---|
 | `main` | Yes |
+| `v0.2.0` | Yes |
 | `v0.1.0` and earlier tags | No — upgrade to `main` or the latest tag |
 
 If you depend on a tagged release and cannot upgrade immediately, say so
@@ -23,18 +24,12 @@ in your report; a backport is best-effort, not guaranteed.
 
 ## Reporting a vulnerability
 
-Preferred: **GitHub private vulnerability reporting** on the affected
-repository —
-[`lzinik/d3bs` → Security → Report a vulnerability](https://github.com/lzinik/d3bs/security/advisories/new)
-or
-[`lzinik/d3bs-web` → Security → Report a vulnerability](https://github.com/lzinik/d3bs-web/security/advisories/new).
+Use **GitHub private vulnerability reporting**:
+[`lzinik/d3bs` → Security → Report a vulnerability](https://github.com/lzinik/d3bs/security/advisories/new).
 This opens a private advisory thread visible only to the maintainer and
-keeps the report, discussion, and fix coordinated in one place.
-
-Alternative: email **security@example.com** (the contact already published in
-`d3bs-web`'s [`LICENSE`](https://github.com/lzinik/d3bs-web/blob/main/LICENSE))
-with a subject line starting `SECURITY:`. Do not open a public issue for a
-vulnerability report — see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+keeps the report, discussion, and fix coordinated in one place. Do not
+open a public issue for a vulnerability report — see
+[`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 Please include:
 
@@ -64,7 +59,7 @@ public disclosure. There is no bug bounty program.
 ## Scope
 
 In scope: `lzinik/d3bs` (engine, CLI, API/`serve`, hosted worker, export
-packs, sandbox) and `lzinik/d3bs-web` (the control-plane frontend).
+packs, sandbox).
 
 Out of scope: third-party dependencies (report upstream; a resulting
 version bump here is welcome), and the AI harnesses an export pack runs

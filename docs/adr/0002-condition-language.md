@@ -194,7 +194,7 @@ Both changes are **additive and backward compatible for one release**:
 
 ## Links
 
-- `tasks/review-2026-09-02.md` §2 decision #4 — the decision this ADR
+- The 2026-09-02 internal security review (not published), §2 decision #4 — the decision this ADR
   and its implementation (Phase 3 PR 3.3) record.
 - Decision #3 / the companion ADR `0003-driver-convergence.md` (Phase 3
   PR 3.4): keeps the in-house interpreter and hosted primitives — the

@@ -57,7 +57,7 @@ jobs:
         # driver's or the postgres/hosted extra's transitive deps at all).
         # Drop the `-e .` line for the editable d3bs project itself —
         # pip-audit would otherwise try to re-resolve it via `git clone
-        # https://...` against this private repo and fail without auth.
+        # https://...` against the repo itself and fail to resolve it.
         run: |
           uv export --frozen --extra dev --extra claude --extra postgres --format requirements-txt \
             | grep -v -e '^-e ' \
@@ -128,18 +128,17 @@ jobs:
           # automatically-injected token has read access to the repo;
           # that's enough.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # gitleaks opensource-action license. Free for public repos; for
-          # private repos you'd add a GITLEAKS_LICENSE secret.
+          # gitleaks opensource-action license. Free for public repos (a
+          # GITLEAKS_LICENSE secret is only needed for org-owned repos).
           GITLEAKS_NOTIFY_USER_LIST: ""
 
   # ---------------------------------------------------------------------------
-  # CodeQL: requires GitHub Advanced Security (free on public repos, paid
-  # on private). The init+analyze actions auto-upload to the Security tab
+  # CodeQL: requires GitHub Advanced Security (free on public repos). The init+analyze actions auto-upload to the Security tab
   # and hard-fail when Code Scanning isn't enabled — no offline mode.
   #
-  # Disabled for now since this repo is private without GHAS. To re-enable:
+  # Disabled for now (not yet enabled on this repo). To re-enable:
   #   1. Repo Settings → Security → Code security and analysis →
-  #      Enable "Code scanning" (requires GHAS subscription on private repos)
+  #      Enable "Code scanning" (free for public repos)
   #   2. Uncomment the job below.
   # ---------------------------------------------------------------------------
   # codeql:

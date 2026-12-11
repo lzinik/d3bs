@@ -4,7 +4,7 @@ An ADR captures one significant, hard-to-reverse decision — the kind
 that changes what the docs, the roadmap, or pricing copy are allowed to
 say — at the moment it was made, so a later reader knows *why*, not
 just *what*. Not every decision gets one: routine implementation
-choices belong in code comments or `tasks/lessons.md`; an ADR is for
+choices belong in code comments; an ADR is for
 things like "which delivery mode ships first," "what executor do we
 run on," or "what replaces the condition language."
 

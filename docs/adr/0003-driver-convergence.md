@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-09-04
-- Decision owner: the user (decision #5 / #11 in `tasks/review-2026-09-02.md` Sec.2)
+- Decision owner: the user (decision #5 / #11 in the 2026-09-02 internal security review (not published), Sec.2)
 
 ## Context
 

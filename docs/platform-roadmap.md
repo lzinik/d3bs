@@ -31,7 +31,7 @@ sections below — see
 | §11 Phase 5 — hosted multi-tenant | shipped, **private beta** (see [`adr/0001-delivery-mode.md`](adr/0001-delivery-mode.md)) | Postgres backend, per-tenant creds/webhooks, human/approval nodes, cron triggers, named tokens, workflow revisions (d3bs #78-#85, web #35) |
 | §11 "Later" — options, not pillars | partial | managed-inference billing v1 shipped (d3bs #42); RAG v1, pgvector with lexical fallback, shipped (d3bs #41); more Layer-2 export renderers (Codex, Gemini) shipped (d3bs #43, web #27) |
 | §11 "AI authoring" — post-roadmap pillar | shipped | builder v1 (describe → plan → generate → repair) + canvas copilot + AI-drafted agent instructions (roughly d3bs #27-#40, web #13-#20 — see `CHANGELOG.md`'s Added section for the full list) |
-| Security & durability remediation (not on this roadmap; see `tasks/todo.md`) | shipped | Phase 0-2 review remediation, d3bs #45-#70, web #31/#33 — host-RCE closure, secrets/trust boundaries, owner-epoch fencing, durable cancel |
+| Security & durability remediation (not on this roadmap) | shipped | Phase 0-2 review remediation, d3bs #45-#70, web #31/#33 — host-RCE closure, secrets/trust boundaries, owner-epoch fencing, durable cancel |
 | Operational fundamentals (ditto) | shipped | Phase 4 review remediation, d3bs #71-#77, web #34 — supply chain, release workflow, observability, quality ratchet |
 | New capability (ditto) | shipped | Phase 5 review remediation, d3bs #78-#85, web #35 — human nodes, cron, generic actions, revisions, tokens, sidecar graph-awareness |
 | Legacy pipeline (§10, `core/followup/` row) | **being frozen now, deleted at v0.3** (Phase 3 decision 2) | `core/followup/` deletion + `d3bs legacy` CLI group — PR 3.1, not yet merged as of this doc's last edit |

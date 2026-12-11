@@ -485,7 +485,7 @@ async def test_two_workers_share_the_load(env_stack: dict[str, Any], pg_store) -
 
     Whether the SECOND worker happens to win any claims in THIS run is
     scheduler timing, not part of the contract — see "Assert the
-    contract, not the implementation" in tasks/lessons.md. dispatch_event
+    contract, not the implementation" (assert outcomes, not scheduler timing). dispatch_event
     acks (and hands the queue claim back) almost immediately instead of
     holding it for the whole drive (C3), so a worker with even a modest
     process-startup head start can drain a whole batch across a couple

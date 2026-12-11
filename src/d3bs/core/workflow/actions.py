@@ -13,7 +13,7 @@ Error contract:
 - any other exception             -> ``failed`` with ``action raised: <e>``
 
 Idempotency is declared at registration as an :class:`Idempotency` class
-(M13 / decision #8 in ``tasks/review-2026-09-02.md``) and consumed by the
+(M13 / decision #8 in the 2026-09-02 internal security review, not published) and consumed by the
 engine's retry and crash-resume logic (``core/workflow/engine.py``,
 ``_execute_with_retry`` / ``_execute_action`` / ``_resume_frontier_row``):
 

@@ -1,7 +1,7 @@
 # Releasing d3bs
 
-A short runbook for cutting a d3bs release. There is no PyPI publish —
-this is a private repo — so "release" means: a `vX.Y.Z` git tag, a
+A short runbook for cutting a d3bs release. d3bs is not published to
+PyPI yet, so "release" means: a `vX.Y.Z` git tag, a
 GitHub Release with a built wheel/sdist + SBOM + provenance attestation
 attached, and a CHANGELOG.md section that matches. Only the maintainer
 tags releases; nothing in CI creates or moves a tag.
@@ -97,17 +97,16 @@ already keep them isolated by default.
 ## Installing a release
 
 Once a release exists, `pipx install` can point straight at the wheel
-asset instead of `git+ssh` (no SSH key needed, just a GitHub token with
-repo read access, since this is a private repo):
+asset instead of the git tag (no authentication needed, the repo is
+public):
 
 ```bash
 gh release download v0.2.0 -R lzinik/d3bs -p '*.whl'
 pipx install "./d3bs-0.2.0-py3-none-any.whl[claude]"
 ```
 
-The `git+ssh` install line in `README.md` still works and stays
-tag-pinned (`@v0.2.0`) for anyone with SSH access who'd rather not use
-`gh`.
+The `git+https` install line in `README.md` still works and stays
+tag-pinned (`@v0.2.0`) for anyone who'd rather not use `gh`.
 
 ## Verifying provenance / the SBOM
 

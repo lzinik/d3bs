@@ -21,11 +21,10 @@ while the phase's own PRs were still landing around it):**
   defect, but no verification either — treat them as Phase 0 text.
 - §3 Attacker set: **still pinned to Phase 0** and known stale — §3.3
   in particular lists H4 (PR 1.2) and M7 (PR 1.6) as open when both
-  merged in Phase 1. A section-by-section refresh is tracked in
-  `tasks/todo.md`; do not cite §3's open/closed calls without checking
+  merged in Phase 1. A section-by-section refresh is still pending; do not cite §3's open/closed calls without checking
   the code first.
 
-Referenced throughout: `tasks/review-2026-09-02.md` (the source audit,
+Referenced throughout: the 2026-09-02 internal security review (not published; the source audit,
 finding IDs like C1/H5/M16), `ARCHITECTURE.md` §7 (the security
 invariants this document expands on) and §5 of the review (the phased
 remediation plan).

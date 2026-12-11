@@ -181,7 +181,7 @@ jobs:
             echo "uv.lock unchanged; nothing to open a PR for"
             exit 0
           fi
-          branch="chore/uv-lock-upgrade-$(date -u +%Y%m%d)"
+          branch="chore/uv-lock-upgrade"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"
