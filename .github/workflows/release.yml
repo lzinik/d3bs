@@ -55,7 +55,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install uv
-        run: python -m pip install --upgrade "uv>=0.11"
+        run: python -m pip install "uv==0.11.23"  # same pin as ci.yml; pyproject requires <0.12
 
       - name: Build sdist + wheel
         run: uv build
