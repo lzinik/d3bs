@@ -1,7 +1,7 @@
 # Contributing to d3bs
 
-Thanks for your interest. d3bs is a private project, but the workflow
-below applies to anyone with repo access.
+Thanks for your interest. d3bs is a solo-maintainer project; issues and pull requests are
+welcome, and the workflow below applies to any contribution.
 
 ## Dev environment
 
