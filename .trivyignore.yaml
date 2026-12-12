@@ -1,90 +1,280 @@
 # Accepted-known vulnerabilities in the sandbox image (Dockerfile.sandbox),
-# converted to Trivy's YAML ignore-file form (Phase 4.1 / M19 — replaces
-# the flat, undated `.trivyignore`). Every entry names the exact vendored
+# in Trivy's YAML ignore-file form. Every entry names the exact vendored
 # artifact by `paths` and/or `purls` (not a bare CVE id, which would
 # suppress the id everywhere in the image forever) and carries an
-# `expired_at` 90 days out so a stale justification stops silently
+# `expired_at` about 60 days out so a stale justification stops silently
 # passing and forces a human to re-look at it.
 #
-# All six are HIGH, all vendored INSIDE the latest-version upstream tool
-# pinned in Dockerfile.sandbox — no version bump on OUR side can fix them;
-# each clears automatically when the vendoring tool ships a release that
-# updates its own bundled copy. Re-verify against a freshly built image:
+# All entries are HIGH, all vendored INSIDE the latest-version upstream
+# tool pinned in Dockerfile.sandbox — no version bump on OUR side can fix
+# them; each clears when the vendoring tool ships a release that updates
+# its own bundled copy. Re-verify against a freshly built image:
 #   docker build -f Dockerfile.sandbox -t d3bs-sandbox:check .
 #   trivy image --severity HIGH,CRITICAL --ignore-unfixed d3bs-sandbox:check
-# (paths/purls confirmed 2026-09-03 against that exact command's JSON
-# output — `PkgPath` for the two npm findings, `PkgIdentifier.PURL` for
-# the two pip findings, which report no PkgPath since they're SBOM-only
-# declarations, not installed files — see the per-entry note below.)
+# (ids, paths and purls confirmed 2026-12-11 against the security
+# workflow's Trivy output for the image built with npm 12.2.3 and
+# pip 26.3.1. The 22 tar findings were accepted as a group on that date;
+# they were not assessed one by one.)
 
 vulnerabilities:
-  # npm 12.0.2 (pinned in Dockerfile.sandbox) bundles these exact versions
-  # in its own node_modules, installed at
-  # /usr/lib/node_modules/npm/node_modules/<pkg>/ — confirmed via
-  # `docker run --rm d3bs-sandbox:phase4 sh -c 'cat .../package.json'`.
-  - id: CVE-2026-14257 # brace-expansion 5.0.7 (DoS) — bundled by npm
-    paths:
-      - "usr/lib/node_modules/npm/node_modules/brace-expansion/package.json"
-    purls:
-      - "pkg:npm/brace-expansion@5.0.7"
-    statement: >-
-      Vendored inside npm 12.0.2's own node_modules, not a project or
-      sandbox-image dependency we chose. Clears when npm ships a release
-      that bumps its bundled brace-expansion past 5.0.8/3.0.3/2.1.3/1.1.17.
-    expired_at: 2026-12-02
-
-  - id: CVE-2026-69152 # brace-expansion 5.0.7 — bundled by npm (bypasses the CVE-2026-14257 fix)
-    paths:
-      - "usr/lib/node_modules/npm/node_modules/brace-expansion/package.json"
-    purls:
-      - "pkg:npm/brace-expansion@5.0.7"
-    statement: >-
-      Same vendored brace-expansion copy as CVE-2026-14257 above; the same
-      npm release that fixes one fixes both.
-    expired_at: 2026-12-02
-
-  - id: CVE-2026-69192 # ip-address 10.2.0 (SSRF via inconsistent parsing) — bundled by npm
-    paths:
-      - "usr/lib/node_modules/npm/node_modules/ip-address/package.json"
-    purls:
-      - "pkg:npm/ip-address@10.2.0"
-    statement: >-
-      Vendored inside npm 12.0.2's own node_modules. Clears when npm
-      ships a release bundling ip-address >=10.3.1.
-    expired_at: 2026-12-02
-
-  - id: CVE-2026-73566 # tar 7.5.19 (DoS via crafted long-path archive) — bundled by npm
+  # npm 12.2.3 (pinned in Dockerfile.sandbox, the latest release on
+  # 2026-12-11) bundles tar 7.5.22 in its own node_modules, installed at
+  # /usr/lib/node_modules/npm/node_modules/tar/. All 22 findings are fixed
+  # only in tar 8.0.0, which no npm release bundles yet.
+  - id: CVE-2026-140118 # tar 7.5.22 — bundled by npm
     paths:
       - "usr/lib/node_modules/npm/node_modules/tar/package.json"
     purls:
-      - "pkg:npm/tar@7.5.19"
+      - "pkg:npm/tar@7.5.22"
     statement: >-
-      Vendored inside npm 12.0.2's own node_modules. Clears when npm
-      ships a release bundling tar >=7.5.21.
-    expired_at: 2026-12-02
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
 
-  # pip 26.2.1 (pinned in Dockerfile.sandbox) vendors these in
-  # pip/_vendor/ and declares them in pip/_vendor/bom.cdx.json (pip's own
-  # "third-party SBOM" — the thing Trivy is actually reading here). They
-  # are not separately installed packages: Trivy reports no PkgPath for
-  # either finding, only the PURL from that SBOM, so `paths` cannot scope
-  # these two — `purls` is the only usable scope.
-  - id: GHSA-6v7p-g79w-8964 # msgpack 1.1.2 (out-of-bounds read on Unpacker reuse) — vendored by pip
+  - id: CVE-2026-140119 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
     purls:
-      - "pkg:pypi/msgpack@1.1.2"
+      - "pkg:npm/tar@7.5.22"
     statement: >-
-      Declared only in pip 26.2.1's vendor SBOM (pip/_vendor/bom.cdx.json);
-      not an installed site-packages entry we depend on. Clears when pip
-      ships a release vendoring msgpack >=1.2.1.
-    expired_at: 2026-12-02
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
 
+  - id: CVE-2026-140229 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140230 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140231 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140234 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140235 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140236 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140238 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140239 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140240 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140241 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140242 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140244 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140245 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140246 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140247 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140248 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140249 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140250 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140251 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  - id: CVE-2026-140252 # tar 7.5.22 — bundled by npm
+    paths:
+      - "usr/lib/node_modules/npm/node_modules/tar/package.json"
+    purls:
+      - "pkg:npm/tar@7.5.22"
+    statement: >-
+      Vendored inside npm 12.2.3's own node_modules, not a project or
+      sandbox-image dependency we chose. Clears when npm ships a release
+      bundling tar >=8.0.0.
+    expired_at: 2027-02-10
+
+  # pip 26.3.1 (pinned in Dockerfile.sandbox) declares this in
+  # pip/_vendor/bom.cdx.json (pip's own third-party SBOM — the thing Trivy
+  # is actually reading here). It is not a separately installed package:
+  # Trivy reports no PkgPath, only the PURL from that SBOM, so `purls` is
+  # the only usable scope.
   - id: CVE-2025-47273 # setuptools 70.3.0 (path traversal in PackageIndex) — pip-vendored SBOM declaration
     purls:
       - "pkg:pypi/setuptools@70.3.0"
     statement: >-
-      Declared only in pip 26.2.1's vendor SBOM (pip/_vendor/bom.cdx.json);
+      Declared only in pip 26.3.1's vendor SBOM (pip/_vendor/bom.cdx.json);
       not the setuptools we actually install (python3-setuptools via apt,
       a separate, current package) and PackageIndex — the vulnerable
       class — was removed from setuptools years ago. Clears when pip
       ships a release vendoring setuptools >=78.1.1.
-    expired_at: 2026-12-02
+    expired_at: 2027-02-10
