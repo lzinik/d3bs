@@ -7,6 +7,7 @@
 [![security](https://github.com/lzinik/d3bs/actions/workflows/security.yml/badge.svg)](https://github.com/lzinik/d3bs/actions/workflows/security.yml)
 ![python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue)
+[![M8ven Score](https://m8ven.ai/badge/mcp/lzinik-d3bs-sp74q8?v=59c579242a0533847817fcd944a10149)](https://m8ven.ai/mcp/lzinik-d3bs-sp74q8?s=readme)
 
 ![The visual workflow editor: a cyclical agent graph on a React Flow canvas with a typed node inspector](docs/media/editor.png)
 
